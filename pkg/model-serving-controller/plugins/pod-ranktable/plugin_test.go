@@ -126,3 +126,22 @@ func ranktableTestPod(groupName, roleName, roleID, name string) *corev1.Pod {
 		},
 	}}
 }
+
+func TestPodDeleteExcludesTerminatingMembers(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "default")
+	pod := ranktableTestPod("test-ms-0", "worker", "worker-0", "pod-0")
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.PodIP = "192.0.2.10"
+	pod.Annotations = map[string]string{PodRanktableAnnotation: "{}"}
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	for _, pods := range [][]*corev1.Pod{{pod}, nil} {
+		plugin, req, client := newRanktablePluginTest(t, RoleLevelRanktable, pods)
+		req.Pod = pod
+		require.NoError(t, plugin.OnPodDelete(context.Background(), req))
+		name := GenerateRanktableConfigMapName(req.ModelServing.Name, req.ServingGroup+"-"+req.RoleID)
+		cm, err := client.CoreV1().ConfigMaps(req.ModelServing.Namespace).Get(context.Background(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"status":"initializing","servers":0}`, cm.Data["ranktable.json"])
+	}
+}
