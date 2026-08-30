@@ -59,6 +59,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
+	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktable"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/podgroupmanager"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
@@ -108,6 +109,8 @@ type ModelServingController struct {
 	servicesInformer      cache.SharedIndexInformer
 	revisionsInformer     cache.SharedIndexInformer
 	trackersInformer      cache.SharedIndexInformer
+	configMapsLister      listerv1.ConfigMapLister
+	configMapsInformer    cache.SharedIndexInformer
 	modelServingLister    listerv1alpha1.ModelServingLister
 	modelServingsInformer cache.SharedIndexInformer
 
@@ -160,6 +163,11 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 	)
 	podsInformer := kubeInformerFactory.Core().V1().Pods()
 	servicesInformer := kubeInformerFactory.Core().V1().Services()
+	// Templates may have a group label without belonging to a ModelServing.
+	pluginFactory := informers.NewSharedInformerFactoryWithOptions(kubeClientSet, 0, informers.WithTweakListOptions(func(opts *metav1.ListOptions) {
+		opts.LabelSelector = workloadv1alpha1.GroupNameLabelKey
+	}))
+	configMapsInformer := pluginFactory.Core().V1().ConfigMaps()
 	modelServingInformerFactory := informersv1alpha1.NewSharedInformerFactory(modelServingClient, 0)
 	modelServingInformer := modelServingInformerFactory.Workload().V1alpha1().ModelServings()
 
@@ -205,6 +213,8 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		podsInformer:          podsInformer.Informer(),
 		servicesLister:        servicesInformer.Lister(),
 		servicesInformer:      servicesInformer.Informer(),
+		configMapsLister:      configMapsInformer.Lister(),
+		configMapsInformer:    configMapsInformer.Informer(),
 		modelServingLister:    modelServingInformer.Lister(),
 		modelServingsInformer: modelServingInformer.Informer(),
 		// nolint
@@ -903,7 +913,7 @@ func (c *ModelServingController) Run(ctx context.Context, workers int) {
 	}
 
 	synced := []cache.InformerSynced{c.podsInformer.HasSynced, c.servicesInformer.HasSynced, c.modelServingsInformer.HasSynced}
-	for _, informer := range []cache.SharedIndexInformer{c.revisionsInformer, c.trackersInformer} {
+	for _, informer := range []cache.SharedIndexInformer{c.revisionsInformer, c.trackersInformer, c.configMapsInformer} {
 		if informer != nil {
 			go informer.RunWithContext(ctx)
 			synced = append(synced, informer.HasSynced)
@@ -2299,7 +2309,7 @@ func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServin
 				IsEntry:       newPod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
 				Pod:           newPod,
 				KubeClient:    c.kubeClientSet,
-				ServiceLister: c.servicesLister,
+				ServiceLister: c.servicesLister, PodLister: c.podsLister, ConfigMapLister: c.configMapsLister,
 			}); err != nil {
 				return err
 			}
@@ -3295,7 +3305,7 @@ func (c *ModelServingController) runModelServingSyncPlugins(ctx context.Context,
 	res := chain.OnModelServingSync(ctx, &plugins.HookRequest{
 		ModelServing:  ms,
 		KubeClient:    c.kubeClientSet,
-		ServiceLister: c.servicesLister,
+		ServiceLister: c.servicesLister, PodLister: c.podsLister, ConfigMapLister: c.configMapsLister,
 	})
 
 	if res.Err != nil {
@@ -3337,7 +3347,7 @@ func (c *ModelServingController) runRoleDeletePlugins(ctx context.Context, ms *w
 		RoleIndex:     roleIndex,
 		Role:          role,
 		KubeClient:    c.kubeClientSet,
-		ServiceLister: c.servicesLister,
+		ServiceLister: c.servicesLister, PodLister: c.podsLister, ConfigMapLister: c.configMapsLister,
 	})
 }
 
@@ -3419,7 +3429,7 @@ func (c *ModelServingController) runRoleSyncPlugins(ctx context.Context, chain *
 		RoleIndex:     roleIndex,
 		Role:          role.DeepCopy(),
 		KubeClient:    c.kubeClientSet,
-		ServiceLister: c.servicesLister,
+		ServiceLister: c.servicesLister, PodLister: c.podsLister, ConfigMapLister: c.configMapsLister,
 	}); err != nil {
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "PluginError", err.Error())
 		return err
@@ -3481,7 +3491,7 @@ func (c *ModelServingController) createPod(
 			IsEntry:       isEntry,
 			Pod:           pod,
 			KubeClient:    c.kubeClientSet,
-			ServiceLister: c.servicesLister,
+			ServiceLister: c.servicesLister, PodLister: c.podsLister, ConfigMapLister: c.configMapsLister,
 		}
 		if err := chain.OnPodCreate(ctx, req); err != nil {
 			c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "PluginError", err.Error())

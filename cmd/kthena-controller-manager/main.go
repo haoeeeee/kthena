@@ -230,6 +230,7 @@ func setupWebhook(ctx context.Context, wc webhookConfig, checkHealth func() erro
 	mux := http.NewServeMux()
 
 	modelServingValidator := modelservingwebhook.NewModelServingValidator()
+	modelServingValidator.KubeClient = kubeClient
 	modelServingValidator.PauseHashCreation = !wc.allowHashCreation
 	metadataValidator := modelservingwebhook.NewHashMetadataValidator(kthenaClient, namespace)
 	mux.HandleFunc("/validate-hash-metadata", metadataValidator.Handle)
