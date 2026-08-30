@@ -73,6 +73,9 @@ func (m *Manager) GetHashPodGroup(ctx context.Context, namespace, name string) (
 // EnsureHashPodGroup uses the layout selected by the parent for this group.
 // A concurrent create must pass the same ownership checks as a live GET.
 func (m *Manager) EnsureHashPodGroup(ctx context.Context, ms *workload.ModelServing, gid string) error {
+	if err := m.validateTopologyAffinityCapabilities(ms); err != nil {
+		return err
+	}
 	if !m.shouldCreatePodGroup(ms) {
 		return nil
 	}

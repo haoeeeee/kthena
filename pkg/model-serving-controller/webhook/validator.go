@@ -135,6 +135,7 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateSchedulerNameUpdate(oldModelServing, modelServing)...)
+	allErrs = append(allErrs, validateNetworkTopologyImmutable(oldModelServing, modelServing)...)
 	if modelServing.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityHash &&
 		effectiveRolloutType(oldModelServing) != effectiveRolloutType(modelServing) {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "rolloutStrategy", "type"), "rolloutStrategy.type is immutable for Hash ModelServing"))
@@ -158,6 +159,7 @@ func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) f
 	allErrs = append(allErrs, validateMaxUnavailableForRoles(modelServing)...)
 	allErrs = append(allErrs, validateRoleCoordination(modelServing)...)
 	allErrs = append(allErrs, validateGangPolicy(modelServing)...)
+	allErrs = append(allErrs, validateTopologyAffinity(modelServing)...)
 	allErrs = append(allErrs, validateWorkerReplicas(modelServing)...)
 	allErrs = append(allErrs, validateRecoveryPolicyAndRolloutStrategy(modelServing)...)
 	allErrs = append(allErrs, validateEvictionStrategy(modelServing)...)
