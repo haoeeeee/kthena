@@ -3351,6 +3351,24 @@ func (c *ModelServingController) runRoleDeletePlugins(ctx context.Context, ms *w
 	})
 }
 
+func (c *ModelServingController) runServingGroupDeletePlugins(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string) error {
+	chain, err := c.buildPluginChain(ms)
+	if err != nil {
+		return fmt.Errorf("build ServingGroup delete plugin chain: %w", err)
+	}
+	if chain == nil {
+		return nil
+	}
+	return chain.OnServingGroupDelete(ctx, &plugins.HookRequest{
+		ModelServing:    ms,
+		ServingGroup:    groupName,
+		KubeClient:      c.kubeClientSet,
+		PodLister:       c.podsLister,
+		ConfigMapLister: c.configMapsLister,
+		ServiceLister:   c.servicesLister,
+	})
+}
+
 func (c *ModelServingController) CreatePodsForServingGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupIndex int, revision string, roles []workloadv1alpha1.Role) error {
 	servingGroupName := utils.GenerateServingGroupName(ms.Name, servingGroupIndex)
 	if cfg := utils.ParseDrainConfig(ms); cfg.Invalid {
@@ -3631,6 +3649,9 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 
 	if c.isServingGroupDeleted(ms, servingGroupName) {
 		klog.V(2).Infof("ServingGroup %s has been deleted", servingGroupName)
+		if err := c.runServingGroupDeletePlugins(ctx, ms, servingGroupName); err != nil {
+			return err
+		}
 		c.forgetGroupCleanup(ms.UID, servingGroupName)
 		c.store.DeleteServingGroup(utils.GetNamespaceName(ms), servingGroupName)
 		c.podDeletions.Delete(auxiliaryCleanupKey{uid: ms.UID, group: servingGroupName})
