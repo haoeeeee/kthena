@@ -465,7 +465,7 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 	}
 	id := utils.HashRoleID(x.role, x.id)
 	req := plugins.HookRequest{ModelServing: ms, ServingGroup: g.name, RoleName: x.role, RoleID: id,
-		Role: role.DeepCopy(), KubeClient: r.kubeClientSet, GroupInstanceID: g.id, RoleInstanceID: x.id, Revision: x.revision, RoleTemplateHash: hash}
+		Role: role.DeepCopy(), PodLister: r.podsLister, ConfigMapLister: r.configMapsLister, KubeClient: r.kubeClientSet, GroupInstanceID: g.id, RoleInstanceID: x.id, Revision: x.revision, RoleTemplateHash: hash}
 	if chain != nil {
 		if err := chain.OnRoleSync(r.ctx, &req); err != nil {
 			return err

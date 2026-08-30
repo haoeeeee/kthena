@@ -40,16 +40,18 @@ type HookResult struct {
 
 // HookRequest carries the context for plugin hook invocations.
 type HookRequest struct {
-	ModelServing  *workloadv1alpha1.ModelServing
-	ServingGroup  string
-	RoleName      string
-	RoleID        string
-	RoleIndex     int
-	Role          *workloadv1alpha1.Role
-	IsEntry       bool
-	Pod           *corev1.Pod
-	KubeClient    kubernetes.Interface
-	ServiceLister listerv1.ServiceLister
+	ModelServing    *workloadv1alpha1.ModelServing
+	ServingGroup    string
+	RoleName        string
+	RoleID          string
+	RoleIndex       int
+	Role            *workloadv1alpha1.Role
+	IsEntry         bool
+	Pod             *corev1.Pod
+	KubeClient      kubernetes.Interface
+	ServiceLister   listerv1.ServiceLister
+	PodLister       listerv1.PodLister
+	ConfigMapLister listerv1.ConfigMapLister
 	// Hash Role hooks receive the full identities and the applied layout.
 	GroupInstanceID  string
 	RoleInstanceID   string

@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -40,6 +41,7 @@ import (
 
 // ModelServingValidator handles validation of ModelServing resources.
 type ModelServingValidator struct {
+	KubeClient kubernetes.Interface
 	// PauseHashCreation only gates new objects during a control-plane upgrade.
 	PauseHashCreation bool
 }
@@ -71,6 +73,9 @@ func (v *ModelServingValidator) Handle(w http.ResponseWriter, r *http.Request) {
 		allowed, reason = v.validateModelServing(modelServing)
 	}
 
+	if allowed {
+		allowed, reason = validationResult(v.validateRanktablePlugin(r.Context(), modelServing))
+	}
 	// Create the admission response
 	admissionResponse := admissionv1.AdmissionResponse{
 		Allowed: allowed,
