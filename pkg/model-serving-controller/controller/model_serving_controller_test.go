@@ -323,6 +323,58 @@ func TestCreatePodAlreadyExistsRequeues(t *testing.T) {
 	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
 }
 
+func TestCreatePodAlreadyExistsDeletingOwnedPodRequeues(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: types.UID("ms-uid")},
+	}
+	h := newTestController(t, ms)
+	drainWorkqueue(t, h.controller.workqueue)
+
+	now := metav1.Now()
+	existing := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:              "ms-0-role-0-0",
+		Namespace:         ms.Namespace,
+		DeletionTimestamp: &now,
+		Labels: map[string]string{
+			workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+			workloadv1alpha1.GroupNameLabelKey:        "ms-0",
+			workloadv1alpha1.RoleLabelKey:             "role",
+			workloadv1alpha1.RoleIDKey:                "role-0",
+		},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
+			Kind:       workloadv1alpha1.ModelServingKind.Kind,
+			Name:       ms.Name,
+			UID:        ms.UID,
+		}},
+	}}
+	_, err := h.kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), existing, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	desired := existing.DeepCopy()
+	desired.DeletionTimestamp = nil
+	require.NoError(t, h.controller.createPod(context.Background(), ms, "ms-0", "role", "role-0", nil, desired, true, nil, "entry"))
+	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
+}
+
+func TestDeletePodParentListerMissRequeuesByLabel(t *testing.T) {
+	h := newTestController(t)
+	drainWorkqueue(t, h.controller.workqueue)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "ms-0-prefill-0-1",
+		Namespace: "default",
+		Labels: map[string]string{
+			workloadv1alpha1.ModelServingNameLabelKey: "ms",
+			workloadv1alpha1.GroupNameLabelKey:        "ms-0",
+			workloadv1alpha1.RoleLabelKey:             "prefill",
+			workloadv1alpha1.RoleIDKey:                "prefill-0",
+		},
+	}}
+
+	h.controller.deletePod(pod)
+	h.expectQueuedKey(namespacedKey("default", "ms"))
+}
+
 func TestDeletePodGroupEnqueues(t *testing.T) {
 	ms := newModelServingForDeleteTest("default", "ms")
 	h := newTestController(t, ms)
@@ -3033,6 +3085,142 @@ func TestManageRoleReplicas(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestManageRoleReplicasRoleRecreateMissingPodsDeletesRole(t *testing.T) {
+	roleName := "prefill"
+	role := workloadv1alpha1.Role{
+		Name:           roleName,
+		Replicas:       ptr.To[int32](1),
+		WorkerReplicas: 1,
+		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "entry", Image: "test-image"}},
+		}},
+		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "worker", Image: "test-image"}},
+		}},
+	}
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-ms", UID: types.UID("test-ms-uid")},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas:       ptr.To[int32](1),
+			RecoveryPolicy: workloadv1alpha1.RoleRecreate,
+			Template:       workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{role}},
+		},
+	}
+	// Keep the informer snapshot fixed while the API processes deletion.
+	controller := newAppliedHistoryController(t)
+	t.Cleanup(controller.workqueue.ShutDown)
+	drainWorkqueue(t, controller.workqueue)
+
+	groupName := utils.GenerateServingGroupName(ms.Name, 0)
+	roleID := utils.GenerateRoleID(roleName, 0)
+	revision := "rev-1"
+	recordTestRevision(t, controller.kubeClientSet, ms, revision)
+	roleTemplateHash, err := utils.RoleRevisionHash(ms, role.Name)
+	require.NoError(t, err)
+	nsn := utils.GetNamespaceName(ms)
+	controller.store.AddServingGroup(nsn, 0, revision)
+	require.NoError(t, controller.store.UpdateServingGroupStatus(nsn, groupName, datastore.ServingGroupRunning))
+	controller.store.AddRole(nsn, groupName, roleName, roleID, revision, roleTemplateHash)
+	require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, roleName, roleID, datastore.RoleRunning))
+
+	entryPod := utils.GenerateEntryPod(*role.DeepCopy(), ms, groupName, roleID, revision, roleTemplateHash)
+	_, err = controller.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), entryPod, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, controller.podsInformer.GetIndexer().Add(entryPod))
+
+	require.NoError(t, controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, role, 0, revision, true, nil))
+	require.Equal(t, datastore.RoleDeleting, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
+	_, err = controller.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(context.Background(), entryPod.Name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err))
+	require.Eventually(t, func() bool { return controller.workqueue.Len() > 0 }, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestManageRoleReplicasRoleRecreateCreatingRoleCompletesPods(t *testing.T) {
+	roleName := "prefill"
+	role := workloadv1alpha1.Role{
+		Name:           roleName,
+		Replicas:       ptr.To[int32](1),
+		WorkerReplicas: 1,
+		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "entry", Image: "test-image"}},
+		}},
+		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "worker", Image: "test-image"}},
+		}},
+	}
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-ms", UID: types.UID("test-ms-uid")},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas:       ptr.To[int32](1),
+			RecoveryPolicy: workloadv1alpha1.RoleRecreate,
+			Template:       workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{role}},
+		},
+	}
+	h := newTestController(t, ms)
+	controller := h.controller
+	drainWorkqueue(t, controller.workqueue)
+
+	groupName := utils.GenerateServingGroupName(ms.Name, 0)
+	roleID := utils.GenerateRoleID(roleName, 0)
+	revision := "rev-1"
+	recordTestRevision(t, h.kubeClient, ms, revision)
+	roleTemplateHash, err := utils.RoleRevisionHash(ms, role.Name)
+	require.NoError(t, err)
+	nsn := utils.GetNamespaceName(ms)
+	controller.store.AddServingGroup(nsn, 0, revision)
+	controller.store.AddRole(nsn, groupName, roleName, roleID, revision, roleTemplateHash)
+	require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, roleName, roleID, datastore.RoleCreating))
+
+	entryPod := utils.GenerateEntryPod(*role.DeepCopy(), ms, groupName, roleID, revision, roleTemplateHash)
+	_, err = h.kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), entryPod, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, controller.podsInformer.GetIndexer().Add(entryPod))
+
+	require.NoError(t, controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, role, 0, revision, true, nil))
+	require.Equal(t, datastore.RoleCreating, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
+	pods, err := h.kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{LabelSelector: labels.SelectorFromSet(map[string]string{
+		workloadv1alpha1.GroupNameLabelKey: groupName,
+		workloadv1alpha1.RoleLabelKey:      roleName,
+		workloadv1alpha1.RoleIDKey:         roleID,
+	}).String()})
+	require.NoError(t, err)
+	require.Len(t, pods.Items, 2)
+}
+
+func TestReconcileDeletingRoleUsesLiveCheckWhenInformerIsStale(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-ms", UID: types.UID("test-ms-uid")},
+	}
+	h := newTestController(t, ms)
+	controller := h.controller
+	drainWorkqueue(t, controller.workqueue)
+
+	groupName, roleName, roleID := "test-ms-0", "prefill", "prefill-0"
+	nsn := utils.GetNamespaceName(ms)
+	controller.store.AddRole(nsn, groupName, roleName, roleID, "rev-1", "role-template-hash")
+	require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, roleName, roleID, datastore.RoleDeleting))
+	stalePod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "test-ms-0-prefill-0-0",
+		Namespace: ms.Namespace,
+		Labels: map[string]string{
+			workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+			workloadv1alpha1.GroupNameLabelKey:        groupName,
+			workloadv1alpha1.RoleLabelKey:             roleName,
+			workloadv1alpha1.RoleIDKey:                roleID,
+		},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: workloadv1alpha1.SchemeGroupVersion.String(), Kind: workloadv1alpha1.ModelServingKind.Kind, Name: ms.Name, UID: ms.UID,
+		}},
+	}}
+	require.NoError(t, controller.podsInformer.GetIndexer().Add(stalePod))
+
+	require.NoError(t, controller.DeleteRole(context.Background(), ms, groupName, roleName, roleID))
+	require.Equal(t, datastore.RoleDeleting, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
+	require.NoError(t, controller.DeleteRole(context.Background(), ms, groupName, roleName, roleID))
+	require.Equal(t, datastore.RoleNotFound, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
+	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
 }
 
 func TestManageRoleReplicasUsesMaxSurgeDuringRoleRollingUpdate(t *testing.T) {
