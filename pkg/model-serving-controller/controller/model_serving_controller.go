@@ -447,7 +447,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	if c.enqueueHashChild(newPod) {
 		if newPod.Status.Phase == corev1.PodRunning && newPod.DeletionTimestamp == nil {
 			if current, err := c.podsLister.Pods(newPod.Namespace).Get(newPod.Name); err == nil && current.UID == newPod.UID && current.Status.Phase == corev1.PodRunning && current.DeletionTimestamp == nil {
-				c.notifyHashPod(current)
+				c.notifyHashPod(current, false)
 			}
 		}
 		return
@@ -503,7 +503,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 
 	inPlaceState := inplace.StateOf(newPod)
 	if newPod.Status.Phase == corev1.PodRunning {
-		if err = c.handleRunningPod(ms, servingGroupName, newPod); err != nil {
+		if err = c.notifyPodPlugins(ms, servingGroupName, newPod, false); err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
 	}
@@ -589,6 +589,7 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 	}
 
 	if c.enqueueHashChild(pod) {
+		c.notifyHashPod(pod, true)
 		return
 	}
 	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(pod)
@@ -611,6 +612,10 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 	// skip handling if pod revision mismatches serving group revision or owner mismatch
 	if c.shouldSkipHandling(ms, servingGroupName, pod) {
 		return
+	}
+
+	if err := c.notifyPodPlugins(ms, servingGroupName, pod, true); err != nil {
+		klog.Errorf("failed to execute OnPodDelete for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
 
 	if c.handleDeletionInProgress(ms, servingGroupName, roleName, roleID) {
@@ -2294,7 +2299,7 @@ func (c *ModelServingController) outdatedRolesInRound(ctx context.Context, ms *w
 }
 
 // Hash events bypass the Index store and its lifecycle callbacks.
-func (c *ModelServingController) notifyHashPod(pod *corev1.Pod) {
+func (c *ModelServingController) notifyHashPod(pod *corev1.Pod, deleted bool) {
 	ms, group, err := c.getModelServingByChildResource(pod)
 	if err != nil || ms.Spec.ReplicaIdentity != workloadv1alpha1.ReplicaIdentityHash || ms.DeletionTimestamp != nil || len(ms.Spec.Plugins) == 0 || !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
 		return
@@ -2302,12 +2307,12 @@ func (c *ModelServingController) notifyHashPod(pod *corev1.Pod) {
 	if _, err := hashIdentity(ms, pod); err != nil {
 		return
 	}
-	if err := c.handleRunningPod(ms, group, pod); err != nil {
+	if err := c.notifyPodPlugins(ms, group, pod, deleted); err != nil {
 		klog.Errorf("notify plugins for Hash pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
 }
 
-func (c *ModelServingController) handleRunningPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
+func (c *ModelServingController) notifyPodPlugins(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod, deleted bool) error {
 	chain, err := c.buildPluginChain(ms)
 	if err != nil {
 		return fmt.Errorf("build plugin chain: %w", err)
@@ -2315,7 +2320,11 @@ func (c *ModelServingController) handleRunningPod(ms *workloadv1alpha1.ModelServ
 	if chain == nil {
 		return nil
 	}
-	return chain.OnPodRunning(context.Background(), &plugins.HookRequest{
+	hook := chain.OnPodRunning
+	if deleted {
+		hook = chain.OnPodDelete
+	}
+	return hook(context.Background(), &plugins.HookRequest{
 		ModelServing:    ms,
 		ServingGroup:    servingGroupName,
 		RoleName:        utils.GetRoleName(pod),

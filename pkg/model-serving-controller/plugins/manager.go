@@ -206,6 +206,28 @@ func (c *Chain) OnPodReady(ctx context.Context, req *HookRequest) error {
 	return nil
 }
 
+// OnPodDelete executes plugins' delete hooks in order.
+func (c *Chain) OnPodDelete(ctx context.Context, req *HookRequest) error {
+	if c == nil {
+		return nil
+	}
+	for _, entry := range c.entries {
+		if !shouldRun(entry.spec, req) {
+			continue
+		}
+		hook, ok := entry.plugin.(interface {
+			OnPodDelete(context.Context, *HookRequest) error
+		})
+		if !ok {
+			continue
+		}
+		if err := hook.OnPodDelete(ctx, req); err != nil {
+			return fmt.Errorf("plugin %s OnPodDelete: %w", entry.plugin.Name(), err)
+		}
+	}
+	return nil
+}
+
 // OnRoleSync executes Role sync hooks in plugin order.
 func (c *Chain) OnRoleSync(ctx context.Context, req *HookRequest) error {
 	if c == nil {
