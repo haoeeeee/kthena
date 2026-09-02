@@ -8593,6 +8593,8 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 				},
 			}
 
+			require.True(t, podOwnedForDeletion(pod, ms), "the fixture must exercise the owned Pod deletion path")
+
 			service := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      utils.GeneratePodName(sgName, roleID, 0),
