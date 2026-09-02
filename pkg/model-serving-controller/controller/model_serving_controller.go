@@ -445,6 +445,11 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		c.enqueueHashChild(old)
 	}
 	if c.enqueueHashChild(newPod) {
+		if newPod.Status.Phase == corev1.PodRunning && newPod.DeletionTimestamp == nil {
+			if current, err := c.podsLister.Pods(newPod.Namespace).Get(newPod.Name); err == nil && current.UID == newPod.UID && current.Status.Phase == corev1.PodRunning && current.DeletionTimestamp == nil {
+				c.notifyHashPod(current)
+			}
+		}
 		return
 	}
 
@@ -497,6 +502,12 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	}
 
 	inPlaceState := inplace.StateOf(newPod)
+	if newPod.Status.Phase == corev1.PodRunning {
+		if err = c.handleRunningPod(ms, servingGroupName, newPod); err != nil {
+			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
+		}
+	}
+
 	switch {
 	case inPlaceState.InProgress() && (utils.IsPodFailed(newPod) || inPlaceState.UnexpectedRestart(newPod)):
 		// A crash during an in-place update is not covered by the expected restarts and must be recovered.
@@ -2280,6 +2291,42 @@ func (c *ModelServingController) outdatedRolesInRound(ctx context.Context, ms *w
 		return cmp.Compare(bOrdinal, aOrdinal)
 	})
 	return outdatedRoles, newUnavailable
+}
+
+// Hash events bypass the Index store and its lifecycle callbacks.
+func (c *ModelServingController) notifyHashPod(pod *corev1.Pod) {
+	ms, group, err := c.getModelServingByChildResource(pod)
+	if err != nil || ms.Spec.ReplicaIdentity != workloadv1alpha1.ReplicaIdentityHash || ms.DeletionTimestamp != nil || len(ms.Spec.Plugins) == 0 || !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
+		return
+	}
+	if _, err := hashIdentity(ms, pod); err != nil {
+		return
+	}
+	if err := c.handleRunningPod(ms, group, pod); err != nil {
+		klog.Errorf("notify plugins for Hash pod %s/%s: %v", pod.Namespace, pod.Name, err)
+	}
+}
+
+func (c *ModelServingController) handleRunningPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
+	chain, err := c.buildPluginChain(ms)
+	if err != nil {
+		return fmt.Errorf("build plugin chain: %w", err)
+	}
+	if chain == nil {
+		return nil
+	}
+	return chain.OnPodRunning(context.Background(), &plugins.HookRequest{
+		ModelServing:    ms,
+		ServingGroup:    servingGroupName,
+		RoleName:        utils.GetRoleName(pod),
+		RoleID:          utils.GetRoleID(pod),
+		IsEntry:         pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
+		Pod:             pod,
+		PodLister:       c.podsLister,
+		ConfigMapLister: c.configMapsLister,
+		KubeClient:      c.kubeClientSet,
+		ServiceLister:   c.servicesLister,
+	})
 }
 
 func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
