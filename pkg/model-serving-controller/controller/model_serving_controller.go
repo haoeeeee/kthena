@@ -1000,6 +1000,10 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
 		return fmt.Errorf("cannot get servingGroup of modelServing: %s from map: %v", ms.GetName(), err)
 	}
+	servingGroupList, err = c.pruneDeletedServingGroups(ctx, ms, servingGroupList)
+	if err != nil {
+		return err
+	}
 	replicas := modelServingReplicas(ms)
 	expectedCount := replicas
 	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
@@ -1068,6 +1072,28 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 		}
 	}
 	return nil
+}
+
+func (c *ModelServingController) pruneDeletedServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup) ([]datastore.ServingGroup, error) {
+	if len(servingGroupList) == 0 {
+		return servingGroupList, nil
+	}
+	kept := make([]datastore.ServingGroup, 0, len(servingGroupList))
+	for _, servingGroup := range servingGroupList {
+		if servingGroup.Status != datastore.ServingGroupDeleting || !c.isServingGroupDeleted(ms, servingGroup.Name) {
+			kept = append(kept, servingGroup)
+			continue
+		}
+		// Complete the same UID-fenced cleanup as the pending-deletion worker.
+		// A cache miss alone must not release a replacement's identity.
+		if err := c.deleteServingGroup(ctx, ms, servingGroup.Name); err != nil {
+			return nil, err
+		}
+		if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroup.Name) == datastore.ServingGroupDeleting {
+			kept = append(kept, servingGroup)
+		}
+	}
+	return kept, nil
 }
 
 // hasUpdateableOutdatedServingGroup derives the temporary capacity requirement
@@ -2844,7 +2870,34 @@ func (c *ModelServingController) isServingGroupDeleted(ms *workloadv1alpha1.Mode
 			return false
 		}
 	}
-	return len(pgs) == 0 && len(pods) == 0
+	return len(filterPodGroupsOwnedByModelServing(pgs, ms.UID)) == 0 && len(filterPodsOwnedByModelServing(pods, ms.UID)) == 0
+}
+
+func filterPodsOwnedByModelServing(pods []*corev1.Pod, uid types.UID) []*corev1.Pod {
+	owned := make([]*corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if isOwnedByCurrentModelServing(pod, uid) {
+			owned = append(owned, pod)
+		}
+	}
+	return owned
+}
+
+func filterPodGroupsOwnedByModelServing(podGroups []*schedulingv1beta1.PodGroup, uid types.UID) []*schedulingv1beta1.PodGroup {
+	owned := make([]*schedulingv1beta1.PodGroup, 0, len(podGroups))
+	for _, podGroup := range podGroups {
+		if isOwnedByCurrentModelServing(podGroup, uid) {
+			owned = append(owned, podGroup)
+		}
+	}
+	return owned
+}
+
+func isOwnedByCurrentModelServing(obj metav1.Object, uid types.UID) bool {
+	if uid == "" {
+		return true
+	}
+	return utils.IsOwnedByModelServingWithUID(obj, uid)
 }
 
 func (c *ModelServingController) isRoleDeleted(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) bool {
@@ -3739,7 +3792,8 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 		return fmt.Errorf("failed to delete pods of ServingGroup %s: %v", servingGroupName, err)
 	}
 
-	if names, _, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector); getErr != nil {
+	names, empty, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
+	if getErr != nil {
 		return getErr
 	} else if len(names) > 0 {
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for ServingGroup identity reconciliation", names))
@@ -3754,7 +3808,7 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 		}
 	}
 
-	if c.isServingGroupDeleted(ms, servingGroupName) {
+	if empty && c.isServingGroupDeleted(ms, servingGroupName) {
 		klog.V(2).Infof("ServingGroup %s has been deleted", servingGroupName)
 		if err := c.runServingGroupDeletePlugins(ctx, ms, servingGroupName); err != nil {
 			return err
