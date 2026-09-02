@@ -168,6 +168,28 @@ func (c *Chain) PluginWithoutInPlaceUpdate() (string, bool) {
 	return "", false
 }
 
+// OnPodRunning executes plugins' running hooks in order.
+func (c *Chain) OnPodRunning(ctx context.Context, req *HookRequest) error {
+	if c == nil {
+		return nil
+	}
+	for _, entry := range c.entries {
+		if !shouldRun(entry.spec, req) {
+			continue
+		}
+		hook, ok := entry.plugin.(interface {
+			OnPodRunning(context.Context, *HookRequest) error
+		})
+		if !ok {
+			continue
+		}
+		if err := hook.OnPodRunning(ctx, req); err != nil {
+			return fmt.Errorf("plugin %s OnPodRunning: %w", entry.plugin.Name(), err)
+		}
+	}
+	return nil
+}
+
 // OnPodReady executes plugins' ready hooks in order.
 func (c *Chain) OnPodReady(ctx context.Context, req *HookRequest) error {
 	if c == nil {
