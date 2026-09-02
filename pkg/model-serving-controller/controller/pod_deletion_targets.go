@@ -106,14 +106,14 @@ func podOwnedForDeletion(pod *corev1.Pod, ms *workload.ModelServing) bool {
 		owner.Kind == workload.ModelServingKind.Kind && owner.APIVersion == workload.SchemeGroupVersion.String()
 }
 
-// replacements reports live Pods excluded from this deletion decision. The
+// replacements reports excluded live Pods and whether the selector is empty. The
 // caller must wait/reconcile their identity, never expand the original targets.
-func (d *podDeletionTargets) replacements(ctx context.Context, client kubernetes.Interface, namespace string, selector labels.Selector) ([]string, error) {
+func (d *podDeletionTargets) replacements(ctx context.Context, client kubernetes.Interface, namespace string, selector labels.Selector) ([]string, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var names []string
 	for _, pod := range pods.Items {
@@ -122,5 +122,5 @@ func (d *podDeletionTargets) replacements(ctx context.Context, client kubernetes
 		}
 	}
 	slices.Sort(names)
-	return names, nil
+	return names, len(pods.Items) == 0, nil
 }

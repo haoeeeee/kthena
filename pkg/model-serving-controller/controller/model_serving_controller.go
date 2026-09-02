@@ -596,6 +596,7 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 	// ms is nil means the modelserving is deleted
 	// delete the pod
 	if ms == nil {
+		c.enqueueModelServingByChildResourceAfter(pod, enqueueAfter)
 		klog.Warningf("ModelServing of deleted pod: %s not found, might be already deleted", pod.Name)
 		return
 	}
@@ -693,6 +694,7 @@ func (c *ModelServingController) deleteService(obj interface{}) {
 	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(svc)
 	// ms is nil means the modelserving is deleted
 	if ms == nil {
+		c.enqueueModelServingByChildResourceAfter(svc, enqueueAfter)
 		klog.Warningf("ModelServing of deleted service: %s not found, might be already deleted", svc.Name)
 		return
 	}
@@ -751,6 +753,9 @@ func (c *ModelServingController) deletePodGroup(obj interface{}) {
 }
 
 func (c *ModelServingController) enqueueModelServing(ms *workloadv1alpha1.ModelServing) {
+	if c.workqueue == nil {
+		return
+	}
 	var key string
 	var err error
 	if key, err = cache.MetaNamespaceKeyFunc(ms); err != nil {
@@ -761,6 +766,9 @@ func (c *ModelServingController) enqueueModelServing(ms *workloadv1alpha1.ModelS
 }
 
 func (c *ModelServingController) enqueueModelServingAfter(ms *workloadv1alpha1.ModelServing, duration time.Duration) {
+	if c.workqueue == nil {
+		return
+	}
 	var key string
 	var err error
 	if key, err = cache.MetaNamespaceKeyFunc(ms); err != nil {
@@ -768,6 +776,12 @@ func (c *ModelServingController) enqueueModelServingAfter(ms *workloadv1alpha1.M
 		return
 	}
 	c.workqueue.AddAfter(key, duration)
+}
+
+func (c *ModelServingController) enqueueModelServingByChildResourceAfter(obj metav1.Object, delay time.Duration) {
+	if name := obj.GetLabels()[workloadv1alpha1.ModelServingNameLabelKey]; name != "" && c.workqueue != nil {
+		c.workqueue.AddAfter(obj.GetNamespace()+"/"+name, delay)
+	}
 }
 
 func (c *ModelServingController) worker(ctx context.Context) {
@@ -1721,6 +1735,27 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		if err != nil {
 			return err
 		}
+		// Only a previously running Role has a complete membership to recover.
+		// Confirm the gap before deleting survivors on a potentially stale informer event.
+		if ms.Spec.RecoveryPolicy == workloadv1alpha1.RoleRecreate && roleObj.Status == datastore.RoleRunning && !rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, false) {
+			live, err := c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: groupName, workloadv1alpha1.RoleLabelKey: targetRole.Name, workloadv1alpha1.RoleIDKey: roleObj.Name}.AsSelector())
+			if err != nil {
+				return err
+			}
+			if len(live) < 1+int(roleToApply.WorkerReplicas) {
+				key := utils.GetNamespaceName(ms)
+				if c.store.GetServingGroupStatus(key, groupName) == datastore.ServingGroupRunning {
+					if err := c.store.UpdateServingGroupStatus(key, groupName, datastore.ServingGroupCreating); err != nil {
+						return err
+					}
+				}
+				if err := c.DeleteRole(ctx, ms, groupName, targetRole.Name, roleObj.Name); err != nil {
+					return err
+				}
+				continue
+			}
+			pods = live
+		}
 		status := datastore.RoleCreating
 		if rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, true) {
 			status = datastore.RoleRunning
@@ -1849,8 +1884,6 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 		workloadv1alpha1.RoleIDKey:         roleID,
 	})
 
-	// If the role is already in the deletion process, no further processing will be done.
-
 	err := c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, roleID, datastore.RoleDeleting)
 	klog.V(4).Infof("Setting role %s/%s status to Deleting", ms.GetName(), roleID)
 	if err != nil {
@@ -1870,13 +1903,14 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 	if deleteErr = c.prepareRoleCleanup(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
 		return deleteErr
 	}
-	podTargets, _ := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{})
+	podTargets, retry := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{})
 	deleteErr = podTargets.(*podDeletionTargets).Delete(ctx, c.kubeClientSet, ms, selector)
 	if deleteErr != nil {
 		klog.Errorf("failed to delete pods of role %s/%s: %v", groupName, roleID, deleteErr)
 		return deleteErr
 	}
-	if names, err := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector); err != nil {
+	names, empty, err := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
+	if err != nil {
 		return err
 	} else if len(names) > 0 {
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for Role identity reconciliation", names))
@@ -1889,7 +1923,9 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 	// Once the role's pods are fully deleted, remove the role from the store.
 	// Note: This measure is taken to prevent the Role’s resources from being deleted before the current function execution has completed,
 	// which would prevent them from being queued for re-coordination.
-	if c.isRoleDeleted(ms, groupName, roleName, roleID) {
+	// The replacement check already lists live Pods. On retry, this also
+	// confirms completion when the informer still contains the original Pod.
+	if empty && (retry || c.isRoleDeleted(ms, groupName, roleName, roleID)) {
 		klog.V(2).Infof("Role %s of ServingGroup %s has been deleted", roleID, groupName)
 		c.store.DeleteRole(utils.GetNamespaceName(ms), groupName, roleName, roleID)
 		c.roleCleanups.Delete(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID})
@@ -1897,6 +1933,8 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 		// Re-enqueue the ModelServing for reconciliation after the role has been deleted
 		// so the controller can recreate any missing resources if needed.
 		c.enqueueModelServing(ms)
+	} else {
+		c.enqueueModelServingAfter(ms, enqueueAfter)
 	}
 	return nil
 }
@@ -3605,6 +3643,10 @@ func (c *ModelServingController) createPod(
 			if getErr != nil {
 				return fmt.Errorf("failed to verify existing %s pod %s: %v", roleKind, pod.Name, getErr)
 			}
+			if utils.IsOwnedByModelServingWithUID(existing, ms.UID) && existing.DeletionTimestamp != nil {
+				c.enqueueModelServingAfter(ms, enqueueAfter)
+				return nil
+			}
 			existingRoleTemplateHash := utils.ObjectRoleTemplateHash(existing)
 			expectedRoleTemplateHash := utils.ObjectRoleTemplateHash(pod)
 			roleTemplateHashMatches := existingRoleTemplateHash == "" || expectedRoleTemplateHash == "" || existingRoleTemplateHash == expectedRoleTemplateHash
@@ -3636,6 +3678,15 @@ func (c *ModelServingController) createPod(
 					utils.ObjectRevision(existing), utils.ObjectRevision(pod),
 					existingRoleTemplateHash, expectedRoleTemplateHash)
 			}
+			if utils.IsPodFailed(existing) && podOwnedForDeletion(existing, ms) {
+				uid := existing.UID
+				if err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(ctx, existing.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+				c.enqueueModelServingAfter(ms, enqueueAfter)
+				return nil
+			}
+
 		} else {
 			return fmt.Errorf("failed to create %s pod %s: %v", roleKind, pod.Name, err)
 		}
@@ -3688,7 +3739,7 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 		return fmt.Errorf("failed to delete pods of ServingGroup %s: %v", servingGroupName, err)
 	}
 
-	if names, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector); getErr != nil {
+	if names, _, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector); getErr != nil {
 		return getErr
 	} else if len(names) > 0 {
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for ServingGroup identity reconciliation", names))
