@@ -205,15 +205,24 @@ func ModelServingAtRevision(ms *workloadv1alpha1.ModelServing, cr *appsv1.Contro
 	return result, nil
 }
 
-// ExcessHashHistory orders an owned, unreferenced slice in place, oldest
-// first. Observation and live cleanup must charge the same retention limit.
-// The API server defaults the limit to 10. Keep the pre-defaulting cleanup
-// behavior for legacy objects lacking the field.
+func unusedHistoryLimit(ms *workloadv1alpha1.ModelServing) int {
+	if ms.Spec.RevisionHistoryLimit != nil {
+		return max(0, int(*ms.Spec.RevisionHistoryLimit))
+	}
+	// Preserve the existing cleanup policy for legacy Hash objects.
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		return 0
+	}
+	return 10
+}
+
+// ExcessHashHistory orders unreferenced snapshots oldest first. Hash
+// observation and live cleanup must use the same retention limit.
 func ExcessHashHistory(ms *workloadv1alpha1.ModelServing, unused []*appsv1.ControllerRevision) []*appsv1.ControllerRevision {
-	if ms.Spec.ReplicaIdentity != workloadv1alpha1.ReplicaIdentityHash || ms.Spec.RevisionHistoryLimit == nil {
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash && ms.Spec.RevisionHistoryLimit == nil {
 		return unused
 	}
-	keep := max(0, int(*ms.Spec.RevisionHistoryLimit))
+	keep := unusedHistoryLimit(ms)
 	if keep >= len(unused) {
 		return nil
 	}
@@ -263,6 +272,21 @@ func CleanupOldControllerRevisions(
 	for _, referencedRevision := range referencedRevisions {
 		if referencedRevision != "" {
 			preservedRevisionNames[GenerateControllerRevisionName(ms.Name, referencedRevision)] = struct{}{}
+		}
+	}
+
+	// The live Pod scan can only shrink the candidate set. Avoid a
+	// namespace-wide LIST when Index history is already within budget.
+	if ms.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityIndex {
+		candidates := 0
+		for i := range list.Items {
+			cr := &list.Items[i]
+			if _, protected := preservedRevisionNames[cr.Name]; !protected && controlledByModelServing(cr, ms) {
+				candidates++
+			}
+		}
+		if candidates <= unusedHistoryLimit(ms) {
+			return nil
 		}
 	}
 
@@ -329,11 +353,17 @@ func CleanupOldControllerRevisions(
 			return err
 		}
 		err := client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, revision.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &revision.UID}})
-		if err != nil && !apierrors.IsNotFound(err) {
-			if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
-				return fmt.Errorf("delete old ControllerRevision %s: %w", revision.Name, err)
+		// A UID conflict means this Index cleanup decision is stale. Never
+		// retry it inside the status conflict loop against a replacement.
+		if apierrors.IsConflict(err) && ms.Spec.ReplicaIdentity.Effective() == workloadv1alpha1.ReplicaIdentityIndex {
+			current, getErr := client.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, revision.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(getErr) || (getErr == nil && current.UID != revision.UID) {
+				continue
 			}
-			klog.Warningf("Failed to delete old ControllerRevision %s/%s: %v", ms.Namespace, revision.Name, err)
+			return fmt.Errorf("delete old ControllerRevision %s: %v", revision.Name, err)
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete old ControllerRevision %s: %w", revision.Name, err)
 		} else {
 			deletedCount++
 			klog.V(4).Infof("Deleted old ControllerRevision %s/%s", ms.Namespace, revision.Name)

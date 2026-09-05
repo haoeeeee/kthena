@@ -3019,7 +3019,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 				needsUpdate := copy.Status.CurrentRevision != currentRevision || copy.Status.UpdateRevision != revision || copy.Status.LabelSelector != selector || conditionChanged
 				// If previously there were unschedulable replicas or timestamp, we need to update the status accordingly.
 				needsUpdate = needsUpdate || copy.Status.UnschedulableReplicas != 0 || copy.Status.UnschedulableSince != nil
-				if roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0 {
+				if modelServingReplicas(latestMS) == 0 {
 					needsUpdate = needsUpdate || copy.Status.Replicas != 0 || copy.Status.AvailableReplicas != 0 || copy.Status.CurrentReplicas != 0 || copy.Status.UpdatedReplicas != 0 || copy.Status.ObservedGeneration != latestMS.Generation
 					copy.Status.Replicas, copy.Status.AvailableReplicas = 0, 0
 					copy.Status.CurrentReplicas, copy.Status.UpdatedReplicas = 0, 0
@@ -3035,7 +3035,12 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 					copy.Status.UpdateRevision = revision
 					copy.Status.LabelSelector = selector
 					_, updateErr := c.modelServingClient.WorkloadV1alpha1().ModelServings(copy.GetNamespace()).UpdateStatus(context.TODO(), copy, metav1.UpdateOptions{})
-					return updateErr
+					if updateErr != nil {
+						return updateErr
+					}
+				}
+				if modelServingReplicas(latestMS) == 0 && !hasProtectedReplicas(latestMS) && c.revisionHistory(ctx, ms).errors() == nil {
+					return utils.CleanupOldControllerRevisions(ctx, c.kubeClientSet, copy)
 				}
 				return nil
 			}
@@ -3198,10 +3203,8 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 			copy.Status.UnschedulableSince = oldestUnschedulable
 		}
 
-		revisionUpdated := false
 		if copy.Status.CurrentRevision != currentRevision || copy.Status.UpdateRevision != updateRevision {
 			shouldUpdate = true
-			revisionUpdated = true
 			copy.Status.CurrentRevision = currentRevision
 			copy.Status.UpdateRevision = updateRevision
 		}
@@ -3255,12 +3258,12 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 				}
 				c.emitRoleStatusEvent(latestMS, eventType, coordinationCondition.Reason, coordinationCondition.Message)
 			}
-			// Clean up old revisions only after roles have been updated (revision status changed)
-			if revisionUpdated && !progressActive && !rolloutActive && !hasProtectedReplicas(latestMS) && c.revisionHistory(ctx, ms).errors() == nil {
-				if cleanupErr := utils.CleanupOldControllerRevisions(context.TODO(), c.kubeClientSet, copy, referencedRevisions...); cleanupErr != nil {
-					klog.Warningf("Failed to cleanup old ControllerRevisions after updating revision status for ModelServing %s/%s: %v", copy.Namespace, copy.Name, cleanupErr)
-				}
-			}
+		}
+
+		// Live references can disappear after status converges. Retry cleanup
+		// independently of status writes, but never collect uncertain history.
+		if !progressActive && !rolloutActive && !hasProtectedReplicas(latestMS) && c.revisionHistory(ctx, ms).errors() == nil {
+			return utils.CleanupOldControllerRevisions(ctx, c.kubeClientSet, copy, referencedRevisions...)
 		}
 
 		return nil
