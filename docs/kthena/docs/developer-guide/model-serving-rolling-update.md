@@ -19,6 +19,12 @@ History cleanup preserves the current and update revisions and every revision re
 
 An oversized partition freezes template updates for desired ordinals below its boundary without changing the configured value. Shrinking replicas to zero is allowed while retaining that boundary. Explicit scale-to-zero removes both ordinary and marked surge instances, including surge instances below partition; it uses the normal deletion lifecycle rather than rollout availability checks. With nonzero desired Role membership and no rollout-version protection blocking the template, a new template reconciled while `spec.replicas` is zero becomes the completed `currentRevision`; a later expansion uses that revision even below partition. Submitting the template change and expansion together instead restores protected ordinals from the preceding `currentRevision`. This applies to both rollout types. Scaling the Roles themselves to zero does not establish a new completed baseline for the entire ModelServing.
 
+## Index revision history
+
+The controller persists the target ControllerRevision before creating or replacing Pods. Once rollout completes and partitions no longer require historical templates, cleanup retains the current and update revisions and snapshots referenced by ServingGroups, Roles and live Pods, including terminating Pods. Unchanged Roles can still use older templates after a partial update.
+
+`spec.revisionHistoryLimit` defaults to 10 and counts only unused snapshots. A limit of zero removes all eligible unused snapshots. Cleanup retries even when status has already converged.
+
 ## ServingGroup rolling update
 
 When a protected replica is missing and must be recreated, the ordinal itself selects the template: a missing ordinal below `partition` uses `CurrentRevision` and its historical template, while other missing ordinals use `UpdateRevision` and the current template. Before creating a `ServingGroup` that references a new revision, the controller must successfully persist its `ControllerRevision`; otherwise reconciliation stops and retries without creating a partial `ServingGroup`.

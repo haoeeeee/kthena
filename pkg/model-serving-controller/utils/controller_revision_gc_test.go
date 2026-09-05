@@ -36,6 +36,7 @@ import (
 func TestRevisionGCRetainsSourcesForLiveAndInPlaceReferences(t *testing.T) {
 	ctx := context.Background()
 	ms := revisionTestModelServing(revisionTestRole("decode", "image"))
+	ms.Spec.RevisionHistoryLimit = new(int32) // Collect every unused snapshot.
 	ms.ObjectMeta = metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "owner"}
 	ms.Status.CurrentRevision, ms.Status.UpdateRevision = "latest", "latest"
 	client := kubefake.NewSimpleClientset()
@@ -122,6 +123,7 @@ func TestRevisionGCRetainsLiveOwnedPodReferences(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			ctx := context.Background()
 			ms := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "ms-uid"}, Status: workload.ModelServingStatus{CurrentRevision: "target", UpdateRevision: "target"}}
+			ms.Spec.RevisionHistoryLimit = new(int32) // Collect every unused snapshot.
 			client := kubefake.NewSimpleClientset()
 			cr, err := CreateControllerRevision(ctx, client, ms, "old", []workload.Role{{Name: "decode"}})
 			require.NoError(t, err)
@@ -178,6 +180,7 @@ func TestRevisionGCRetainsUnfinishedTargetAfterRetarget(t *testing.T) {
 		t.Run(raw, func(t *testing.T) {
 			ctx := context.Background()
 			ms := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "ms-uid"}, Status: workload.ModelServingStatus{CurrentRevision: "a", UpdateRevision: "c"}}
+			ms.Spec.RevisionHistoryLimit = new(int32) // Collect every unused snapshot.
 			client := kubefake.NewSimpleClientset()
 			target, err := CreateControllerRevision(ctx, client, ms, "b", []workload.Role{{Name: "infer"}})
 			require.NoError(t, err)
@@ -201,6 +204,7 @@ func TestRevisionGCRetainsUnfinishedTargetAfterRetarget(t *testing.T) {
 func TestRevisionGCObservationFailureAndForeignRevisionSafety(t *testing.T) {
 	ctx := context.Background()
 	ms := &workload.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "ms-uid"}}
+	ms.Spec.RevisionHistoryLimit = new(int32) // Collect every unused snapshot.
 	for _, mode := range []string{"pod-list-failure", "wrong-uid", "wrong-name", "wrong-kind", "wrong-api", "not-controller", "replacement-uid"} {
 		t.Run(mode, func(t *testing.T) {
 			client := kubefake.NewSimpleClientset()
