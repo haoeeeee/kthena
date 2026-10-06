@@ -66,6 +66,10 @@ func (p *PodRanktablePlugin) Name() string {
 	return PluginName
 }
 
+func (p *PodRanktablePlugin) OnRoleSync(context.Context, *plugins.HookRequest) error {
+	return nil
+}
+
 func (p *PodRanktablePlugin) OnPodCreate(ctx context.Context, req *plugins.HookRequest) error {
 	ms := req.ModelServing
 
@@ -128,6 +132,10 @@ func (p *PodRanktablePlugin) OnPodRunning(ctx context.Context, req *plugins.Hook
 
 func (p *PodRanktablePlugin) OnPodReady(ctx context.Context, req *plugins.HookRequest) error {
 	return nil
+}
+
+func (p *PodRanktablePlugin) OnPodTerminating(ctx context.Context, req *plugins.HookRequest) error {
+	return p.updateRanktableFromPods(ctx, req, "OnPodTerminating")
 }
 
 func (p *PodRanktablePlugin) OnPodDelete(ctx context.Context, req *plugins.HookRequest) error {

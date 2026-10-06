@@ -65,8 +65,13 @@ func (p *PodDiscoveryPlugin) Name() string {
 	return p.name
 }
 
-func (p *PodDiscoveryPlugin) OnPodRunning(context.Context, *HookRequest) error         { return nil }
-func (p *PodDiscoveryPlugin) OnPodDelete(context.Context, *HookRequest) error          { return nil }
+func (p *PodDiscoveryPlugin) OnPodRunning(context.Context, *HookRequest) error { return nil }
+func (p *PodDiscoveryPlugin) OnPodDelete(ctx context.Context, req *HookRequest) error {
+	return p.syncDiscovery(ctx, req, false)
+}
+func (p *PodDiscoveryPlugin) OnPodTerminating(ctx context.Context, req *HookRequest) error {
+	return p.syncDiscovery(ctx, req, false)
+}
 func (p *PodDiscoveryPlugin) OnRoleSync(context.Context, *HookRequest) error           { return nil }
 func (p *PodDiscoveryPlugin) OnRoleDelete(context.Context, *HookRequest) error         { return nil }
 func (p *PodDiscoveryPlugin) OnServingGroupDelete(context.Context, *HookRequest) error { return nil }
@@ -110,6 +115,10 @@ func (p *PodDiscoveryPlugin) OnPodCreate(ctx context.Context, req *HookRequest) 
 }
 
 func (p *PodDiscoveryPlugin) OnPodReady(ctx context.Context, req *HookRequest) error {
+	return p.syncDiscovery(ctx, req, true)
+}
+
+func (p *PodDiscoveryPlugin) syncDiscovery(ctx context.Context, req *HookRequest, allowCreate bool) error {
 	if req.KubeClient == nil {
 		klog.Warningf("KubeClient is nil in HookRequest for plugin %s, skipping OnPodReady", p.Name())
 		return nil
@@ -135,7 +144,12 @@ func (p *PodDiscoveryPlugin) OnPodReady(ctx context.Context, req *HookRequest) e
 		roleIPs := make(map[string][]string)
 
 		for _, pod := range pods.Items {
-			// Check if pod is ready and has an IP
+			if pod.DeletionTimestamp != nil || (req.ModelServing.UID != "" && !metav1.IsControlledBy(&pod, req.ModelServing)) {
+				continue
+			}
+			if req.ModelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash && !utils.HasHashGroupIdentity(&pod, req.ModelServing, req.GroupInstanceID) {
+				continue
+			}
 			if pod.Status.PodIP == "" {
 				continue
 			}
@@ -170,6 +184,9 @@ func (p *PodDiscoveryPlugin) OnPodReady(ctx context.Context, req *HookRequest) e
 		cm, err := req.KubeClient.CoreV1().ConfigMaps(namespace).Get(ctx, cmName, metav1.GetOptions{})
 		if err != nil {
 			if errors.IsNotFound(err) {
+				if !allowCreate {
+					return true, nil
+				}
 				// Create
 				newCM := &corev1.ConfigMap{
 					ObjectMeta: metav1.ObjectMeta{
@@ -201,6 +218,9 @@ func (p *PodDiscoveryPlugin) OnPodReady(ctx context.Context, req *HookRequest) e
 			return false, err
 		}
 
+		if req.ModelServing.UID != "" && !metav1.IsControlledBy(cm, req.ModelServing) {
+			return false, fmt.Errorf("discovery ConfigMap %s/%s belongs to another owner", namespace, cmName)
+		}
 		// 4. Update if changed
 		if cm.Data == nil {
 			cm.Data = make(map[string]string)

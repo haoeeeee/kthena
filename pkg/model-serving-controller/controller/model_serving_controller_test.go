@@ -11046,3 +11046,53 @@ func TestSyncModelServingZeroReplicaRoleNotAvailable(t *testing.T) {
 	require.Zero(t, actual.Status.AvailableReplicas, "no serving pods must not count as available")
 	require.NotEqual(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, group))
 }
+
+func TestHashProductionPluginNotifications(t *testing.T) {
+	t.Setenv("POD_NAMESPACE", "default")
+	ms := hashTestMS("prefill")
+	ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{
+		{Name: "pod-ranktable", Type: workloadv1alpha1.PluginTypeBuiltIn, Config: &apiextensionsv1.JSON{Raw: []byte(`{"template":"devices"}`)}},
+		{Name: plugins.PodDiscoveryPluginName, Type: workloadv1alpha1.PluginTypeBuiltIn},
+	}
+	c, kube, _ := newHashExecutionTest(t, ms)
+	require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms))
+	for name, data := range map[string]map[string]string{
+		"parser":  {"annotation-name": "ascend.com/ranktable", "parser-template": "devices: []"},
+		"devices": {"ranktable-level": "role", "pod-parser-template": "parser", "ranktable-template": `{"status":"{{ .Status }}"}`, "filename": "ranktable.json", "mount-path": "/etc/ranktable", "inference-engine": "mindie"},
+	} {
+		require.NoError(t, c.configMapsInformer.GetIndexer().Add(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace}, Data: data}))
+	}
+	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+	group, id := utils.HashGroupName(ms.Name, gid), utils.HashRoleID("prefill", rid)
+	pod := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, group, id, "rev", "hash")
+	pod.UID = "pod-uid"
+	pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] = gid
+	pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] = rid
+	pod.Labels[workloadv1alpha1.RankLabelKey] = "0"
+	pod.Name = utils.HashPodName(group, id, 0)
+	pod.Annotations = map[string]string{"ascend.com/ranktable": "{}"}
+	setPodReady(pod, true)
+	pod.Status.PodIP = "192.0.2.10"
+	_, err := hashIdentity(ms, pod)
+	require.NoError(t, err)
+	require.NoError(t, kube.Tracker().Add(pod))
+	require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+	c.updatePod(nil, pod)
+	get := func(name, key string) string {
+		cm, err := kube.CoreV1().ConfigMaps(ms.Namespace).Get(t.Context(), name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return cm.Data[key]
+	}
+	require.JSONEq(t, `{"prefill":["192.0.2.10"]}`, get(group+plugins.ConfigMapNameSuffix, plugins.DiscoveryFileName))
+	table := ranktable.GenerateRanktableConfigMapName(ms.Name, group+"-"+id)
+	require.JSONEq(t, `{"status":"completed"}`, get(table, "ranktable.json"))
+	terminating := pod.DeepCopy()
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	require.NoError(t, c.podsInformer.GetIndexer().Update(terminating))
+	_, err = kube.CoreV1().Pods(ms.Namespace).Update(t.Context(), terminating, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	c.updatePod(pod, terminating)
+	require.JSONEq(t, `{}`, get(group+plugins.ConfigMapNameSuffix, plugins.DiscoveryFileName))
+	require.JSONEq(t, `{"status":"initializing"}`, get(table, "ranktable.json"))
+}
