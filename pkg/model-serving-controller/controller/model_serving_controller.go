@@ -59,6 +59,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
+	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/pod-ranktable"
 	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktable"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/podgroupmanager"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
@@ -444,6 +445,9 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 	if old, ok := oldObj.(*corev1.Pod); ok && old.UID != newPod.UID {
 		c.enqueueHashChild(old)
 	}
+	if oldPod, _ := oldObj.(*corev1.Pod); newPod.DeletionTimestamp != nil && oldPod != nil && oldPod.UID == newPod.UID && oldPod.DeletionTimestamp == nil {
+		c.notifyTerminatingPod(newPod)
+	}
 	if c.enqueueHashChild(newPod) {
 		if newPod.Status.Phase == corev1.PodRunning && newPod.DeletionTimestamp == nil {
 			if current, err := c.podsLister.Pods(newPod.Namespace).Get(newPod.Name); err == nil && current.UID == newPod.UID && current.Status.Phase == corev1.PodRunning && current.DeletionTimestamp == nil {
@@ -503,7 +507,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 
 	inPlaceState := inplace.StateOf(newPod)
 	if newPod.Status.Phase == corev1.PodRunning {
-		if err = c.notifyPodPlugins(ms, servingGroupName, newPod, false); err != nil {
+		if err = c.notifyPodPlugins(ms, servingGroupName, newPod, (*plugins.Chain).OnPodRunning); err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
 	}
@@ -615,7 +619,7 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 		return
 	}
 
-	if err := c.notifyPodPlugins(ms, servingGroupName, pod, true); err != nil {
+	if err := c.notifyPodPlugins(ms, servingGroupName, pod, (*plugins.Chain).OnPodDelete); err != nil {
 		klog.Errorf("failed to execute OnPodDelete for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
 
@@ -2371,12 +2375,45 @@ func (c *ModelServingController) notifyHashPod(pod *corev1.Pod, deleted bool) {
 	if _, err := hashIdentity(ms, pod); err != nil {
 		return
 	}
-	if err := c.notifyPodPlugins(ms, group, pod, deleted); err != nil {
+	hook := (*plugins.Chain).OnPodRunning
+	if deleted {
+		hook = (*plugins.Chain).OnPodDelete
+	} else if utils.IsPodRunningAndReady(pod) {
+		hook = func(chain *plugins.Chain, ctx context.Context, req *plugins.HookRequest) error {
+			return errors.Join(chain.OnPodRunning(ctx, req), chain.OnPodReady(ctx, req))
+		}
+	}
+	if err := c.notifyPodPlugins(ms, group, pod, hook); err != nil {
 		klog.Errorf("notify plugins for Hash pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
 }
 
-func (c *ModelServingController) notifyPodPlugins(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod, deleted bool) error {
+// Notify opt-in plugins once on the transition, without running final deletion cleanup.
+func (c *ModelServingController) notifyTerminatingPod(pod *corev1.Pod) {
+	if c.modelServingLister == nil || c.podsLister == nil {
+		return
+	}
+	ms, group, err := c.getModelServingByChildResource(pod)
+	if err != nil || ms.DeletionTimestamp != nil || len(ms.Spec.Plugins) == 0 {
+		return
+	}
+	current, err := c.podsLister.Pods(pod.Namespace).Get(pod.Name)
+	if err != nil || current.UID != pod.UID || current.DeletionTimestamp == nil || !podOwnedForDeletion(current, ms) {
+		return
+	}
+	if ms.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
+		if _, err := hashIdentity(ms, current); err != nil {
+			return
+		}
+	} else if c.shouldSkipHandling(ms, group, current) {
+		return
+	}
+	if err := c.notifyPodPlugins(ms, group, current, (*plugins.Chain).OnPodTerminating); err != nil {
+		klog.Errorf("notify terminating Pod %s/%s: %v", pod.Namespace, pod.Name, err)
+	}
+}
+
+func (c *ModelServingController) notifyPodPlugins(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod, hook func(*plugins.Chain, context.Context, *plugins.HookRequest) error) error {
 	chain, err := c.buildPluginChain(ms)
 	if err != nil {
 		return fmt.Errorf("build plugin chain: %w", err)
@@ -2384,22 +2421,23 @@ func (c *ModelServingController) notifyPodPlugins(ms *workloadv1alpha1.ModelServ
 	if chain == nil {
 		return nil
 	}
-	hook := chain.OnPodRunning
-	if deleted {
-		hook = chain.OnPodDelete
+	req := &plugins.HookRequest{
+		Revision:         utils.ObjectRevision(pod),
+		RoleTemplateHash: utils.ObjectRoleTemplateHash(pod),
+		GroupInstanceID:  pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey],
+		RoleInstanceID:   pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey],
+		ModelServing:     ms,
+		ServingGroup:     servingGroupName,
+		RoleName:         utils.GetRoleName(pod),
+		RoleID:           utils.GetRoleID(pod),
+		IsEntry:          pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
+		Pod:              pod,
+		PodLister:        c.podsLister,
+		ConfigMapLister:  c.configMapsLister,
+		KubeClient:       c.kubeClientSet,
+		ServiceLister:    c.servicesLister,
 	}
-	return hook(context.Background(), &plugins.HookRequest{
-		ModelServing:    ms,
-		ServingGroup:    servingGroupName,
-		RoleName:        utils.GetRoleName(pod),
-		RoleID:          utils.GetRoleID(pod),
-		IsEntry:         pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
-		Pod:             pod,
-		PodLister:       c.podsLister,
-		ConfigMapLister: c.configMapsLister,
-		KubeClient:      c.kubeClientSet,
-		ServiceLister:   c.servicesLister,
-	})
+	return hook(chain, context.Background(), req)
 }
 
 func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
