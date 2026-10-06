@@ -67,6 +67,8 @@ func onlyRevisionErrors(err error) bool {
 }
 
 type revisionSnapshot struct {
+	revision *appsv1.ControllerRevision
+	missing  bool
 	sequence int64
 	workload *workloadv1alpha1.ModelServing
 	roles    []workloadv1alpha1.Role
@@ -135,7 +137,7 @@ func (c *ModelServingController) revisionHistory(ctx context.Context, ms *worklo
 
 func (h *revisionHistory) decode(cr *appsv1.ControllerRevision) revisionSnapshot {
 	if cr == nil {
-		return revisionSnapshot{err: fmt.Errorf("ControllerRevision is missing")}
+		return revisionSnapshot{missing: true, err: fmt.Errorf("ControllerRevision is missing")}
 	}
 	if err := validateControllerRevisionOwner(h.ms, cr); err != nil {
 		return revisionSnapshot{err: err}
@@ -148,7 +150,7 @@ func (h *revisionHistory) decode(cr *appsv1.ControllerRevision) revisionSnapshot
 	if len(roles) == 0 {
 		err = fmt.Errorf("ControllerRevision %s has no Role templates", cr.Name)
 	}
-	return revisionSnapshot{sequence: cr.Revision, workload: workload, roles: roles, err: err}
+	return revisionSnapshot{revision: cr, sequence: cr.Revision, workload: workload, roles: roles, err: err}
 }
 
 func (h *revisionHistory) roles(ctx context.Context, revision string) ([]workloadv1alpha1.Role, error) {
@@ -173,6 +175,7 @@ func (h *revisionHistory) roles(ctx context.Context, revision string) ([]workloa
 	}
 	h.snapshots[revision] = snapshot
 	if snapshot.err != nil {
+		h.controller.enqueueModelServingAfter(h.ms, enqueueAfter)
 		klog.Warningf("Cannot resolve revision %q for ModelServing %s/%s; template-driven creation and deletion are paused for affected replicas: %v",
 			revision, h.ms.Namespace, h.ms.Name, snapshot.err)
 		if h.controller.recorder != nil {
@@ -360,6 +363,9 @@ func (h *revisionHistory) desiredRevision(ctx context.Context) (string, error) {
 	h.collisionCount = collisions
 	h.snapshots[revision] = h.decode(cr)
 	if h.snapshots[revision].err == nil {
+		if err := h.recordMissingRevisionRollout(ctx, revision); err != nil {
+			return "", err
+		}
 		h.targetRevision = revision
 	}
 	return revision, h.snapshots[revision].err
@@ -410,6 +416,9 @@ func (c *ModelServingController) compareServingGroupTemplate(
 		history := c.revisionHistory(ctx, ms)
 		workload, err := history.workload(ctx, group.Revision)
 		if err != nil {
+			if history.canReplaceMissing(ctx, group.Revision, "") {
+				return templateDifferent
+			}
 			return templateUnknown
 		}
 		equal, err := utils.EqualModelServingRevisions(group.Revision, targetRevision, workload, ms)
@@ -484,6 +493,37 @@ func (c *ModelServingController) compareRoleTemplate(
 	roleName string,
 	observed datastore.Role,
 ) templateComparison {
+	result := c.compareRoleRevision(ctx, ms, servingGroup, roleName, observed)
+	if result != templateEquivalent || observed.Name == "" || c.podsInformer == nil {
+		return result
+	}
+	// A cached entry comparison cannot establish the revision of every Worker.
+	key := fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, servingGroup.Name, roleName, observed.Name)
+	pods, err := c.getPodsByIndex(RoleIDKey, key)
+	if err != nil {
+		c.revisionHistory(ctx, ms).recordComparisonError(key, err)
+		return templateUnknown
+	}
+	for _, p := range pods {
+		rev := utils.ObjectRevision(p)
+		if rev == "" || rev == observed.Revision || !utils.IsOwnedByModelServingWithUID(p, ms.UID) {
+			continue
+		}
+		member := datastore.Role{Revision: rev, RoleTemplateHash: utils.ObjectRoleTemplateHash(p)}
+		if cmp := c.compareRoleRevision(ctx, ms, servingGroup, roleName, member); cmp != templateEquivalent {
+			return cmp
+		}
+	}
+	return result
+}
+
+func (c *ModelServingController) compareRoleRevision(
+	ctx context.Context,
+	ms *workloadv1alpha1.ModelServing,
+	servingGroup datastore.ServingGroup,
+	roleName string,
+	observed datastore.Role,
+) templateComparison {
 	var desired *workloadv1alpha1.Role
 	for i := range ms.Spec.Template.Roles {
 		if ms.Spec.Template.Roles[i].Name == roleName {
@@ -494,7 +534,7 @@ func (c *ModelServingController) compareRoleTemplate(
 	if desired == nil {
 		return templateDifferent
 	}
-	if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
+	if observed.Name != "" && roleCoordination(ms) != nil && ms.ResourceVersion != "" {
 		live, pod, err := c.coordinatedLiveRole(ctx, ms, servingGroup.Name, roleName, observed)
 		if err != nil || pod == nil || pod.DeletionTimestamp != nil {
 			return templateUnknown
@@ -517,6 +557,9 @@ func (c *ModelServingController) compareRoleTemplate(
 	}
 	workload, err := history.workload(ctx, revision)
 	if err != nil {
+		if history.canReplaceMissing(ctx, revision, roleName) {
+			return templateDifferent
+		}
 		return templateUnknown
 	}
 	for _, historical := range workload.Spec.Template.Roles {
