@@ -3099,6 +3099,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 		revisionCount := make(map[string]int)
 		referencedRevisions := make([]string, 0, len(groups))
 		roleCountsComplete := true
+		historyComplete := len(groups) == replicas && latestMS.Status.CurrentRevision == revision && latestMS.Status.UpdateRevision == revision && revision != ""
 		// The last outdated unit can leave the store before its ordinal is
 		// recreated. The surge still to retire keeps the rollout open then.
 		pendingSurge, err := c.hasPendingSurge(ctx, latestMS, groups)
@@ -3109,10 +3110,13 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 		for index := range groups {
 			group := groups[index]
 			_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
+			if group.Status == datastore.ServingGroupDeleting || group.Revision == "" {
+				historyComplete = false
+			}
 			if group.Revision != "" {
 				referencedRevisions = append(referencedRevisions, group.Revision)
 			}
-			// Role mode can advance the group while unchanged Roles still use older history.
+			// A Role still needs its applied revision for recovery when its last Pod is absent.
 			roles, err := c.store.GetRolesByGroup(utils.GetNamespaceName(latestMS), group.Name)
 			if err != nil {
 				return fmt.Errorf("collect Role revision references for %s: %w", group.Name, err)
@@ -3124,6 +3128,9 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 			}
 			for _, instances := range roles {
 				for _, role := range instances {
+					if role == nil || role.Status == datastore.RoleDeleting || role.Revision == "" {
+						historyComplete = false
+					}
 					if role != nil && role.Revision != "" {
 						referencedRevisions = append(referencedRevisions, role.Revision)
 					}
@@ -3300,7 +3307,9 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 
 		// Live references can disappear after status converges. Retry cleanup
 		// independently of status writes, but never collect uncertain history.
-		if !progressActive && !rolloutActive && !hasProtectedReplicas(latestMS) && c.revisionHistory(ctx, ms).errors() == nil {
+		// An unavailable Pod alone does not make history uncertain when all
+		// desired identities and their applied revisions are still recorded.
+		if (!progressActive || (historyComplete && roleCountsComplete && updated == replicas)) && !rolloutActive && !hasProtectedReplicas(latestMS) && c.revisionHistory(ctx, ms).errors() == nil {
 			return utils.CleanupOldControllerRevisions(ctx, c.kubeClientSet, copy, referencedRevisions...)
 		}
 
