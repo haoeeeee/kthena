@@ -3031,6 +3031,9 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 			return getErr
 		}
 
+		if latestMS.UID != ms.UID || latestMS.Generation != ms.Generation {
+			return fmt.Errorf("ModelServing changed during reconciliation")
+		}
 		// Calculate status based on latestMS
 		groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(latestMS))
 		if err != nil || (len(groups) == 0 && roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0) {
