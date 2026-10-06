@@ -9284,7 +9284,7 @@ func TestServingGroupUpdateCreatesSurgeWithoutStoredPhase(t *testing.T) {
 	assert.Equal(t, "new", groups[2].Revision)
 }
 
-func TestServingGroupRollingUpdateIgnoresUnavailableProtectedGroups(t *testing.T) {
+func TestServingGroupRollingUpdateCountsUnavailableProtectedGroups(t *testing.T) {
 	controller, err := NewModelServingController(
 		kubefake.NewSimpleClientset(),
 		kthenafake.NewSimpleClientset(),
@@ -9326,7 +9326,7 @@ func TestServingGroupRollingUpdateIgnoresUnavailableProtectedGroups(t *testing.T
 		require.NoError(t, controller.store.UpdateServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, group.ordinal), group.status))
 	}
 	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new", &roleRolloutPolicy{}))
-	assert.Equal(t, datastore.ServingGroupNotFound, controller.store.GetServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, 2)))
+	assert.Equal(t, datastore.ServingGroupRunning, controller.store.GetServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, 2)))
 }
 
 func TestSyncServingGroupReplicasHonorsReducedMaxSurge(t *testing.T) {
