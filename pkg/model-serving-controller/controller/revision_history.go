@@ -505,7 +505,13 @@ func (c *ModelServingController) compareRoleTemplate(
 	}
 	// A cached entry comparison cannot establish the revision of every Worker.
 	key := fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, servingGroup.Name, roleName, observed.Name)
-	pods, err := c.getPodsByIndex(RoleIDKey, key)
+	var pods []*corev1.Pod
+	var err error
+	if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
+		pods, err = c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: servingGroup.Name, workloadv1alpha1.RoleLabelKey: roleName, workloadv1alpha1.RoleIDKey: observed.Name}.AsSelector())
+	} else {
+		pods, err = c.getPodsByIndex(RoleIDKey, key)
+	}
 	if err != nil {
 		c.revisionHistory(ctx, ms).recordComparisonError(key, err)
 		return templateUnknown

@@ -2021,7 +2021,7 @@ func (c *ModelServingController) manageRollingUpdateWithPolicy(
 	var groupsAfterPartition []datastore.ServingGroup
 	newServingGroupUnavailableCount, readyCount := 0, 0
 	for _, group := range servingGroupList {
-		if group.Status == datastore.ServingGroupDeleting {
+		if group.Status == datastore.ServingGroupDeleting || ((ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate) && c.rolloutDeletionPending(ms, group.Name, "", "")) {
 			newServingGroupUnavailableCount++
 			continue
 		}
