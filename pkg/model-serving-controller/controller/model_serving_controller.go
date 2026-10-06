@@ -868,6 +868,11 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 			}
 		}
 	}
+	if roleCoordination(ms) == nil {
+		if err := c.refreshRolloutAvailability(ctx, ms); err != nil {
+			return err
+		}
+	}
 	if err := c.refreshCoordinatedAvailabilityInRound(ctx, ms); err != nil {
 		return err
 	}
@@ -2014,8 +2019,15 @@ func (c *ModelServingController) manageRollingUpdateWithPolicy(
 	var notRunningOutdatedGroups []datastore.ServingGroup
 	var runningOutdatedGroups []datastore.ServingGroup
 	var groupsAfterPartition []datastore.ServingGroup
-	newServingGroupUnavailableCount := 0
+	newServingGroupUnavailableCount, readyCount := 0, 0
 	for _, group := range servingGroupList {
+		if group.Status == datastore.ServingGroupDeleting {
+			newServingGroupUnavailableCount++
+			continue
+		}
+		if group.Status == datastore.ServingGroupRunning {
+			readyCount++
+		}
 		if !partitionProtected(group.Name, partition) {
 			groupsAfterPartition = append(groupsAfterPartition, group)
 		} else if (ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate) &&
@@ -2077,7 +2089,15 @@ func (c *ModelServingController) manageRollingUpdateWithPolicy(
 		// contribute to the availability budget. Unhealthy outdated groups can be
 		// removed without reducing availability; an unavailable new-revision group
 		// contributes nothing and may naturally reduce maxScaleDown to zero.
-		maxScaleDown = len(servingGroupList) - minAvailable - newServingGroupUnavailableCount
+		// Protected groups can supply availability but can never be candidates.
+		budget := newRolloutBudget(modelServingReplicas(ms), maxUnavailable, len(servingGroupList), readyCount, newServingGroupUnavailableCount)
+		maxScaleDown = budget.total
+		if len(runningOutdatedGroups)+len(notRunningOutdatedGroups) > 0 {
+			maxScaleDown = min(maxScaleDown, len(notRunningOutdatedGroups)+budget.healthy)
+			if maxScaleDown <= 0 {
+				return nil
+			}
+		}
 		if len(runningOutdatedGroups)+len(notRunningOutdatedGroups) == 0 {
 			return c.retireSurgeServingGroups(ctx, ms, servingGroupList, maxScaleDown, minAvailable)
 		}
