@@ -152,7 +152,11 @@ func (c *ModelServingController) rolloutDeletionPending(ms *api.ModelServing, gr
 	if c.podsInformer == nil {
 		return false
 	}
-	pods, err := c.getPodsByIndex(RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, group, role, instance))
+	index, key := RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, group, role, instance)
+	if role == "" && instance == "" {
+		index, key = GroupNameKey, ms.Namespace+"/"+group
+	}
+	pods, err := c.getPodsByIndex(index, key)
 	if err != nil {
 		return true
 	}
