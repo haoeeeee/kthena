@@ -200,6 +200,12 @@ func (c *ModelServingController) appliedRoleTemplate(ctx context.Context, ms *wo
 	revision := instance.Revision
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type != workloadv1alpha1.RoleRollingUpdate {
 		revision, _ = c.store.GetServingGroupRevision(utils.GetNamespaceName(ms), groupName)
+	} else if instance.Name != "" && c.podsLister != nil && roleCoordination(ms) == nil {
+		// A Worker may be observed before its entry during informer replay.
+		name := utils.GeneratePodName(groupName, instance.Name, 0)
+		if entry, err := c.podsLister.Pods(ms.Namespace).Get(name); err == nil && entry.DeletionTimestamp == nil && utils.IsEntryPod(entry) && utils.GetRoleName(entry) == roleName && utils.GetRoleID(entry) == instance.Name && entry.Labels[workloadv1alpha1.GroupNameLabelKey] == groupName && utils.IsOwnedByModelServingWithUID(entry, ms.UID) && utils.ObjectRevision(entry) != "" {
+			revision = utils.ObjectRevision(entry)
+		}
 	}
 	workload, err := c.revisionHistory(ctx, ms).workload(ctx, revision)
 	if err != nil {
