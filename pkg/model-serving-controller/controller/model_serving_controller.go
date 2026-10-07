@@ -1257,6 +1257,10 @@ func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *w
 			return false
 		}
 		groupName := utils.GenerateServingGroupName(ms.Name, ordinal)
+		if err := c.checkGroupCreationSlot(ms, groupName); err != nil {
+			scaleUpErr = err
+			return false
+		}
 		if !bootstrap.AdmitterFrom(ctx).AdmitGroup(workload) {
 			klog.V(4).Infof("scaleUpServingGroups: deferring ServingGroup %s until a p2p source is ready", groupName)
 			return true
@@ -1393,6 +1397,9 @@ func (c *ModelServingController) syncRoleReplicas(ctx context.Context, ms *workl
 // 2. Secondary: Among roles with same status, lower deletion cost = delete first
 // Partition protects templates, not explicit replica-count decreases.
 func (c *ModelServingController) scaleDownRoles(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string, targetRole workloadv1alpha1.Role, roleList []datastore.Role, expectedCount int) error {
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
 	// Calculate priority information for all Roles
 	allScores := make([]RoleWithScore, 0, len(roleList))
 	for _, role := range roleList {
@@ -1942,6 +1949,9 @@ func (c *ModelServingController) getModelServingAndResourceDetails(resource meta
 }
 
 func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName, roleName, roleID string) (deleteErr error) {
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
 	selector := labels.SelectorFromSet(map[string]string{
 		workloadv1alpha1.GroupNameLabelKey: groupName,
 		workloadv1alpha1.RoleLabelKey:      roleName,
@@ -2019,6 +2029,9 @@ func (c *ModelServingController) manageRollingUpdateWithPolicy(
 	revision string,
 	rolloutPolicy *roleRolloutPolicy,
 ) error {
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
 	ctx = withInPlaceRound(ctx)
 	// Finish in-place updates first so their budget is released before selecting new units.
 	if err := c.completeInPlaceUpdates(ctx, ms, revision); err != nil {
@@ -2042,6 +2055,12 @@ func (c *ModelServingController) manageRollingUpdateWithPolicy(
 		return fmt.Errorf("cannot get ServingGroupList from store, err:%v", err)
 	}
 
+	if pending, err := c.groupScaleDownPending(ms, servingGroupList); err != nil {
+		return err
+	} else if pending {
+		c.enqueueModelServingAfter(ms, enqueueAfter)
+		return nil
+	}
 	partition, _, _ := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
 	// Separate outdated groups into two categories: not-running and running
 	// We prioritize updating not-running outdated groups first
@@ -2288,6 +2307,13 @@ func (c *ModelServingController) rolesToDeleteForRoleRollingUpdateInRound(ctx co
 			if len(roleList) != roleReplicas(roleSpec) || markedSurgeNames(marked, surgeRole, roleReplicas(roleSpec)).Len() > 0 {
 				hasOutdatedRoles = true
 			}
+		}
+		if pending, err := c.roleScaleDownPending(ctx, ms, sg.Name, roleSpec, roleList); err != nil {
+			return nil, false, err
+		} else if pending {
+			hasOutdatedRoles = true
+			c.enqueueModelServingAfter(ms, enqueueAfter)
+			continue
 		}
 		// Includes instances that are still terminating, which outdatedRolesInRound skips.
 		outdated := sets.New[string]()
@@ -3476,6 +3502,9 @@ func forEachMissingOrdinal(expectedCount int, existingOrdinals []int, limit int,
 // 2. Secondary: Among groups with same status, lower deletion cost = delete first
 // Partition protects templates, not explicit replica-count decreases.
 func (c *ModelServingController) scaleDownServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup, expectedCount int) error {
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
 	// Calculate scores for all servingGroups first
 	allScores := make([]ServingGroupWithScore, 0, len(servingGroupList))
 	for _, group := range servingGroupList {
@@ -3891,6 +3920,9 @@ func (c *ModelServingController) createPod(
 }
 
 func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string) error {
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
 	status := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName)
 	if status == datastore.ServingGroupNotFound {
 		return nil
