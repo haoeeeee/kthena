@@ -6708,6 +6708,7 @@ func TestServingGroupDeletePluginsRunOnFastDeletionPath(t *testing.T) {
 			"app.kubernetes.io/component":             "ranktable",
 		},
 	}}
+	ranktableCM.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}
 	kubeClient := kubefake.NewSimpleClientset(ranktableCM)
 	controller, err := NewModelServingController(
 		kubeClient,
@@ -8617,6 +8618,10 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 				Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone},
 			}
 
+			pg := newPodGroupForDeleteTest(ms, sgName, ms.UID)
+			pg.OwnerReferences[0].Controller = ptr.To(true)
+			_, err = volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(context.Background(), pg, metav1.CreateOptions{})
+			require.NoError(t, err)
 			drainWorkqueue(t, controller.workqueue)
 			assertQueueEmpty(t, controller.workqueue)
 

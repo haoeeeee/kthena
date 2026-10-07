@@ -456,6 +456,12 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		}
 		return
 	}
+	if newPod.ResourceVersion != "" {
+		newPod = c.currentPodEvent(newPod)
+		if newPod == nil {
+			return
+		}
+	}
 
 	if newPod.DeletionTimestamp != nil {
 		// If the pod is being deleted, we do not need to handle it.
@@ -529,7 +535,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 			defer c.enqueueModelServing(ms)
 		}
 		// The pod is available, that is, the state is running, and the container is ready
-		err = c.handleReadyPod(ms, servingGroupName, newPod)
+		err = c.handleObservedReadyPod(ms, servingGroupName, newPod)
 		if err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
@@ -611,6 +617,10 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 		return
 	}
 
+	if ((pod.DeletionTimestamp == nil && pod.UID != "") || pod.Annotations[groupInstanceAnnotation] != "" || pod.Annotations[roleInstanceAnnotation] != "") && c.stalePodDeletion(ms, pod) {
+		c.enqueueModelServing(ms)
+		return
+	}
 	// Remove the pod from running pods in the store
 	c.store.DeleteRunningPodFromServingGroup(utils.GetNamespaceName(ms), servingGroupName, pod.Name)
 
@@ -869,6 +879,10 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		}
 	}
 	if roleCoordination(ms) == nil {
+		ctx, err = c.withRolloutPodSnapshot(ctx, ms)
+		if err != nil {
+			return err
+		}
 		if err := c.refreshRolloutAvailability(ctx, ms); err != nil {
 			return err
 		}
@@ -1704,8 +1718,7 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		if roleObj.Status == datastore.RoleDeleting {
 			continue
 		}
-		roleIDValue := fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, groupName, targetRole.Name, roleObj.Name)
-		pods, err := c.getPodsByIndex(RoleIDKey, roleIDValue)
+		pods, err := c.podsForRoleObservation(ctx, ms, groupName, targetRole.Name, roleObj.Name)
 		if err != nil {
 			klog.Warningf("manageRoleReplicasPerGroup: failed to list pods for role %s/%s in ServingGroup %s: %v", targetRole.Name, roleObj.Name, groupName, err)
 			continue
@@ -1806,6 +1819,19 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		}
 		expectedPods := 1 + int(roleToApply.WorkerReplicas)
 		if !rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, false) {
+			// A mixed revision during in-place repair is not a missing Pod.
+			if c.updatesInPlace(ms) {
+				live, err := c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: groupName, workloadv1alpha1.RoleLabelKey: targetRole.Name, workloadv1alpha1.RoleIDKey: roleObj.Name}.AsSelector())
+				if err != nil {
+					return err
+				}
+				if len(live) >= expectedPods {
+					continue
+				}
+			}
+			if slices.ContainsFunc(pods, func(p *corev1.Pod) bool { return p.DeletionTimestamp != nil }) {
+				continue
+			}
 			klog.V(2).Infof("manageRoleReplicasPerGroup: role %s/%s in ServingGroup %s is missing pods (%d/%d), recreating", targetRole.Name, roleObj.Name, groupName, len(pods), expectedPods)
 			_, roleIndex := utils.GetParentNameAndOrdinal(roleObj.Name)
 			if err := c.createPodsByRoleWithContext(ctx, roleToApply, applicable, roleIndex, servingGroupOrdinal, revisionToUse, hashToUse, applicableChain); err != nil {
@@ -2461,6 +2487,15 @@ func (c *ModelServingController) notifyPodPlugins(ms *workloadv1alpha1.ModelServ
 }
 
 func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
+	return c.handleObservedReadyPod(ms, servingGroupName, c.currentPodEvent(newPod))
+}
+func (c *ModelServingController) handleObservedReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
+	if newPod == nil || newPod.DeletionTimestamp != nil || !utils.IsPodRunningAndReady(newPod) ||
+		c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting ||
+		c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, utils.GetRoleName(newPod), utils.GetRoleID(newPod)) == datastore.RoleDeleting {
+		return nil
+	}
+
 	workload := ms
 	var revisionErr error
 	// Hooks for old Pods must use their historical plugin chain, not the new
@@ -2758,7 +2793,7 @@ func (c *ModelServingController) checkServingGroupReadyWithContext(ctx context.C
 }
 
 func (c *ModelServingController) checkRoleReadyInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName, roleName, roleID string) (bool, error) {
-	pods, err := c.getPodsByIndex(RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, groupName, roleName, roleID))
+	pods, err := c.podsForRoleObservation(ctx, ms, groupName, roleName, roleID)
 	if err != nil {
 		return false, err
 	}
@@ -3680,9 +3715,14 @@ func (c *ModelServingController) createPodsByRoleWithContext(ctx context.Context
 	role = *role.DeepCopy()
 	servingGroupName := utils.GenerateServingGroupName(ms.Name, servingGroupOrdinal)
 	roleID := utils.GenerateRoleID(role.Name, roleIndex)
+	instance, err := c.instanceAnnotations(ctx, ms, servingGroupName, role.Name, roleID)
+	if err != nil {
+		return err
+	}
 	entryPod := utils.GenerateEntryPod(role, ms, servingGroupName, roleID, revision, roleTemplateHash)
 	taskName := c.podGroupManager.GenerateTaskName(role.Name, roleIndex)
 	c.podGroupManager.AnnotatePodWithPodGroup(entryPod, ms, servingGroupName, taskName)
+	setInstanceAnnotations(entryPod, instance)
 	if err := c.createPod(ctx, ms, servingGroupName, role.Name, roleID, role.DeepCopy(), entryPod, true, chain, "entry"); err != nil {
 		return err
 	}
@@ -3699,6 +3739,7 @@ func (c *ModelServingController) createPodsByRoleWithContext(ctx context.Context
 
 	for i := 1; i <= int(role.WorkerReplicas); i++ {
 		workerPod := utils.GenerateWorkerPod(role, ms, servingGroupName, roleID, i, revision, roleTemplateHash)
+		setInstanceAnnotations(workerPod, instance)
 		c.podGroupManager.AnnotatePodWithPodGroup(workerPod, ms, servingGroupName, taskName)
 		if err := c.createPod(ctx, ms, servingGroupName, role.Name, roleID, role.DeepCopy(), workerPod, false, chain, "worker"); err != nil {
 			return err
@@ -3757,6 +3798,7 @@ func (c *ModelServingController) createPod(
 	} else if scope, ok := ctx.Value(surgeScopeKey{}).(string); ok {
 		setSurgeScope(pod, scope)
 	}
+	invalidateRolloutPodSnapshot(ctx)
 	_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
