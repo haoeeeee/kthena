@@ -50,6 +50,7 @@ func (d *podDeletionTargets) Delete(ctx context.Context, client kubernetes.Inter
 	if client == nil || ms == nil || selector == nil {
 		return fmt.Errorf("Pod deletion requires Kubernetes client, ModelServing and selector")
 	}
+	invalidateRolloutPodSnapshot(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	pods := client.CoreV1().Pods(ms.Namespace)

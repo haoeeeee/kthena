@@ -510,7 +510,7 @@ func (c *ModelServingController) compareRoleTemplate(
 	if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
 		pods, err = c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: servingGroup.Name, workloadv1alpha1.RoleLabelKey: roleName, workloadv1alpha1.RoleIDKey: observed.Name}.AsSelector())
 	} else {
-		pods, err = c.getPodsByIndex(RoleIDKey, key)
+		pods, err = c.podsForRoleObservation(ctx, ms, servingGroup.Name, roleName, observed.Name)
 	}
 	if err != nil {
 		c.revisionHistory(ctx, ms).recordComparisonError(key, err)
