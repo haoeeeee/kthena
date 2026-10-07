@@ -1046,6 +1046,12 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 		if err != nil {
 			return fmt.Errorf("failed to list surge ServingGroups: %v", err)
 		}
+		// An explicit contraction consumes formal slots first. Do not let
+		// a useful temporary replica compete in deletion-cost ranking.
+		if replicas > 0 && surge.Len() > 0 && len(servingGroupList)-surge.Len() > replicas {
+			formal := slices.DeleteFunc(slices.Clone(servingGroupList), func(g datastore.ServingGroup) bool { return surge.Has(g.Name) })
+			return c.scaleDownServingGroups(ctx, ms, formal, replicas)
+		}
 		if maxSurge > 0 || surge.Len() > 0 {
 			if c.hasUpdateableOutdatedServingGroup(ctx, ms, servingGroupList, newRevision, partition) {
 				if !c.updatesInPlace(ms) {
@@ -1673,6 +1679,17 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		}
 	}
 	expectedCount := roleReplicas(targetRole)
+	if expectedCount > 0 && len(roleList) > expectedCount && ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate {
+		marked, err := c.surgePodsInRound(ctx, ms, surgeRole, groupName, targetRole.Name)
+		if err != nil {
+			return err
+		}
+		temporary := markedSurgeNames(marked, surgeRole, expectedCount)
+		if temporary.Len() > 0 && len(roleList)-temporary.Len() > expectedCount {
+			formal := slices.DeleteFunc(slices.Clone(roleList), func(r datastore.Role) bool { return temporary.Has(r.Name) })
+			return c.scaleDownRoles(ctx, ms, groupName, targetRole, formal, expectedCount)
+		}
+	}
 	if ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate &&
 		!c.roleUpdatesInPlace(ms, targetRole.Name) && c.hasUpdateableOutdatedRoleInRound(ctx, ms, groupName, targetRole, roleList) {
 		maxSurge, err := utils.GetMaxSurgeForRole(targetRole)
