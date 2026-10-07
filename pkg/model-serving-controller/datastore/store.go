@@ -38,6 +38,7 @@ type Store interface {
 	GetRoleList(modelServingName types.NamespacedName, groupName, roleName string) ([]Role, error)
 	GetRolesByGroup(modelServingName types.NamespacedName, groupName string) (map[string]map[string]*Role, error)
 	GetRoleStatus(modelServingName types.NamespacedName, groupName, roleName, roleID string) RoleStatus
+	MarkRoleInitialized(modelServingName types.NamespacedName, groupName, roleName, roleID string) error
 	UpdateRoleStatus(modelServingName types.NamespacedName, groupName, roleName, roleID string, status RoleStatus) error
 	DeleteRole(modelServingName types.NamespacedName, groupName, roleName, roleID string)
 	DeleteModelServing(modelServingName types.NamespacedName)
@@ -72,6 +73,8 @@ type ServingGroup struct {
 }
 
 type Role struct {
+	// Initialized records complete membership independently of readiness.
+	Initialized      bool
 	Name             string
 	Revision         string // Revision of the ServingGroup
 	RoleTemplateHash string // Revision of the Role, used for RoleRollingUpdate strategy
@@ -216,6 +219,9 @@ func (s *store) UpdateRoleStatus(modelServingName types.NamespacedName, groupNam
 		return fmt.Errorf("role %s not found in roleName %s of group %s", roleID, roleName, groupName)
 	}
 
+	if status == RoleRunning {
+		role.Initialized = true
+	}
 	role.Status = status
 	return nil
 }
@@ -522,6 +528,22 @@ func (s *store) UpdateServingGroupRevision(modelServingName types.NamespacedName
 		groups[groupName] = group
 	} else {
 		return fmt.Errorf("failed to find ServingGroup %s in modelServing %s", groupName, modelServingName.Namespace+"/"+modelServingName.Name)
+	}
+	return nil
+}
+func (s *store) MarkRoleInitialized(modelServingName types.NamespacedName, groupName, roleName, roleID string) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	group := s.servingGroup[modelServingName][groupName]
+	if group == nil {
+		return ErrServingGroupNotFound
+	}
+	role := group.roles[roleName][roleID]
+	if role == nil {
+		return fmt.Errorf("role %s not found in group %s", roleID, groupName)
+	}
+	if role.Status != RoleDeleting {
+		role.Initialized = true
 	}
 	return nil
 }

@@ -144,3 +144,17 @@ func TestModelServingControllerRecordsEventWithInvolvedObject(t *testing.T) {
 	require.Equal(t, "role is running", recorded.Message)
 	require.Equal(t, "modelserving-controller", recorded.Source.Component)
 }
+
+func TestAvailabilityRefreshEmitsRunningOnce(t *testing.T) {
+	ms := lifecycleMS("ready-cache", 1, 1, 0)
+	c := lifecycleController(t, ms)
+	lifecyclePod(t, c, ms, ms, 0, "ready-pod")
+	events := record.NewFakeRecorder(10)
+	c.recorder = events
+	require.NoError(t, c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), "ready-cache-0", "prefill", "prefill-0", datastore.RoleCreating))
+	for i := 0; i < 2; i++ {
+		require.NoError(t, c.refreshRolloutAvailability(context.Background(), ms))
+	}
+	require.Len(t, events.Events, 1)
+	require.Contains(t, <-events.Events, "RoleRunning")
+}
