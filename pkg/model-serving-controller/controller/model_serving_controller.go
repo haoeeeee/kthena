@@ -1783,14 +1783,17 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		if err != nil {
 			return err
 		}
-		// Only a previously running Role has a complete membership to recover.
+		// A complete creation is enough to recover even before the first Ready event.
 		// Confirm the gap before deleting survivors on a potentially stale informer event.
-		if ms.Spec.RecoveryPolicy == workloadv1alpha1.RoleRecreate && roleObj.Status == datastore.RoleRunning && !rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, false) {
+		if (ms.Spec.RecoveryPolicy == workloadv1alpha1.RoleRecreate || ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate) && (roleObj.Initialized || roleObj.Status == datastore.RoleRunning) && !rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, false) {
 			live, err := c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: groupName, workloadv1alpha1.RoleLabelKey: targetRole.Name, workloadv1alpha1.RoleIDKey: roleObj.Name}.AsSelector())
 			if err != nil {
 				return err
 			}
 			if len(live) < 1+int(roleToApply.WorkerReplicas) {
+				if ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate {
+					return c.deleteServingGroup(ctx, ms, groupName)
+				}
 				key := utils.GetNamespaceName(ms)
 				if c.store.GetServingGroupStatus(key, groupName) == datastore.ServingGroupRunning {
 					if err := c.store.UpdateServingGroupStatus(key, groupName, datastore.ServingGroupCreating); err != nil {
@@ -3744,6 +3747,30 @@ func (c *ModelServingController) createPodsByRoleWithContext(ctx context.Context
 		if err := c.createPod(ctx, ms, servingGroupName, role.Name, roleID, role.DeepCopy(), workerPod, false, chain, "worker"); err != nil {
 			return err
 		}
+	}
+	if ms.ResourceVersion != "" {
+		// Use a fresh read after CREATE, bypassing any pre-creation round snapshot.
+		selector := labels.Set{workloadv1alpha1.GroupNameLabelKey: servingGroupName, workloadv1alpha1.RoleLabelKey: role.Name, workloadv1alpha1.RoleIDKey: roleID}
+		list, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+		if err != nil {
+			return err
+		}
+		members := make([]*corev1.Pod, 0, len(list.Items))
+		for i := range list.Items {
+			if list.Items[i].DeletionTimestamp == nil {
+				members = append(members, &list.Items[i])
+			}
+		}
+		if !rolePodsComplete(ms, servingGroupName, roleID, role, revision, members, false) {
+			if roleCoordination(ms) != nil || c.updatesInPlace(ms) {
+				c.enqueueModelServingAfter(ms, enqueueAfter)
+				return nil
+			}
+			return fmt.Errorf("incomplete creation of Role %s/%s", servingGroupName, roleID)
+		}
+		key := utils.GetNamespaceName(ms)
+		c.store.AddRole(key, servingGroupName, role.Name, roleID, revision, roleTemplateHash)
+		return c.store.MarkRoleInitialized(key, servingGroupName, role.Name, roleID)
 	}
 	return nil
 }
