@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -109,12 +110,12 @@ func podOwnedForDeletion(pod *corev1.Pod, ms *workload.ModelServing) bool {
 
 // replacements reports excluded live Pods and whether the selector is empty. The
 // caller must wait/reconcile their identity, never expand the original targets.
-func (d *podDeletionTargets) replacements(ctx context.Context, client kubernetes.Interface, namespace string, selector labels.Selector) ([]string, bool, error) {
+func (d *podDeletionTargets) replacements(ctx context.Context, client kubernetes.Interface, namespace string, selector labels.Selector) ([]string, []corev1.Pod, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	var names []string
 	for _, pod := range pods.Items {
@@ -123,5 +124,36 @@ func (d *podDeletionTargets) replacements(ctx context.Context, client kubernetes
 		}
 	}
 	slices.Sort(names)
-	return names, len(pods.Items) == 0, nil
+	if len(names) != len(pods.Items) {
+		return names, nil, false, nil
+	}
+	return names, pods.Items, len(pods.Items) == 0, nil
+}
+
+// Rebuild only when the entire original target set has disappeared.
+// A mixed, foreign or unidentified set must not inherit the old deletion.
+func (c *ModelServingController) observeReplacement(ms *workload.ModelServing, key auxiliaryCleanupKey, pods []corev1.Pod) {
+	c.enqueueModelServingAfter(ms, enqueueAfter)
+	if len(pods) == 0 {
+		return
+	}
+	for i := range pods {
+		p := &pods[i]
+		if !podOwnedForDeletion(p, ms) || p.DeletionTimestamp != nil || utils.ObjectRevision(p) == "" || utils.GetRoleName(p) == "" || utils.GetRoleID(p) == "" {
+			return
+		}
+	}
+	owner := utils.GetNamespaceName(ms)
+	if key.role == "" {
+		c.forgetGroupCleanup(ms.UID, key.group)
+		c.store.DeleteServingGroup(owner, key.group)
+	} else {
+		c.roleCleanups.Delete(key)
+		c.podDeletions.Delete(key)
+		c.store.DeleteRole(owner, key.group, key.role, key.id)
+	}
+	for i := range pods {
+		p := &pods[i]
+		c.store.AddServingGroupAndRole(owner, key.group, utils.ObjectRevision(p), utils.ObjectRoleTemplateHash(p), utils.GetRoleName(p), utils.GetRoleID(p))
+	}
 }
