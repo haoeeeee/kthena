@@ -502,6 +502,9 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		return
 	}
 
+	// During initial replay, existence and revision do not depend on health or recovery policy.
+	c.addServingGroupAndRoleFromPod(ms, servingGroupName, newPod)
+
 	// An unschedulable Pod changes nothing in the store, but status reports the
 	// ServingGroups the scheduler cannot place and since when.
 	oldPod, _ := oldObj.(*corev1.Pod)
@@ -552,7 +555,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 			c.enqueueModelServing(ms)
 		}
 		klog.V(4).Infof("handleDefault: %s/%s", newPod.Namespace, newPod.Name)
-		c.addServingGroupAndRoleFromPod(ms, servingGroupName, newPod)
+
 	}
 }
 
