@@ -1073,6 +1073,9 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 			formal := slices.DeleteFunc(slices.Clone(servingGroupList), func(g datastore.ServingGroup) bool { return surge.Has(g.Name) })
 			return c.scaleDownServingGroups(ctx, ms, formal, replicas)
 		}
+		// Keep temporary capacity in the rollout ledger even after maxSurge
+		// decreases. Only the rolling pass may spend its deletion budget.
+		deferSurge := replicas > 0 && surge.Len() > 0
 		if maxSurge > 0 || surge.Len() > 0 {
 			if c.hasUpdateableOutdatedServingGroup(ctx, ms, servingGroupList, newRevision, partition) {
 				if !c.updatesInPlace(ms) {
@@ -1081,6 +1084,9 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 			} else {
 				expectedCount = expectedWithSurge(replicas, maxSurge, len(servingGroupList), surge.Len())
 			}
+		}
+		if deferSurge {
+			expectedCount = max(expectedCount, len(servingGroupList))
 		}
 	}
 
@@ -1730,6 +1736,15 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 				return err
 			}
 			expectedCount = expectedWithSurge(expectedCount, maxSurge, len(roleList), surge.Len())
+		}
+	}
+	if independentRoleRollout(ms) && roleReplicas(targetRole) > 0 && len(roleList) > expectedCount {
+		surge, err := c.surgeRoles(ms, groupName, targetRole, roleList)
+		if err != nil {
+			return err
+		}
+		if surge.Len() > 0 {
+			expectedCount = len(roleList)
 		}
 	}
 	// Explicit shrink remains possible even when legacy DNS blocks Role sync.
