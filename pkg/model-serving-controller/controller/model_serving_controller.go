@@ -2047,11 +2047,12 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 		klog.Errorf("failed to delete pods of role %s/%s: %v", groupName, roleID, deleteErr)
 		return deleteErr
 	}
-	names, empty, err := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
+	names, replacements, empty, err := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
 	if err != nil {
 		return err
 	} else if len(names) > 0 {
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for Role identity reconciliation", names))
+		c.observeReplacement(ms, auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, replacements)
 		return nil
 	}
 	if deleteErr = c.runRoleDeletePlugins(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
@@ -4082,11 +4083,6 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 			}
 		}
 	}
-	err = c.podGroupManager.DeletePodGroup(ctx, ms, servingGroupName)
-	if err != nil {
-		return fmt.Errorf("failed to delete PodGroup for ServingGroup %s: %v", servingGroupName, err)
-	}
-
 	selector := labels.SelectorFromSet(map[string]string{
 		workloadv1alpha1.GroupNameLabelKey: servingGroupName,
 	})
@@ -4096,12 +4092,20 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 		return fmt.Errorf("failed to delete pods of ServingGroup %s: %v", servingGroupName, err)
 	}
 
-	names, empty, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
+	names, replacements, empty, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
 	if getErr != nil {
 		return getErr
 	} else if len(names) > 0 {
 		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for ServingGroup identity reconciliation", names))
+		c.observeReplacement(ms, auxiliaryCleanupKey{uid: ms.UID, group: servingGroupName}, replacements)
 		return nil
+	}
+
+	// Only retire the gang after all original Pod deletes have been
+	// accepted and no replacement currently needs it.
+	err = c.podGroupManager.DeletePodGroup(ctx, ms, servingGroupName)
+	if err != nil {
+		return fmt.Errorf("failed to delete PodGroup for ServingGroup %s: %v", servingGroupName, err)
 	}
 
 	for roleName, roles := range rolesByName {

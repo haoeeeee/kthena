@@ -309,6 +309,17 @@ func TestReplacementPodIsPreservedAndDiagnosedDuringCleanupRetry(t *testing.T) {
 				}
 			}
 			require.True(t, diagnosed, "safe waiting must be diagnosed instead of silently stuck or deleting the replacement")
+			actual.Labels[workload.RevisionLabelKey] = "new"
+			_, err = client.CoreV1().Pods(ms.Namespace).Update(context.Background(), actual, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, c.finishPendingDeletions(context.Background(), ms))
+			roles, err := c.store.GetRoleList(utils.GetNamespaceName(ms), "cleanup-0", "infer")
+			require.NoError(t, err)
+			require.Len(t, roles, 1)
+			require.Equal(t, "new", roles[0].Revision)
+			require.Equal(t, datastore.RoleCreating, roles[0].Status)
+			_, err = client.CoreV1().Pods(ms.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
 		})
 	}
 }

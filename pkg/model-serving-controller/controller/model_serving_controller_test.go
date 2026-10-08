@@ -8784,18 +8784,16 @@ func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 				podGroupDeleteNames = append(podGroupDeleteNames, deleteAction.GetName())
 			}
 
-			assert.Equal(t, []string{sgName}, podGroupDeleteNames)
-
-			if tt.podGroupDeletionError != nil {
-				assert.Empty(t, podDeleteNames)
+			assert.Equal(t, []string{pod.Name}, podDeleteNames)
+			if tt.podDeletionError != nil {
+				assert.Empty(t, podGroupDeleteNames)
+			} else {
+				assert.Equal(t, []string{sgName}, podGroupDeleteNames)
+			}
+			if tt.podDeletionError != nil || tt.podGroupDeletionError != nil {
 				assert.Empty(t, serviceDeleteNames)
 			} else {
-				assert.Equal(t, []string{pod.Name}, podDeleteNames)
-				if tt.podDeletionError != nil {
-					assert.Empty(t, serviceDeleteNames)
-				} else {
-					assert.Equal(t, []string{service.Name}, serviceDeleteNames)
-				}
+				assert.Equal(t, []string{service.Name}, serviceDeleteNames)
 			}
 			injectFailure = false
 			if tt.expectError {
