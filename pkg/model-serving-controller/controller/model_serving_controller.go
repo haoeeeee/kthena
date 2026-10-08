@@ -1309,7 +1309,13 @@ func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *w
 			klog.V(4).Infof("scaleUpServingGroups: deferring ServingGroup %s until a p2p source is ready", groupName)
 			return true
 		}
-		if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, groupName); err != nil {
+		gang := workload.DeepCopy()
+		gang.Spec.Template.Roles, err = c.podGroupRolesForNewGroup(ctx, ms, workload.Spec.Template.Roles, revision)
+		if err != nil {
+			scaleUpErr = err
+			return false
+		}
+		if err := c.createOrUpdatePodGroupByServingGroup(ctx, gang, groupName); err != nil {
 			scaleUpErr = err
 			return false
 		}
@@ -3797,14 +3803,18 @@ func (c *ModelServingController) CreatePodsForServingGroup(ctx context.Context, 
 		if err != nil {
 			return err
 		}
-		replicas := int(*role.Replicas)
+		replicas := roleReplicas(role)
 		for i := 0; i < replicas; i++ {
-			appliedHash, err := c.createPodsByRole(ctx, *role.DeepCopy(), ms, i, servingGroupIndex, revision, roleTemplateHash)
+			applied, roleRevision, err := c.roleTemplateForNewReplica(ctx, ms, role, i, revision)
+			if err != nil {
+				return err
+			}
+			appliedHash, err := c.createPodsByRole(ctx, *applied.DeepCopy(), ms, i, servingGroupIndex, roleRevision, roleTemplateHash)
 			if err != nil {
 				return err
 			}
 			roleID := utils.GenerateRoleID(role.Name, i)
-			c.store.AddRole(utils.GetNamespaceName(ms), servingGroupName, role.Name, roleID, revision, appliedHash)
+			c.store.AddRole(utils.GetNamespaceName(ms), servingGroupName, role.Name, roleID, roleRevision, appliedHash)
 			// Emit event for new role entering Creating state
 			message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now Creating", role.Name, roleID, servingGroupName)
 			c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "RoleCreating", message)
