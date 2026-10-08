@@ -935,6 +935,15 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		return fmt.Errorf("failed to resolve Role rollout policy: %v", err)
 	}
 
+	// Select whole-group replacements before creating additional members
+	// of an obsolete template. In-place completion and Role rollout still
+	// depend on the membership pass below.
+	replaceFirst := servingGroupRollout(ms) && !c.updatesInPlace(ms)
+	if replaceFirst {
+		if err := c.manageRollingUpdateWithPolicy(ctx, ms, revision, rolloutPolicy); err != nil {
+			return fmt.Errorf("rolling ServingGroup replacement: %w", err)
+		}
+	}
 	// 2. Sync the roles and their replicas within each ServingGroup, handling partitioned scaling and revisions.
 	roleSyncErr := c.syncRoleReplicas(ctx, ms, revision, rolloutPolicy)
 	if roleSyncErr != nil && !onlyRevisionErrors(roleSyncErr) {
@@ -942,11 +951,13 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	}
 	c.emitBootstrapEvents(ms, admitter)
 
-	// 3. Handle the rolling update process, deleting outdated ServingGroups/Roles to trigger updates.
-	if err := c.manageRollingUpdateWithPolicy(ctx, ms, revision, rolloutPolicy); err != nil {
-		return fmt.Errorf("failed to handle rollingUpdate: %v", err)
-	}
+	if !replaceFirst {
+		// 3. Handle the rolling update process, deleting outdated ServingGroups/Roles to trigger updates.
+		if err := c.manageRollingUpdateWithPolicy(ctx, ms, revision, rolloutPolicy); err != nil {
+			return fmt.Errorf("failed to handle rollingUpdate: %v", err)
+		}
 
+	}
 	// 4. Calculate and update the overall condition and replica status fields of the ModelServing.
 	// Steps 2 and 3 can finish the rollout (a Role turning Running, an in-place
 	// completion, or the last allowed deletion). Report the state after those
