@@ -80,6 +80,7 @@ func newInPlaceFixture(t *testing.T, newMutate func(*workloadv1alpha1.ModelServi
 
 	oldMS := newInPlaceModelServing("img:v1", nil)
 	newMS := newInPlaceModelServing("img:v2", newMutate)
+	controller.modelServingClient = kthenafake.NewSimpleClientset(newMS)
 	f := &inPlaceFixture{
 		controller: controller,
 		kubeClient: kubeClient,

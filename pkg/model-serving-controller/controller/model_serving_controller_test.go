@@ -6930,6 +6930,8 @@ func TestSyncAllWithFailedPods(t *testing.T) {
 	// Add resources directly to informer indexers for listers to find them
 	err = controller.podsInformer.GetIndexer().Add(failedPod)
 	assert.NoError(t, err)
+	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
+	require.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
 	assert.NoError(t, err)
 
@@ -7029,6 +7031,8 @@ func TestSyncAllWithContainerRestartedPods(t *testing.T) {
 	// Add resources directly to informer indexers for listers to find them
 	err = controller.podsInformer.GetIndexer().Add(restartedPod)
 	assert.NoError(t, err)
+	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
+	require.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
 	assert.NoError(t, err)
 
@@ -7183,6 +7187,8 @@ func TestSyncAllWithMixedPods(t *testing.T) {
 	assert.NoError(t, err)
 	err = controller.podsInformer.GetIndexer().Add(restartedPod)
 	assert.NoError(t, err)
+	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
+	require.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
 	assert.NoError(t, err)
 
@@ -7278,7 +7284,11 @@ func TestHandlePodAfterGraceTime(t *testing.T) {
 				},
 				Status: corev1.PodStatus{Phase: corev1.PodPending},
 			}
+			ms.UID = "owner"
+			currentPod.Status.Phase = corev1.PodFailed
+			currentPod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}
 			controller, kubeClient := newGracePeriodTestController(t, currentPod)
+			controller.modelServingClient = kthenafake.NewSimpleClientset(ms)
 
 			controller.handlePodAfterGraceTime(ms, failedPod)
 
@@ -7296,8 +7306,8 @@ func TestHandlePodAfterGraceTime(t *testing.T) {
 				}
 				return
 			}
-			require.Len(t, actions, 2)
-			deleteAction, ok := actions[0].(kubetesting.DeleteAction)
+			require.Len(t, actions, 3)
+			deleteAction, ok := actions[1].(kubetesting.DeleteAction)
 			require.True(t, ok)
 			require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
 			require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions.UID)
@@ -7325,12 +7335,18 @@ func TestHandlePodWithoutGraceTimeUsesUIDPrecondition(t *testing.T) {
 			Name:      "test-model",
 		},
 	}
+	ms.UID = "owner"
+	failedPod.Status.Phase = corev1.PodFailed
+	failedPod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}
 	controller, kubeClient := newGracePeriodTestController(t, failedPod)
+	controller.modelServingClient = kthenafake.NewSimpleClientset(ms)
 
 	controller.handlePodAfterGraceTime(ms, failedPod)
 
 	actions := kubeClient.Actions()
-	require.Len(t, actions, 1)
+	require.Len(t, actions, 2)
+	require.Equal(t, "get", actions[0].GetVerb())
+	actions = actions[1:]
 	deleteAction, ok := actions[0].(kubetesting.DeleteAction)
 	require.True(t, ok)
 	require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
@@ -7366,7 +7382,11 @@ func TestHandleErrorPodTracksReplacementByUID(t *testing.T) {
 			},
 		},
 	}
+	ms.UID = "owner"
+	replacementPod.Status.Phase = corev1.PodFailed
+	replacementPod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}
 	controller, kubeClient := newGracePeriodTestController(t, replacementPod)
+	controller.modelServingClient = kthenafake.NewSimpleClientset(ms)
 	controller.store = datastore.New()
 	controller.workqueue = workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()) //nolint:staticcheck
 	t.Cleanup(controller.workqueue.ShutDown)
@@ -7570,6 +7590,8 @@ func TestSyncAllBeforeFixBehavior(t *testing.T) {
 	// Add resources directly to informer indexers for listers to find them
 	err = controller.podsInformer.GetIndexer().Add(failedPod)
 	assert.NoError(t, err)
+	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
+	require.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
 	assert.NoError(t, err)
 

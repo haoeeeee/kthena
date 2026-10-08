@@ -118,6 +118,7 @@ type ModelServingController struct {
 	// nolint
 	workqueue           workqueue.RateLimitingInterface
 	store               datastore.Store
+	recoveryCtx         context.Context
 	graceMap            sync.Map    // key: podGracePeriodKey, value:time
 	initialSync         atomic.Bool // indicates whether the initial sync has been completed
 	pluginsRegistry     *plugins.Registry
@@ -372,6 +373,21 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		c.markHashDirty(curms)
 		return
 	}
+	// A policy change need not produce another Pod event.
+	if recoveryDisabled(oldms) && !recoveryDisabled(curms) && curms.DeletionTimestamp == nil && c.podsLister != nil {
+		pods, err := c.podsLister.Pods(curms.Namespace).List(labels.Set{workloadv1alpha1.ModelServingNameLabelKey: curms.Name}.AsSelector())
+		if err != nil {
+			klog.ErrorS(err, "List Pods after enabling recovery")
+		} else {
+			for _, pod := range pods {
+				if pod.DeletionTimestamp == nil && utils.IsOwnedByModelServingWithUID(pod, curms.UID) && (utils.IsPodFailed(pod) || inplace.StateOf(pod).UnexpectedRestart(pod)) && !utils.IsPodRunningAndReady(pod) {
+					if err := c.handleErrorPod(curms, pod.Labels[workloadv1alpha1.GroupNameLabelKey], pod); err != nil {
+						klog.ErrorS(err, "Restart Pod recovery", "pod", pod.Name)
+					}
+				}
+			}
+		}
+	}
 	// If network topology is removed, we need to clean up the PodGroups.
 	// Because minRoleReplicas is not allowed to be updated, so we do not need to check it here.
 	if oldms.Spec.Template.NetworkTopology != nil && curms.Spec.Template.NetworkTopology == nil {
@@ -538,6 +554,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 			defer c.enqueueModelServing(ms)
 		}
 		// The pod is available, that is, the state is running, and the container is ready
+		c.graceMap.Delete(getPodGracePeriodKey(newPod))
 		err = c.handleObservedReadyPod(ms, servingGroupName, newPod)
 		if err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
@@ -955,6 +972,7 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 }
 
 func (c *ModelServingController) Run(ctx context.Context, workers int) {
+	c.recoveryCtx = ctx
 	defer utilruntime.HandleCrash()
 	defer c.workqueue.ShutDown()
 	defer c.readinessGateQueue.ShutDown()
@@ -2676,7 +2694,7 @@ func (c *ModelServingController) handleErrorPod(ms *workloadv1alpha1.ModelServin
 		return err
 	}
 	// Wait for the grace period before processing
-	go c.handlePodAfterGraceTime(ms, errPod)
+	go c.waitForPodRecovery(ms, errPod, now)
 	// ServingGroup status may change, needs reconcile
 	c.enqueueModelServing(ms)
 	return nil
@@ -2715,48 +2733,114 @@ func (c *ModelServingController) markPodUnavailable(ms *workloadv1alpha1.ModelSe
 	return nil
 }
 
-func (c *ModelServingController) handlePodAfterGraceTime(ms *workloadv1alpha1.ModelServing, errPod *corev1.Pod) {
-	if ms.Spec.Template.RestartGracePeriodSeconds != nil && *ms.Spec.Template.RestartGracePeriodSeconds > 0 {
-		// Wait for the grace period before making a decision
-		time.Sleep(time.Duration(*ms.Spec.Template.RestartGracePeriodSeconds) * time.Second)
-		klog.V(4).Infof("%s after grace time", errPod.Name)
-		defer c.graceMap.Delete(getPodGracePeriodKey(errPod))
-
-		newPod, err := c.podsLister.Pods(ms.Namespace).Get(errPod.Name)
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				klog.V(4).Infof("pod %s has been deleted after grace time", errPod.Name)
-			} else {
-				klog.Errorf("cannot get pod %s after grace time, err: %v", errPod.Name, err)
+func (c *ModelServingController) waitForPodRecovery(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod, started time.Time) {
+	key := getPodGracePeriodKey(pod)
+	defer c.graceMap.CompareAndDelete(key, started)
+	ctx := c.recoveryCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	delay := restartGraceRemaining(ms, started)
+	for ctx.Err() == nil {
+		if delay > 0 {
+			timer := time.NewTimer(min(delay, time.Second))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
-			return
-		}
-		if newPod.UID != errPod.UID {
-			klog.V(4).Infof("pod %s has been replaced after grace time", errPod.Name)
-			return
-		}
-
-		if !utils.IsPodRunningAndReady(newPod) || inplace.Updating(newPod) {
-			// pod has not recovered after the grace period (an unfinished in-place update counts as not recovered), needs to be rebuilt
-			// After this pod has been deleted, we will rebuild the ServingGroup in deletePod function
-			err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(context.TODO(), newPod.Name, *metav1.NewPreconditionDeleteOptions(string(errPod.UID)))
-			if err != nil {
-				klog.Errorf("cannot delete pod %s after grace time, err: %v", newPod.Name, err)
+			if current, ok := c.graceMap.Load(key); !ok || current != started {
 				return
 			}
-			klog.V(2).Infof("%s been deleted after grace time", errPod.Name)
+			if c.modelServingLister != nil {
+				latest, err := c.modelServingLister.ModelServings(ms.Namespace).Get(ms.Name)
+				if err == nil && latest.UID == ms.UID {
+					delay = restartGraceRemaining(latest, started)
+					if delay > 0 && !recoveryDisabled(latest) {
+						continue
+					}
+				}
+			}
 		}
-	} else {
-		// grace period is not set or the grace period is 0, the deletion will be executed immediately.
-		defer c.graceMap.Delete(getPodGracePeriodKey(errPod))
-
-		err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(context.TODO(), errPod.Name, *metav1.NewPreconditionDeleteOptions(string(errPod.UID)))
+		var err error
+		delay, err = c.recoverPodAfterGrace(ctx, ms, pod, started)
 		if err != nil {
-			klog.Errorf("cannot delete pod %s when it error, err: %v", errPod.Name, err)
+			klog.ErrorS(err, "Rechecking Pod recovery", "pod", pod.Name)
+			delay = time.Second
+		} else if delay <= 0 {
 			return
 		}
-		klog.V(2).Infof("%s been deleted without grace time", errPod.Name)
 	}
+}
+
+func restartGraceRemaining(ms *workloadv1alpha1.ModelServing, started time.Time) time.Duration {
+	seconds := ms.Spec.Template.RestartGracePeriodSeconds
+	if seconds == nil || *seconds <= 0 {
+		return 0
+	}
+	elapsed := time.Since(started)
+	remaining := *seconds - int64(elapsed/time.Second)
+	if remaining <= 0 {
+		return 0
+	}
+	// Recheck long waits daily without overflowing time.Duration for int64 seconds.
+	if remaining > int64(24*time.Hour/time.Second) {
+		return 24 * time.Hour
+	}
+	return time.Duration(remaining)*time.Second - elapsed%time.Second
+}
+func (c *ModelServingController) recoverPodAfterGrace(ctx context.Context, ms *workloadv1alpha1.ModelServing, pod *corev1.Pod, started time.Time) (time.Duration, error) {
+
+	if current, ok := c.graceMap.Load(getPodGracePeriodKey(pod)); !ok || current != started {
+		return 0, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	latestMS, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(ctx, ms.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if latestMS.UID != ms.UID || latestMS.DeletionTimestamp != nil || recoveryDisabled(latestMS) {
+		return 0, nil
+	}
+	if remaining := restartGraceRemaining(latestMS, started); remaining > 0 {
+		return min(remaining, time.Second), nil
+	}
+	latestPod, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if latestPod.UID != pod.UID || latestPod.DeletionTimestamp != nil ||
+		!utils.IsOwnedByModelServingWithUID(latestPod, ms.UID) || (utils.IsPodRunningAndReady(latestPod) && !inplace.Updating(latestPod)) ||
+		(!inplace.Updating(latestPod) && !utils.IsPodFailed(latestPod) && !utils.ContainerRestarted(latestPod)) {
+		return 0, nil
+	}
+	if err := c.checkRolloutIntent(ctx, latestMS); err != nil {
+		return 0, err
+	}
+	if current, ok := c.graceMap.Load(getPodGracePeriodKey(pod)); !ok || current != started {
+		return 0, nil
+	}
+	options := metav1.NewPreconditionDeleteOptions(string(pod.UID))
+	if latestPod.ResourceVersion != "" {
+		options.Preconditions.ResourceVersion = &latestPod.ResourceVersion
+	}
+	invalidateRolloutPodSnapshot(ctx)
+	err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(ctx, pod.Name, *options)
+	if apierrors.IsNotFound(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return 0, nil
 }
 
 func (c *ModelServingController) handleDeletedPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
