@@ -1851,6 +1851,13 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 				return err
 			}
 			if len(live) < 1+int(roleToApply.WorkerReplicas) {
+				// Never turn a planned retirement or an incomplete previous
+				// deletion into a new, broader recovery decision.
+				deletionKey := auxiliaryCleanupKey{ms.UID, groupName, targetRole.Name, roleObj.Name}
+				_, retiring := c.podDeletions.Load(deletionKey)
+				if retiring || c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), groupName) == datastore.ServingGroupDeleting || slices.ContainsFunc(live, func(p *corev1.Pod) bool { return p.DeletionTimestamp != nil }) {
+					continue
+				}
 				if ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate {
 					return c.deleteServingGroup(ctx, ms, groupName)
 				}
@@ -3916,28 +3923,7 @@ func (c *ModelServingController) createPodsByRoleWithContext(ctx context.Context
 		}
 	}
 	if ms.ResourceVersion != "" {
-		// Use a fresh read after CREATE, bypassing any pre-creation round snapshot.
-		selector := labels.Set{workloadv1alpha1.GroupNameLabelKey: servingGroupName, workloadv1alpha1.RoleLabelKey: role.Name, workloadv1alpha1.RoleIDKey: roleID}
-		list, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
-		if err != nil {
-			return err
-		}
-		members := make([]*corev1.Pod, 0, len(list.Items))
-		for i := range list.Items {
-			if list.Items[i].DeletionTimestamp == nil {
-				members = append(members, &list.Items[i])
-			}
-		}
-		if !rolePodsComplete(ms, servingGroupName, roleID, role, revision, members, false) {
-			if roleCoordination(ms) != nil || c.updatesInPlace(ms) {
-				c.enqueueModelServingAfter(ms, enqueueAfter)
-				return nil
-			}
-			return fmt.Errorf("incomplete creation of Role %s/%s", servingGroupName, roleID)
-		}
-		key := utils.GetNamespaceName(ms)
-		c.store.AddRole(key, servingGroupName, role.Name, roleID, revision, roleTemplateHash)
-		return c.store.MarkRoleInitialized(key, servingGroupName, role.Name, roleID)
+		return c.markRoleCreated(ctx, ms, servingGroupName, role, roleID, revision, roleTemplateHash)
 	}
 	return nil
 }
