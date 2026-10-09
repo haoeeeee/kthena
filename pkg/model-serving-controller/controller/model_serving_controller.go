@@ -1385,39 +1385,44 @@ func (c *ModelServingController) syncRoleReplicas(ctx context.Context, ms *workl
 				continue
 			}
 			if !present {
-				partition, _, partitionErr := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
-				if partitionErr != nil {
-					errs = append(errs, partitionErr)
+				// Losing all Pods does not retire a recorded ServingGroup. Reuse
+				// its verified history and apply today's replica counts. A new
+				// identity without a Store record is selected by scaleUpServingGroups.
+				workload, err := c.revisionHistory(ctx, ms).workload(ctx, revision)
+				if err != nil {
+					errs = append(errs, err)
 					continue
 				}
-				recreatedRevision := newRevision
-				if ordinal < partition {
-					recreatedRevision = ms.Status.CurrentRevision
+				// A recorded revision is usable only if every requested Role
+				// still has a historical template. Check before plugin or gang writes.
+				var layoutErr error
+				for _, desired := range ms.Spec.Template.Roles {
+					if roleReplicas(desired) == 0 {
+						continue
+					}
+					if _, layoutErr = historicalRole(workload, desired.Name, revision); layoutErr != nil {
+						break
+					}
 				}
-				if recreatedRevision != revision {
-					workload, historyErr := c.revisionHistory(ctx, ms).workload(ctx, recreatedRevision)
-					if historyErr != nil {
-						errs = append(errs, historyErr)
-						continue
-					}
-					if !bootstrap.AdmitterFrom(ctx).AdmitGroup(workload) {
-						klog.V(4).Infof("syncRoleReplicas: deferring ServingGroup %s until a p2p source is ready", group.Name)
-						continue
-					}
-					// The whole unit may select a different worker layout. Align
-					// its gang requirements before creating the replacement Pods.
-					if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, group.Name); err != nil {
+				if layoutErr != nil {
+					errs = append(errs, layoutErr)
+					continue
+				}
+				if admitter := bootstrap.AdmitterFrom(ctx); admitter != nil {
+					recorded, err := c.store.GetRolesByGroup(utils.GetNamespaceName(ms), group.Name)
+					if err != nil {
 						errs = append(errs, err)
 						continue
 					}
-					// No live member (including terminating Pods) remains. Reset
-					// only the in-memory observation before creating the whole unit;
-					// partial CREATE success is then associated with its new history.
-					c.store.DeleteServingGroup(utils.GetNamespaceName(ms), group.Name)
-					c.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, recreatedRevision)
-					errs = append(errs, c.CreatePodsForServingGroup(ctx, workload, ordinal, recreatedRevision, workload.Spec.Template.Roles))
+					if !hasRecordedRoles(recorded) && !admitter.AdmitGroup(workload) {
+						continue
+					}
+				}
+				if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, group.Name); err != nil {
+					errs = append(errs, err)
 					continue
 				}
+
 			}
 		}
 		for _, role := range roles {
@@ -1824,32 +1829,10 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 				c.revisionHistory(ctx, ms).recordComparisonError(groupName+"/"+roleObj.Name, presenceErr)
 				continue
 			}
-			if !present {
-				partition, _, partitionErr := c.getPartition(rolePartition(ms, targetRole), roleReplicas(targetRole))
-				if partitionErr != nil {
-					c.revisionHistory(ctx, ms).recordComparisonError(roleObj.Name, partitionErr)
-					continue
-				}
-				_, ordinal := utils.GetParentNameAndOrdinal(roleObj.Name)
-				recreated := roleObj
-				recreated.Revision = newRevision
-				if ordinal < partition {
-					recreated.Revision = ms.Status.CurrentRevision
-				}
-				if recreated.Revision == newRevision && !allowTargetStart {
-					continue
-				}
-				roleToApply, revisionToUse, hashToUse, err = c.appliedRoleTemplate(ctx, ms, groupName, targetRole.Name, recreated)
-				if err != nil {
-					continue
-				}
-				if revisionToUse != roleObj.Revision {
-					c.store.DeleteRole(utils.GetNamespaceName(ms), groupName, targetRole.Name, roleObj.Name)
-					c.store.AddRole(utils.GetNamespaceName(ms), groupName, targetRole.Name, roleObj.Name, revisionToUse, hashToUse)
-					// Refresh gang requirements even if the replacement stays Pending
-					// or CREATE only partially succeeds before informer observation.
-					c.enqueueModelServing(ms)
-				}
+			// appliedRoleTemplate already resolved the recorded Role. Only
+			// a newly allocated ordinal goes through partition selection.
+			if !present && revisionToUse == newRevision && !allowTargetStart {
+				continue
 			}
 		}
 		applicable, err := c.modelServingForRevision(ctx, ms, revisionToUse)
@@ -2143,6 +2126,20 @@ func (c *ModelServingController) manageRollingUpdateWithPolicy(
 		if group.Status == datastore.ServingGroupDeleting || ((ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate) && c.rolloutDeletionPending(ms, group.Name, "", "")) {
 			newServingGroupUnavailableCount++
 			continue
+		}
+		// Let an empty recorded group repair its applied layout before
+		// selecting it for replacement. It supplies no rollout capacity.
+		if servingGroupRollout(ms) && group.Status == datastore.ServingGroupCreating && group.Revision != "" && group.Revision != revision && c.podsInformer != nil {
+			present, err := c.unitHasPods(ctx, ms, group.Name, "")
+			if err != nil {
+				return err
+			}
+			if !present {
+				if _, err := c.revisionHistory(ctx, ms).roles(ctx, group.Revision); err == nil {
+					newServingGroupUnavailableCount++
+					continue
+				}
+			}
 		}
 		if group.Status == datastore.ServingGroupRunning {
 			readyCount++

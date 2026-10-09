@@ -359,7 +359,7 @@ func TestAppliedHistoryUnavailableBlocksLocalRepair(t *testing.T) {
 	}
 }
 
-func TestAppliedHistoryAbsentUnitWithStaleStoreUsesPartition(t *testing.T) {
+func TestAppliedHistoryAbsentUnitWithRecordedIdentityKeepsRevision(t *testing.T) {
 	for _, strategy := range []workloadv1alpha1.RolloutStrategyType{workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRollingUpdate} {
 		for _, protected := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/protected-%t", strategy, protected), func(t *testing.T) {
@@ -386,11 +386,7 @@ func TestAppliedHistoryAbsentUnitWithStaleStoreUsesPartition(t *testing.T) {
 				pods, err := c.kubeClientSet.CoreV1().Pods(current.Namespace).List(ctx, metav1.ListOptions{})
 				require.NoError(t, err)
 				require.Len(t, pods.Items, 1)
-				want := "new"
-				if protected {
-					want = "old"
-				}
-				require.Equal(t, want, utils.ObjectRevision(&pods.Items[0]), "a stale record cannot turn whole-unit recreation into partial repair")
+				require.Equal(t, "old", utils.ObjectRevision(&pods.Items[0]), "repair of a recorded unit keeps its applied layout independently of partition")
 			})
 		}
 	}
@@ -594,9 +590,14 @@ func TestAppliedHistoryPartialCreateWithInformerLagKeepsAppliedRevision(t *testi
 			for revision, ms := range map[string]*workloadv1alpha1.ModelServing{"old": old, "applied": applied, "latest": latest} {
 				recordTestRevision(t, c.kubeClientSet, ms, revision)
 			}
-			// The last old Pod has disappeared, leaving only datastore records.
-			seedAppliedRole(t, c, old, old.Spec.Template.Roles[0], 0, 0, "old", 0)
+			// The v2 layout was applied before losing its last Pod. Fail the
+			// first Worker CREATE and verify a v3 update cannot change the repair.
 			group := utils.GenerateServingGroupName(old.Name, 0)
+			key := utils.GetNamespaceName(applied)
+			hash, hashErr := utils.RoleRevisionHash(applied, "decode")
+			require.NoError(t, hashErr)
+			c.store.AddServingGroup(key, 0, "applied")
+			c.store.AddRole(key, group, "decode", "decode-0", "applied", hash)
 			entryName := utils.GeneratePodName(group, "decode-0", 0)
 			workerName := utils.GeneratePodName(group, "decode-0", 1)
 			client := c.kubeClientSet.(*kubefake.Clientset)
@@ -808,16 +809,17 @@ func TestAppliedHistoryPodGroupUpdatedBeforeWholeServingGroupRecreation(t *testi
 	ctx := c.withRevisionHistory(context.Background(), current)
 	require.NoError(t, c.syncRoleReplicas(ctx, current, "new", nil))
 	require.Len(t, inputs, 1, "whole-unit version selection must update PodGroup requirements in the same reconciliation")
-	expected := current.DeepCopy()
+	expected := old.DeepCopy()
+	expected.Spec.Template.Roles[0].Replicas = current.Spec.Template.Roles[0].Replicas
 	expected.Spec.Template.Roles[0].EntryTemplate.Spec.SchedulerName = "volcano"
 	expected.Spec.Template.Roles[0].WorkerTemplate.Spec.SchedulerName = "volcano"
 	require.Equal(t, expected.Spec.Template.Roles, inputs[0].Spec.Template.Roles)
 	require.Equal(t, "podgroup", operations[0], "new layout requirements must be synchronized before creating its Pods")
-	require.Len(t, operations, 7, "one PodGroup update must precede the six target Pods")
+	require.Len(t, operations, 5, "one PodGroup update must precede four Pods from the applied template")
 	pods, err := client.CoreV1().Pods(current.Namespace).List(ctx, metav1.ListOptions{})
 	require.NoError(t, err)
-	require.Len(t, pods.Items, 6)
+	require.Len(t, pods.Items, 4)
 	for i := range pods.Items {
-		require.Equal(t, "new", utils.ObjectRevision(&pods.Items[i]))
+		require.Equal(t, "old", utils.ObjectRevision(&pods.Items[i]))
 	}
 }
