@@ -459,31 +459,28 @@ func TestBootstrapRoleWithoutTemplateHashCountsInFlight(t *testing.T) {
 	assert.False(t, admitter.AdmitGroup(ms), "group 0 occupies the only seed slot even without a stored hash")
 }
 
-func TestBootstrapEmptyOutdatedGroupResetIsGated(t *testing.T) {
+func TestBootstrapEmptyOutdatedGroupRepairIsGated(t *testing.T) {
 	ms := bootstrapModelServing("bootstrap-reset", 3, 1)
 	h, _ := newBootstrapTestController(t, ms)
 	c := h.controller
 	key := utils.GetNamespaceName(ms)
 
-	// Create v1 revision and leave two empty outdated groups (group 0, group 1) in datastore with no Pods.
+	// Create v1 revision and leave three empty groups in datastore with no Pods.
 	v1Rev := utils.ModelServingRevision(ms)
 	require.NoError(t, c.ensureTargetRevision(context.Background(), ms, v1Rev))
 	c.store.AddServingGroup(key, 0, v1Rev)
 	c.store.AddServingGroup(key, 1, v1Rev)
 	c.store.AddServingGroup(key, 2, v1Rev)
 
-	// Move spec to v2; only 1 empty outdated group should be reset to v2 while v2 has R=0.
+	// The bootstrap limit still applies when repairing the recorded v1 groups.
 	ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "prefill:v2"
 	updateMSAndWait(t, h, ms)
 	h.sync(ms)
 
-	v2Pods := 0
-	for _, pod := range h.listPods(ms) {
-		if pod.Spec.Containers[0].Image == "prefill:v2" {
-			v2Pods++
-		}
-	}
-	assert.Equal(t, 1, v2Pods, "only S=1 empty outdated ServingGroup should reset to cold revision v2")
+	pods := h.listPods(ms)
+	require.Len(t, pods, 1, "only one cold group may start")
+	require.Equal(t, v1Rev, utils.ObjectRevision(&pods[0]))
+	require.NotEqual(t, "prefill:v2", pods[0].Spec.Containers[0].Image)
 }
 
 func TestBootstrapDisablePolicyAdmitsDeferredGroups(t *testing.T) {

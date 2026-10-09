@@ -52,6 +52,18 @@ func (c *ModelServingController) newBootstrapAdmitter(ctx context.Context, ms *w
 		if err != nil {
 			return nil, fmt.Errorf("list Roles of ServingGroup %s for bootstrap admission: %w", group.Name, err)
 		}
+		// A recorded Role already occupies its seed, even when CREATE
+		// has not reached the informer. Reserve completely empty groups
+		// only when they are admitted for repair.
+		if servingGroupRollout(ms) && !hasRecordedRoles(roles) {
+			present, err := c.unitHasPods(ctx, ms, group.Name, "")
+			if err != nil {
+				return nil, err
+			}
+			if !present {
+				continue
+			}
+		}
 		var obs bootstrap.GroupObservation
 		observedRoles := make(map[string]struct{}, len(roles))
 		for roleName, instances := range roles {
@@ -108,4 +120,13 @@ func (c *ModelServingController) emitBootstrapEvents(ms *workloadv1alpha1.ModelS
 			fmt.Sprintf("Created %d ServingGroup(s) for Role %s (template %s) with %d ready peer-to-peer source(s)",
 				pool.AdmittedGroups, pool.Key.Role, pool.Key.TemplateHash, pool.Ready))
 	}
+}
+
+func hasRecordedRoles(roles map[string]map[string]*datastore.Role) bool {
+	for _, instances := range roles {
+		if len(instances) > 0 {
+			return true
+		}
+	}
+	return false
 }

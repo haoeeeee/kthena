@@ -320,7 +320,7 @@ func TestRolePodGroupHistoricalCompleteButInPlaceUpdatingIsNotReady(t *testing.T
 	}
 }
 
-func TestRolePodGroupRecreatedInstanceEnqueuesSmallerLayout(t *testing.T) {
+func TestRolePodGroupRecordedInstanceRetainsAppliedLayout(t *testing.T) {
 	c := newAppliedHistoryController(t)
 	t.Cleanup(c.workqueue.ShutDown)
 	old := rolePodGroupWorkload("image:v1", 2, "1")
@@ -341,10 +341,10 @@ func TestRolePodGroupRecreatedInstanceEnqueuesSmallerLayout(t *testing.T) {
 	roles, err := c.store.GetRoleList(utils.GetNamespaceName(current), group, "decode")
 	require.NoError(t, err)
 	require.Len(t, roles, 1)
-	require.Equal(t, "new", roles[0].Revision)
-	require.Equal(t, 1, c.workqueue.Len(), "resetting a stale instance also needs a PG refresh before smaller Pods can schedule")
+	require.Equal(t, "old", roles[0].Revision)
+	require.Zero(t, c.workqueue.Len(), "the applied layout is unchanged")
 	require.NoError(t, c.syncServingGroupReplicas(c.withRevisionHistory(context.Background(), current), current, "new"))
-	requireRolePodGroupTemplate(t, recorder.workloads[1], current, 1)
+	requireRolePodGroupTemplate(t, recorder.workloads[1], old, 1)
 }
 
 func TestRolePodGroupEmptyInstancesUsePartitionSelectedHistory(t *testing.T) {
