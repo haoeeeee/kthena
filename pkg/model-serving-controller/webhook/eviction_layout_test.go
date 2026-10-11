@@ -91,6 +91,7 @@ func TestEvictionHistoricalCompleteness(t *testing.T) {
 			{"mixed-revision", 1, 0, "mixed-revision", false},
 			{"mixed-role-hash", 1, 0, "mixed-hash", false},
 			{"unknown-history", 1, 0, "unknown-history", false},
+			{"foreign-history", 1, 0, "foreign-history", false},
 			{"history-read-error", 1, 0, "read-error", false},
 		} {
 			t.Run(string(level)+"/"+tc.name, func(t *testing.T) {
@@ -137,6 +138,13 @@ func TestEvictionHistoricalCompleteness(t *testing.T) {
 				h, kube := newTestEvictionHandlerWithLivePods(ms, pods, pods)
 				_, err := utils.CreateControllerRevision(ctx, kube, old, utils.ModelServingRevision(old), old.Spec.Template.Roles)
 				require.NoError(t, err)
+				if tc.defect == "foreign-history" {
+					cr, err := utils.GetControllerRevision(ctx, kube, old, utils.ModelServingRevision(old))
+					require.NoError(t, err)
+					cr.OwnerReferences[0].UID = "predecessor"
+					_, err = kube.AppsV1().ControllerRevisions(old.Namespace).Update(ctx, cr, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				}
 				if tc.defect == "read-error" {
 					kube.PrependReactor("get", "controllerrevisions", func(clienttesting.Action) (bool, runtime.Object, error) {
 						return true, nil, fmt.Errorf("history unavailable")

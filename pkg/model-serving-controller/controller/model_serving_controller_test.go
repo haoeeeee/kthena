@@ -6723,7 +6723,16 @@ podName: {{ $data.pod_name | quote }}`,
 		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{},
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "production-ms-0-prefill-0-0", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "production-ms-0-prefill-0-0", Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))},
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+				workloadv1alpha1.GroupNameLabelKey:        "production-ms-0",
+				workloadv1alpha1.RoleLabelKey:             role.Name,
+				workloadv1alpha1.RoleIDKey:                "prefill-0",
+			},
+		},
 		Spec: corev1.PodSpec{
 			Containers:     []corev1.Container{{Name: "main"}},
 			InitContainers: []corev1.Container{{Name: "init"}},
@@ -11169,6 +11178,8 @@ func TestHashProductionPluginNotifications(t *testing.T) {
 	} {
 		require.NoError(t, c.configMapsInformer.GetIndexer().Add(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ms.Namespace}, Data: data}))
 	}
+	_, historyErr := utils.CreateControllerRevision(t.Context(), kube, ms, "rev", ms.Spec.Template.Roles)
+	require.NoError(t, historyErr)
 	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
 	group, id := utils.HashGroupName(ms.Name, gid), utils.HashRoleID("prefill", rid)
 	pod := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, group, id, "rev", "hash")

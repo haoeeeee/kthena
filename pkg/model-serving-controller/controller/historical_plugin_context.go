@@ -21,8 +21,8 @@ import (
 	"fmt"
 
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	appsv1 "k8s.io/api/apps/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // modelServingForRevision restores rendering inputs without replacing current
@@ -39,11 +39,7 @@ func (c *ModelServingController) resolveModelServingRevision(ctx context.Context
 }
 
 func validateControllerRevisionOwner(ms *workload.ModelServing, cr *appsv1.ControllerRevision) error {
-	owner := metav1.GetControllerOf(cr)
-	if cr.Namespace != ms.Namespace || owner == nil || owner.APIVersion != workload.SchemeGroupVersion.String() || owner.Kind != workload.ModelServingKind.Kind || owner.Name != ms.Name || owner.UID != ms.UID {
-		return fmt.Errorf("historical ControllerRevision %s is not controlled by ModelServing %s/%s UID %s", cr.Name, ms.Namespace, ms.Name, ms.UID)
-	}
-	return nil
+	return utils.ValidateControllerRevisionOwner(ms, cr)
 }
 
 func historicalRole(ms *workload.ModelServing, name, revision string) (workload.Role, error) {
