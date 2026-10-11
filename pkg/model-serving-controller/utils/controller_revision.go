@@ -408,3 +408,12 @@ func controlledByModelServing(object metav1.Object, ms *workloadv1alpha1.ModelSe
 	owner := metav1.GetControllerOf(object)
 	return object.GetNamespace() == ms.Namespace && owner != nil && owner.APIVersion == workloadv1alpha1.SchemeGroupVersion.String() && owner.Kind == workloadv1alpha1.ModelServingKind.Kind && owner.Name == ms.Name && owner.UID == ms.UID
 }
+
+// ValidateControllerRevisionOwner prevents history from a same-name predecessor being reused.
+func ValidateControllerRevisionOwner(ms *workloadv1alpha1.ModelServing, cr *appsv1.ControllerRevision) error {
+	owner := metav1.GetControllerOf(cr)
+	if cr.Namespace != ms.Namespace || owner == nil || owner.APIVersion != workloadv1alpha1.SchemeGroupVersion.String() || owner.Kind != workloadv1alpha1.ModelServingKind.Kind || owner.Name != ms.Name || owner.UID != ms.UID {
+		return fmt.Errorf("historical ControllerRevision %s is not controlled by ModelServing %s/%s UID %s", cr.Name, ms.Namespace, ms.Name, ms.UID)
+	}
+	return nil
+}

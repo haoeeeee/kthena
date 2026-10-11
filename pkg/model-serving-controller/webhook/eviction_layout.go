@@ -63,7 +63,9 @@ func (l *evictionLayout) observedRoles(revision string) []api.Role {
 	}
 	cr, err := utils.GetControllerRevision(l.ctx, l.client, l.ms, revision)
 	if err == nil && cr != nil {
-		l.roles[revision], err = utils.GetRolesFromControllerRevision(cr)
+		if err = utils.ValidateControllerRevisionOwner(l.ms, cr); err == nil {
+			l.roles[revision], err = utils.GetRolesFromControllerRevision(cr)
+		}
 	}
 	if err != nil || cr == nil {
 		klog.Warningf("Cannot resolve eviction layout for ModelServing %s/%s revision %s: %v", l.ms.Namespace, l.ms.Name, revision, err)

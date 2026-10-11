@@ -18,6 +18,7 @@ package podranktable
 
 import (
 	"context"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -86,9 +87,6 @@ devices:
 	require.NoError(t, configMapIndexer.Add(parserCM))
 	require.NoError(t, configMapIndexer.Add(templateCM))
 	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	for _, pod := range pods {
-		require.NoError(t, podIndexer.Add(pod))
-	}
 
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default", UID: types.UID("test-ms-uid")},
@@ -100,6 +98,17 @@ devices:
 		},
 	}
 	client := fake.NewSimpleClientset()
+	_, err := utils.CreateControllerRevision(t.Context(), client, ms, "history", ms.Spec.Template.Roles)
+	require.NoError(t, err)
+	for _, pod := range pods {
+		pod.UID = types.UID(pod.Name)
+		pod.Name = utils.GeneratePodName("test-ms-0", utils.GetRoleID(pod), 0)
+		pod.Labels[workloadv1alpha1.EntryLabelKey] = utils.Entry
+		pod.Labels[workloadv1alpha1.RevisionLabelKey] = "history"
+		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)}
+		require.NoError(t, podIndexer.Add(pod))
+		require.NoError(t, client.Tracker().Add(pod))
+	}
 	return &PodRanktablePlugin{
 			cfg:             RanktableConfig{Template: templateCM.Name},
 			templateManager: NewTemplateManager(),
@@ -137,7 +146,8 @@ func TestPodDeleteExcludesTerminatingMembers(t *testing.T) {
 	pod.DeletionTimestamp = &now
 	for _, pods := range [][]*corev1.Pod{{pod}, nil} {
 		plugin, req, client := newRanktablePluginTest(t, RoleLevelRanktable, pods)
-		req.Pod = pod
+		req.Pod = pod.DeepCopy()
+		require.NoError(t, plugin.OnPodCreate(t.Context(), req))
 		require.NoError(t, plugin.OnPodDelete(context.Background(), req))
 		name := GenerateRanktableConfigMapName(req.ModelServing.Name, req.ServingGroup+"-"+req.RoleID)
 		cm, err := client.CoreV1().ConfigMaps(req.ModelServing.Namespace).Get(context.Background(), name, metav1.GetOptions{})
@@ -155,6 +165,7 @@ func TestOnRoleDeleteRefreshesGroupRanktable(t *testing.T) {
 	remainingPod.Annotations = map[string]string{PodRanktableAnnotation: `{}`}
 	plugin, req, client := newRanktablePluginTest(t, GroupLevelRanktable, []*corev1.Pod{remainingPod})
 
+	require.NoError(t, plugin.OnRoleSync(t.Context(), req))
 	require.NoError(t, plugin.OnRoleDelete(context.Background(), req))
 
 	cmName := GenerateRanktableConfigMapName(req.ModelServing.Name, req.ServingGroup)
