@@ -38,6 +38,7 @@ import (
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	scheduling "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
@@ -73,6 +74,8 @@ func TestHashObservationErrorsSuppressWrites(t *testing.T) {
 		t.Run(resource, func(t *testing.T) {
 			ms := hashTestMS("d")
 			c, kube, client := newHashExecutionTest(t, ms)
+			// Warning Events are asynchronous and must not race the resource-write assertion.
+			c.recorder = record.NewFakeRecorder(16)
 			block := true
 			unavailable := errors.New("snapshot failed")
 			kube.PrependReactor("list", resource, func(clienttesting.Action) (bool, runtime.Object, error) {
@@ -83,7 +86,7 @@ func TestHashObservationErrorsSuppressWrites(t *testing.T) {
 				client.ClearActions()
 				require.ErrorIs(t, c.reconcileHash(t.Context(), ms), unavailable)
 				for _, action := range append(kube.Actions(), client.Actions()...) {
-					require.Contains(t, []string{"get", "list"}, action.GetVerb())
+					require.Contains(t, []string{"get", "list"}, action.GetVerb(), "unexpected write to %s", action.GetResource().Resource)
 				}
 			}
 			assertReadOnly() // no Bind
