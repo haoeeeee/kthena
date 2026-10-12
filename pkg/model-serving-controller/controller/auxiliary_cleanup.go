@@ -43,6 +43,22 @@ type auxiliaryCleanupKey struct {
 // finishPendingDeletions retries failed API requests before any new capacity can
 // reuse an identity. Services with an accepted DELETE may still have finalizers.
 func (c *ModelServingController) finishPendingDeletions(ctx context.Context, ms *workload.ModelServing) error {
+	// The parent may have disappeared while a finite UID set still
+	// has outstanding work. Never rebuild that set from current labels.
+	var retryErr error
+	c.podDeletions.Range(func(k, v any) bool {
+		key := k.(auxiliaryCleanupKey)
+		if key.uid != ms.UID || key.role == "" || c.store.GetRoleStatus(utils.GetNamespaceName(ms), key.group, key.role, key.id) != datastore.RoleNotFound {
+			return true
+		}
+		if err := c.finishOrphanedRole(ctx, ms, key, v.(*podDeletionTargets)); err != nil {
+			retryErr = errors.Join(retryErr, err)
+		}
+		return true
+	})
+	if retryErr != nil {
+		return retryErr
+	}
 	groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
 	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
 		return err
@@ -227,4 +243,47 @@ func (c *ModelServingController) forgetGroupCleanup(uid types.UID, group string)
 			return true
 		})
 	}
+}
+
+// finishOrphanedRole is restricted to an in-process deletion decision. It
+// never discovers new deletion targets from the absence of a Store record.
+func (c *ModelServingController) finishOrphanedRole(ctx context.Context, ms *workload.ModelServing, key auxiliaryCleanupKey, targets *podDeletionTargets) error {
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
+	targets.mu.Lock()
+	captured := targets.targets != nil
+	targets.mu.Unlock()
+	if !captured {
+		// A failed initial LIST never authorized any destructive action.
+		if c.podDeletions.CompareAndDelete(key, targets) {
+			c.roleCleanups.Delete(key)
+		}
+		return nil
+	}
+	selector := labels.Set{workload.GroupNameLabelKey: key.group, workload.RoleLabelKey: key.role, workload.RoleIDKey: key.id}.AsSelector()
+	if err := targets.Delete(ctx, c.kubeClientSet, ms, selector); err != nil {
+		return err
+	}
+	names, replacements, empty, err := targets.replacements(ctx, c.kubeClientSet, ms.Namespace, selector)
+	if err != nil {
+		return err
+	}
+	if len(names) > 0 {
+		c.observeReplacement(ms, key, replacements)
+		if _, pending := c.podDeletions.Load(key); !pending {
+			return nil
+		}
+	}
+	if !empty {
+		return fmt.Errorf("waiting for original Role members to retire in %s/%s", key.group, key.id)
+	}
+	if err := c.runRoleDeletePlugins(ctx, ms, key.group, key.role, key.id); err != nil {
+		return err
+	}
+	if c.podDeletions.CompareAndDelete(key, targets) {
+		c.roleCleanups.Delete(key)
+	}
+	c.enqueueModelServing(ms)
+	return nil
 }
