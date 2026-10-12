@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
@@ -49,42 +50,59 @@ func (c *ModelServingController) forgetEmptyServingGroups(ctx context.Context, m
 		return err
 	}
 	for _, group := range groups {
-		if group.Status == datastore.ServingGroupDeleting {
-			continue
-		}
-		roles, err := c.store.GetRolesByGroup(owner, group.Name)
-		if err != nil {
+		if err := c.retireEmptyGroup(ctx, ms, group); err != nil {
 			return err
 		}
-		occupied := false
-		for _, instances := range roles {
-			occupied = occupied || len(instances) > 0
-		}
-		if occupied {
-			continue
-		}
-		pods, err := c.getPodsByIndex(GroupNameKey, fmt.Sprintf("%s/%s", ms.Namespace, group.Name))
-		if err != nil {
-			return err
-		}
-		for _, pod := range pods {
-			occupied = occupied || podOwnedForDeletion(pod, ms)
-		}
-		if occupied {
-			continue
-		}
-		c.podDeletions.Range(func(k, _ any) bool {
-			key := k.(auxiliaryCleanupKey)
-			occupied = key.uid == ms.UID && key.group == group.Name
-			return !occupied
-		})
-		if occupied {
-			continue
-		}
-		if err := c.runServingGroupDeletePlugins(ctx, ms, group.Name); err != nil {
-			return err
-		}
-		c.store.DeleteServingGroup(owner, group.Name)
 	}
+	return nil
+}
+
+// Called only for a confirmed scale to zero, including a delayed completion
+// whose final Pod disappeared before the next expansion was observed.
+func (c *ModelServingController) retireEmptyGroup(ctx context.Context, ms *api.ModelServing, group datastore.ServingGroup) error {
+	owner := utils.GetNamespaceName(ms)
+
+	if group.Status == datastore.ServingGroupDeleting {
+		return nil
+	}
+	roles, err := c.store.GetRolesByGroup(owner, group.Name)
+	if err != nil {
+		return err
+	}
+	occupied := false
+	for _, instances := range roles {
+		occupied = occupied || len(instances) > 0
+	}
+	if occupied {
+		return nil
+	}
+	pods, err := c.getPodsByIndex(GroupNameKey, fmt.Sprintf("%s/%s", ms.Namespace, group.Name))
+	if err != nil {
+		return err
+	}
+	for _, pod := range pods {
+		occupied = occupied || podOwnedForDeletion(pod, ms)
+	}
+	if occupied {
+		return nil
+	}
+	c.podDeletions.Range(func(k, _ any) bool {
+		key := k.(auxiliaryCleanupKey)
+		occupied = key.uid == ms.UID && key.group == group.Name
+		return !occupied
+	})
+	if occupied {
+		return nil
+	}
+	if err := c.checkRolloutIntent(ctx, ms); err != nil {
+		return err
+	}
+	if err := c.podGroupManager.DeletePodGroup(ctx, ms, group.Name); err != nil {
+		return err
+	}
+	if err := c.runServingGroupDeletePlugins(ctx, ms, group.Name); err != nil {
+		return err
+	}
+	c.store.DeleteServingGroup(owner, group.Name)
 	return nil
 }

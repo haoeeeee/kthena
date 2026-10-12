@@ -36,6 +36,7 @@ import (
 // identities across API failures. It is not a membership store or restart log.
 // A retry never takes another snapshot or includes replacement Pods.
 type podDeletionTargets struct {
+	zeroScale bool // immutable reason for retiring the last Role
 	mu        sync.Mutex
 	targets   map[string]types.UID
 	done      map[string]bool
