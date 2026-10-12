@@ -74,13 +74,22 @@ func (c *ModelServingController) finishPendingDeletions(ctx context.Context, ms 
 		if err != nil {
 			return err
 		}
+		zeroScale := false
 		for name, instances := range roles {
 			for id, role := range instances {
 				if role.Status == datastore.RoleDeleting {
+					if v, ok := c.podDeletions.Load(auxiliaryCleanupKey{ms.UID, group.Name, name, id}); ok && v.(*podDeletionTargets).zeroScale {
+						zeroScale = true
+					}
 					if err := c.DeleteRole(ctx, ms, group.Name, name, id); err != nil {
 						return err
 					}
 				}
+			}
+		}
+		if zeroScale && !allRolesZero(ms) {
+			if err := c.retireEmptyGroup(ctx, ms, group); err != nil {
+				return err
 			}
 		}
 	}

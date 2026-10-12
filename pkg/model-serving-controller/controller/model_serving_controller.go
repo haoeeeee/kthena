@@ -952,6 +952,10 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	if roleSyncErr != nil && !onlyRevisionErrors(roleSyncErr) {
 		return fmt.Errorf("failed to sync role replicas: %w", roleSyncErr)
 	}
+	// Finalize only after the Role iteration has finished.
+	if err := c.forgetEmptyServingGroups(ctx, ms); err != nil {
+		return err
+	}
 	c.emitBootstrapEvents(ms, admitter)
 
 	if !replaceFirst {
@@ -2043,7 +2047,7 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 	if deleteErr = c.prepareRoleCleanup(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
 		return deleteErr
 	}
-	podTargets, retry := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{})
+	podTargets, retry := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{zeroScale: allRolesZero(ms)})
 	deleteErr = podTargets.(*podDeletionTargets).Delete(ctx, c.kubeClientSet, ms, selector)
 	if deleteErr != nil {
 		klog.Errorf("failed to delete pods of role %s/%s: %v", groupName, roleID, deleteErr)
