@@ -925,6 +925,9 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	ctx = bootstrap.WithAdmitter(ctx, admitter)
 
 	// 1. Sync the number of ServingGroups to match the expected replicas defined in spec.
+	if err := c.forgetEmptyServingGroups(ctx, ms); err != nil {
+		return err
+	}
 	if err := c.syncServingGroupReplicas(ctx, ms, revision); err != nil {
 		return fmt.Errorf("failed to sync ServingGroup replicas: %v", err)
 	}
@@ -1276,6 +1279,9 @@ func (c *ModelServingController) scaleDownOnRevisionError(ctx context.Context, m
 // scaleUpServingGroups fills missing ordinals in [0, expectedCount).
 // Missing ordinals below partition use CurrentRevision; the rest use newRevision.
 func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup, expectedCount int, newRevision string) error {
+	if allRolesZero(ms) {
+		return nil
+	}
 	partition, _, err := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
 	if err != nil {
 		return err
@@ -3261,6 +3267,10 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 		}
 		// Calculate status based on latestMS
 		groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(latestMS))
+		// Recompute physical counts even if this controller never saw a group.
+		if errors.Is(err, datastore.ErrServingGroupNotFound) && modelServingReplicas(latestMS) > 0 && allRolesZero(latestMS) {
+			err = nil
+		}
 		if err != nil || (len(groups) == 0 && roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0) {
 			// If no groups exist, handle gracefully by setting revisions to the new revision
 			if err == nil || errors.Is(err, datastore.ErrServingGroupNotFound) {
