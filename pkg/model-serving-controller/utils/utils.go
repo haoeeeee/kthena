@@ -521,7 +521,9 @@ func SetConditionWithRolloutAndProgressState(
 			found = true
 		} else {
 			// Available and progressing/updateInprogress are not allowed to be true at the same time.
-			if exclusiveConditionTypes(curCondition, newCond) && curCondition.Status == metav1.ConditionTrue && newCond.Status == metav1.ConditionTrue {
+			// Reaching a partition stop ends rollout even if some members are still becoming ready.
+			rolloutStopped := !rolloutActive && curCondition.Type == string(workloadv1alpha1.ModelServingUpdateInProgress)
+			if (exclusiveConditionTypes(curCondition, newCond) || rolloutStopped) && curCondition.Status == metav1.ConditionTrue && newCond.Status == metav1.ConditionTrue {
 				ms.Status.Conditions[i].Status = metav1.ConditionFalse
 				ms.Status.Conditions[i].LastTransitionTime = newCond.LastTransitionTime
 				ms.Status.Conditions[i].Reason = newCond.Reason
