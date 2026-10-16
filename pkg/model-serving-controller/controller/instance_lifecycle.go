@@ -135,7 +135,7 @@ func (c *ModelServingController) instanceAnnotations(ctx context.Context, ms *wo
 		if utils.GetRoleName(pod) != role || utils.GetRoleID(pod) != instance {
 			continue
 		}
-		if pod.DeletionTimestamp != nil && ms.ResourceVersion != "" {
+		if markedForDeletion(pod) || pod.DeletionTimestamp != nil && ms.ResourceVersion != "" {
 			return nil, fmt.Errorf("Role %s/%s still has retiring Pod UID %s", group, instance, pod.UID)
 		}
 		if !roleFound {
@@ -150,6 +150,7 @@ func setInstanceAnnotations(pod *corev1.Pod, instance map[string]string) {
 	if pod.Annotations == nil {
 		pod.Annotations = make(map[string]string)
 	}
+	delete(pod.Annotations, deletionScopeAnnotation)
 	for key, value := range instance {
 		pod.Annotations[key] = value
 	}

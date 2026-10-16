@@ -436,6 +436,9 @@ func (c *ModelServingController) deleteModelServing(obj interface{}) {
 		}
 		return true
 	})
+	if current, err := c.modelServingLister.ModelServings(ms.Namespace).Get(ms.Name); err == nil && current.UID != ms.UID {
+		return
+	}
 	c.store.DeleteModelServing(types.NamespacedName{
 		Namespace: ms.Namespace,
 		Name:      ms.Name,
@@ -637,6 +640,10 @@ func (c *ModelServingController) deletePod(obj interface{}) {
 		return
 	}
 
+	if markedForDeletion(pod) {
+		c.enqueueModelServing(ms)
+		return
+	}
 	if ((pod.DeletionTimestamp == nil && pod.UID != "") || pod.Annotations[groupInstanceAnnotation] != "" || pod.Annotations[roleInstanceAnnotation] != "") && c.stalePodDeletion(ms, pod) {
 		c.enqueueModelServing(ms)
 		return
@@ -851,6 +858,7 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 
 	ms, err := c.modelServingLister.ModelServings(namespace).Get(name)
 	if apierrors.IsNotFound(err) {
+		c.pruneDeletionTargets(types.NamespacedName{Namespace: namespace, Name: name}, "")
 		klog.V(4).Infof("%v has been deleted", key)
 		return nil
 	}
@@ -865,6 +873,14 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		// Existing objects retain the original ordinal reconciliation path.
 	default:
 		return fmt.Errorf("invalid replica identity %q for %s", ms.Spec.ReplicaIdentity, key)
+	}
+	if ms.DeletionTimestamp != nil {
+		c.pruneDeletionTargets(utils.GetNamespaceName(ms), "")
+		return nil
+	}
+	c.pruneDeletionTargets(utils.GetNamespaceName(ms), ms.UID)
+	if err := c.restoreDeletionIntents(ctx, ms); err != nil {
+		return err
 	}
 	// Recover orphan cleanup independently of migration errors in surviving Roles.
 	orphanErr := c.cleanupOrphanServices(ctx, ms)
@@ -2047,7 +2063,7 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 	if deleteErr = c.prepareRoleCleanup(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
 		return deleteErr
 	}
-	podTargets, retry := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{zeroScale: allRolesZero(ms)})
+	podTargets, retry := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{owner: utils.GetNamespaceName(ms), scope: deleteRoleScope, zeroScale: allRolesZero(ms)})
 	deleteErr = podTargets.(*podDeletionTargets).Delete(ctx, c.kubeClientSet, ms, selector)
 	if deleteErr != nil {
 		klog.Errorf("failed to delete pods of role %s/%s: %v", groupName, roleID, deleteErr)
@@ -2863,6 +2879,9 @@ func (c *ModelServingController) recoverPodAfterGrace(ctx context.Context, ms *w
 	}
 	if err != nil {
 		return 0, err
+	}
+	if c.deletionCoversPod(latestMS, latestPod) {
+		return enqueueAfter, nil
 	}
 	if latestPod.UID != pod.UID || latestPod.DeletionTimestamp != nil ||
 		!utils.IsOwnedByModelServingWithUID(latestPod, ms.UID) || (utils.IsPodRunningAndReady(latestPod) && !inplace.Updating(latestPod)) ||
@@ -4045,8 +4064,7 @@ func (c *ModelServingController) createPod(
 					existingRoleTemplateHash, expectedRoleTemplateHash)
 			}
 			if utils.IsPodFailed(existing) && podOwnedForDeletion(existing, ms) {
-				uid := existing.UID
-				if err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(ctx, existing.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
+				if err := c.deleteConflictingPod(ctx, ms, existing); err != nil && !apierrors.IsNotFound(err) {
 					return err
 				}
 				c.enqueueModelServingAfter(ms, enqueueAfter)
@@ -4097,7 +4115,7 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 	selector := labels.SelectorFromSet(map[string]string{
 		workloadv1alpha1.GroupNameLabelKey: servingGroupName,
 	})
-	podTargets, _ := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{uid: ms.UID, group: servingGroupName}, &podDeletionTargets{})
+	podTargets, _ := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{uid: ms.UID, group: servingGroupName}, &podDeletionTargets{owner: utils.GetNamespaceName(ms), scope: deleteGroupScope})
 	err = podTargets.(*podDeletionTargets).Delete(ctx, c.kubeClientSet, ms, selector)
 	if err != nil {
 		return fmt.Errorf("failed to delete pods of ServingGroup %s: %v", servingGroupName, err)

@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"slices"
 	"sync"
 
@@ -36,6 +38,8 @@ import (
 // identities across API failures. It is not a membership store or restart log.
 // A retry never takes another snapshot or includes replacement Pods.
 type podDeletionTargets struct {
+	owner     types.NamespacedName
+	scope     string
 	zeroScale bool // immutable reason for retiring the last Role
 	mu        sync.Mutex
 	targets   map[string]types.UID
@@ -77,6 +81,12 @@ func (d *podDeletionTargets) Delete(ctx context.Context, client kubernetes.Inter
 		names = append(names, name)
 	}
 	slices.Sort(names)
+	if d.scope != "" {
+		// Mark the entire set first. No DELETE is sent if any PATCH fails.
+		if err := d.mark(ctx, client, ms, names); err != nil {
+			return err
+		}
+	}
 	for _, name := range names {
 		if d.done[name] {
 			continue
@@ -157,4 +167,128 @@ func (c *ModelServingController) observeReplacement(ms *workload.ModelServing, k
 		p := &pods[i]
 		c.store.AddServingGroupAndRole(owner, key.group, utils.ObjectRevision(p), utils.ObjectRoleTemplateHash(p), utils.GetRoleName(p), utils.GetRoleID(p))
 	}
+}
+
+const (
+	deletionScopeAnnotation = "workload.kthena.io/deletion-scope"
+	deleteGroupScope        = "ServingGroup"
+	deleteRoleScope         = "Role"
+)
+
+func deletionKey(ms *workload.ModelServing, scope, group, role, id string) auxiliaryCleanupKey {
+	if scope == deleteGroupScope {
+		role, id = "", ""
+	}
+	return auxiliaryCleanupKey{ms.UID, group, role, id}
+}
+
+func (d *podDeletionTargets) mark(ctx context.Context, client kubernetes.Interface, ms *workload.ModelServing, names []string) error {
+	pods := client.CoreV1().Pods(ms.Namespace)
+	for _, name := range names {
+		if d.done[name] {
+			continue
+		}
+		pod, err := pods.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if pod.UID != d.targets[name] || !podOwnedForDeletion(pod, ms) {
+			continue
+		}
+		if scope := pod.Annotations[deletionScopeAnnotation]; scope == d.scope || scope == deleteGroupScope {
+			continue
+		}
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": pod.UID, "resourceVersion": pod.ResourceVersion, "annotations": map[string]string{deletionScopeAnnotation: d.scope}}})
+		if err != nil {
+			return err
+		}
+		if _, err = pods.Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *ModelServingController) pruneDeletionTargets(owner types.NamespacedName, uid types.UID) {
+	c.podDeletions.Range(func(k, v any) bool {
+		key := k.(auxiliaryCleanupKey)
+		if v.(*podDeletionTargets).owner == owner && (uid == "" || key.uid != uid) {
+			c.podDeletions.CompareAndDelete(k, v)
+			c.roleCleanups.Delete(key)
+		}
+		return true
+	})
+}
+
+func (c *ModelServingController) deletionCoversPod(ms *workload.ModelServing, pod *corev1.Pod) bool {
+	if markedForDeletion(pod) {
+		return true
+	}
+	group := pod.Labels[workload.GroupNameLabelKey]
+	if _, ok := c.podDeletions.Load(auxiliaryCleanupKey{uid: ms.UID, group: group}); ok {
+		return true
+	}
+	_, ok := c.podDeletions.Load(auxiliaryCleanupKey{ms.UID, group, utils.GetRoleName(pod), utils.GetRoleID(pod)})
+	return ok
+}
+func markedForDeletion(pod *corev1.Pod) bool {
+	scope := pod.Annotations[deletionScopeAnnotation]
+	return scope == deleteRoleScope || scope == deleteGroupScope
+}
+
+// Restore a finite set from surviving marked UIDs, never from a fresh
+// snapshot of the entire Role. A replacement may already share its labels.
+func (c *ModelServingController) restoreDeletionIntents(ctx context.Context, ms *workload.ModelServing) error {
+	list, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.Set{workload.ModelServingNameLabelKey: ms.Name}.String()})
+	if err != nil {
+		return err
+	}
+	owner := utils.GetNamespaceName(ms)
+	marked := map[auxiliaryCleanupKey][]*corev1.Pod{}
+	for i := range list.Items {
+		p := &list.Items[i]
+		if !markedForDeletion(p) || !podOwnedForDeletion(p, ms) {
+			continue
+		}
+		group, role, id := p.Labels[workload.GroupNameLabelKey], utils.GetRoleName(p), utils.GetRoleID(p)
+		if group == "" || role == "" || id == "" {
+			return fmt.Errorf("marked Pod %s has incomplete deletion identity", p.Name)
+		}
+		k := deletionKey(ms, p.Annotations[deletionScopeAnnotation], group, role, id)
+		marked[k] = append(marked[k], p)
+	}
+	for k, pods := range marked {
+		if k.role != "" && len(marked[auxiliaryCleanupKey{uid: ms.UID, group: k.group}]) > 0 {
+			continue
+		}
+		if _, ok := c.podDeletions.Load(k); ok {
+			continue
+		}
+		d := &podDeletionTargets{owner: owner, scope: pods[0].Annotations[deletionScopeAnnotation], zeroScale: allRolesZero(ms), namespace: ms.Namespace, ownerName: ms.Name, ownerUID: ms.UID, targets: map[string]types.UID{}, done: map[string]bool{}}
+		for _, p := range pods {
+			d.targets[p.Name] = p.UID
+			c.store.AddServingGroupAndRole(owner, k.group, utils.ObjectRevision(p), utils.ObjectRoleTemplateHash(p), utils.GetRoleName(p), utils.GetRoleID(p))
+		}
+		if k.role == "" {
+			err = c.store.UpdateServingGroupStatus(owner, k.group, datastore.ServingGroupDeleting)
+		} else {
+			err = c.store.UpdateRoleStatus(owner, k.group, k.role, k.id, datastore.RoleDeleting)
+		}
+		if err != nil {
+			return err
+		}
+		c.podDeletions.LoadOrStore(k, d)
+	}
+	return nil
+}
+
+func (c *ModelServingController) deleteConflictingPod(ctx context.Context, ms *workload.ModelServing, pod *corev1.Pod) error {
+	if c.deletionCoversPod(ms, pod) {
+		return fmt.Errorf("Pod %s is covered by a deletion plan", pod.Name)
+	}
+	uid := pod.UID
+	return c.kubeClientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 }
