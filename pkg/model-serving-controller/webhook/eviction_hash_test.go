@@ -222,3 +222,25 @@ func TestHashEvictionChecksOwnerUnderLock(t *testing.T) {
 		})
 	}
 }
+
+func TestHashProductionMaxUnavailable(t *testing.T) {
+	for _, level := range []workload.ProtectionLevelType{workload.ProtectionLevelServingGroup, workload.ProtectionLevelRole} {
+		t.Run(string(level), func(t *testing.T) {
+			ms, pods, cr := hashEvictionFixture(t, level)
+			strategy := ms.Spec.RolloutStrategy.EvictionStrategy
+			strategy.MinAvailable = nil
+			strategy.RoleMinAvailable = nil
+			limit := intstr.FromString("50%")
+			if level == workload.ProtectionLevelRole {
+				strategy.RoleMaxUnavailable = map[string]intstr.IntOrString{"decode": limit}
+			} else {
+				strategy.MaxUnavailable = &limit
+			}
+			h, _ := newTestEvictionHandlerWithLivePods(ms, pods, pods, cr)
+			require.True(t, handleEvictionRequest(h, pods[0].Name).Allowed)
+			resp := handleEvictionRequest(h, pods[2].Name)
+			require.False(t, resp.Allowed)
+			require.EqualValues(t, http.StatusTooManyRequests, resp.Result.Code)
+		})
+	}
+}

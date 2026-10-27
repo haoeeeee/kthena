@@ -246,3 +246,28 @@ func TestImmutableAdmissionRetainsPodAndEvictionValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmissionRetainsEvictionFloorWhenScalingDown(t *testing.T) {
+	old := immutableAdmissionModelServing(workloadv1alpha1.ServingGroupRollingUpdate)
+	old.Spec.Replicas = ptr.To[int32](2)
+	old.Spec.RolloutStrategy.EvictionStrategy = &workloadv1alpha1.EvictionStrategySpec{ProtectionLevel: workloadv1alpha1.ProtectionLevelServingGroup, MinAvailable: ptr.To(intstr.FromInt32(2))}
+	raw, err := json.Marshal(old)
+	require.NoError(t, err)
+	next := old.DeepCopy()
+	next.Spec.Replicas = ptr.To[int32](1)
+	resp := immutableAdmissionResponse(t, raw, next, admissionv1.Update)
+	require.True(t, resp.Allowed, "%v", resp.Result)
+}
+
+func TestAdmissionRetainsRoleFloorButRejectsNewOversizedValue(t *testing.T) {
+	old := immutableAdmissionModelServing(workloadv1alpha1.RoleRollingUpdate)
+	old.Spec.Template.Roles[0].Replicas = ptr.To[int32](3)
+	old.Spec.RolloutStrategy.EvictionStrategy = &workloadv1alpha1.EvictionStrategySpec{ProtectionLevel: workloadv1alpha1.ProtectionLevelRole, RoleMinAvailable: map[string]intstr.IntOrString{"prefill": intstr.FromInt(2)}}
+	raw, err := json.Marshal(old)
+	require.NoError(t, err)
+	next := old.DeepCopy()
+	next.Spec.Template.Roles[0].Replicas = ptr.To[int32](1)
+	require.True(t, immutableAdmissionResponse(t, raw, next, admissionv1.Update).Allowed)
+	next.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable["prefill"] = intstr.FromInt(3)
+	require.False(t, immutableAdmissionResponse(t, raw, next, admissionv1.Update).Allowed)
+}

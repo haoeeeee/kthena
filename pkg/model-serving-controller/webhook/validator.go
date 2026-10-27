@@ -130,7 +130,7 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing)
+	allErrs := modelServingValidationErrors(validationViewForScale(oldModelServing, modelServing))
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
 		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
@@ -145,6 +145,35 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
 	return validationResult(allErrs)
+}
+
+// validationViewForScale caps unchanged eviction floors for admission only.
+// Preserve the original values for eviction decisions and subsequent scale-up.
+func validationViewForScale(old, next *workloadv1alpha1.ModelServing) *workloadv1alpha1.ModelServing {
+	if old.Spec.RolloutStrategy == nil || next.Spec.RolloutStrategy == nil ||
+		old.Spec.RolloutStrategy.EvictionStrategy == nil || next.Spec.RolloutStrategy.EvictionStrategy == nil {
+		return next
+	}
+	view := next.DeepCopy()
+	capRetained := func(prev, cur *intstr.IntOrString, n int32) {
+		if prev != nil && cur != nil && *prev == *cur && cur.Type == intstr.Int && n >= 0 && cur.IntVal > n {
+			cur.IntVal = n
+		}
+	}
+	before, after := old.Spec.RolloutStrategy, view.Spec.RolloutStrategy
+	if before.EvictionStrategy.ProtectionLevel == after.EvictionStrategy.ProtectionLevel {
+		prev, cur := before.EvictionStrategy, after.EvictionStrategy
+		capRetained(prev.MinAvailable, cur.MinAvailable, replicasOrDefault(next.Spec.Replicas))
+		for _, role := range view.Spec.Template.Roles {
+			floor, found := cur.RoleMinAvailable[role.Name]
+			prior, exists := prev.RoleMinAvailable[role.Name]
+			if exists && found {
+				capRetained(&prior, &floor, replicasOrDefault(role.Replicas))
+				cur.RoleMinAvailable[role.Name] = floor
+			}
+		}
+	}
+	return view
 }
 
 func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
