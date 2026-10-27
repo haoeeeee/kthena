@@ -130,7 +130,7 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
-	allErrs := modelServingValidationErrors(modelServing)
+	allErrs := modelServingValidationErrors(validationViewForScale(oldModelServing, modelServing))
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
 		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)
 	allErrs = append(allErrs, validatePluginsImmutable(oldModelServing, modelServing)...)
@@ -145,6 +145,35 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	allErrs = append(allErrs, validateRoleCoordinationImmutable(oldModelServing, modelServing)...)
 	allErrs = append(allErrs, validateCoordinatedPartitions(oldModelServing, modelServing)...)
 	return validationResult(allErrs)
+}
+
+// validationViewForScale caps unchanged eviction floors for admission only.
+// Preserve the original values for eviction decisions and subsequent scale-up.
+func validationViewForScale(old, next *workloadv1alpha1.ModelServing) *workloadv1alpha1.ModelServing {
+	if old.Spec.RolloutStrategy == nil || next.Spec.RolloutStrategy == nil ||
+		old.Spec.RolloutStrategy.EvictionStrategy == nil || next.Spec.RolloutStrategy.EvictionStrategy == nil {
+		return next
+	}
+	view := next.DeepCopy()
+	capRetained := func(prev, cur *intstr.IntOrString, n int32) {
+		if prev != nil && cur != nil && *prev == *cur && cur.Type == intstr.Int && n >= 0 && cur.IntVal > n {
+			cur.IntVal = n
+		}
+	}
+	before, after := old.Spec.RolloutStrategy, view.Spec.RolloutStrategy
+	if before.EvictionStrategy.ProtectionLevel == after.EvictionStrategy.ProtectionLevel {
+		prev, cur := before.EvictionStrategy, after.EvictionStrategy
+		capRetained(prev.MinAvailable, cur.MinAvailable, replicasOrDefault(next.Spec.Replicas))
+		for _, role := range view.Spec.Template.Roles {
+			floor, found := cur.RoleMinAvailable[role.Name]
+			prior, exists := prev.RoleMinAvailable[role.Name]
+			if exists && found {
+				capRetained(&prior, &floor, replicasOrDefault(role.Replicas))
+				cur.RoleMinAvailable[role.Name] = floor
+			}
+		}
+	}
+	return view
 }
 
 func modelServingValidationErrors(modelServing *workloadv1alpha1.ModelServing) field.ErrorList {
@@ -587,6 +616,12 @@ func validateRecoveryPolicyAndRolloutStrategy(ms *workloadv1alpha1.ModelServing)
 }
 
 func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList {
+	return checkEvictionStrategy(ms, true)
+}
+
+// The replica ceiling is an admission constraint on newly supplied floors.
+// A previously admitted floor may exceed capacity after an explicit scale-down.
+func checkEvictionStrategy(ms *workloadv1alpha1.ModelServing, enforceReplicaLimit bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.EvictionStrategy == nil {
 		return allErrs
@@ -602,9 +637,9 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList
 
 	switch protectionLevel {
 	case workloadv1alpha1.ProtectionLevelServingGroup:
-		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath)...)
+		allErrs = append(allErrs, validateServingGroupEvictionBudget(ms, strategy, fldPath, enforceReplicaLimit)...)
 	case workloadv1alpha1.ProtectionLevelRole:
-		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath)...)
+		allErrs = append(allErrs, validateRoleEvictionBudget(ms, strategy, fldPath, enforceReplicaLimit)...)
 	default:
 		allErrs = append(allErrs, field.NotSupported(
 			fldPath.Child("protectionLevel"),
@@ -616,7 +651,7 @@ func validateEvictionStrategy(ms *workloadv1alpha1.ModelServing) field.ErrorList
 	return allErrs
 }
 
-func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
+func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path, enforceReplicaLimit bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if strategy.MinAvailable == nil && strategy.MaxUnavailable == nil {
 		return append(allErrs, field.Required(fldPath, "one of minAvailable or maxUnavailable is required when evictionStrategy.protectionLevel is ServingGroup"))
@@ -640,7 +675,7 @@ func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strat
 	// budget, not a minimum replica constraint. An integer value may exceed the
 	// current replica count and is clamped to zero required healthy replicas at
 	// evaluation time.
-	if len(allErrs) > 0 || isMaxUnavailable || ms.Spec.Replicas == nil || *ms.Spec.Replicas < 0 {
+	if len(allErrs) > 0 || isMaxUnavailable || !enforceReplicaLimit || ms.Spec.Replicas == nil || *ms.Spec.Replicas < 0 {
 		return allErrs
 	}
 
@@ -655,7 +690,7 @@ func validateServingGroupEvictionBudget(ms *workloadv1alpha1.ModelServing, strat
 	return allErrs
 }
 
-func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path) field.ErrorList {
+func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *workloadv1alpha1.EvictionStrategySpec, fldPath *field.Path, enforceReplicaLimit bool) field.ErrorList {
 	var allErrs field.ErrorList
 	if len(strategy.RoleMinAvailable) == 0 && len(strategy.RoleMaxUnavailable) == 0 {
 		return append(allErrs, field.Required(fldPath, "one of roleMinAvailable or roleMaxUnavailable is required when evictionStrategy.protectionLevel is Role"))
@@ -696,7 +731,7 @@ func validateRoleEvictionBudget(ms *workloadv1alpha1.ModelServing, strategy *wor
 
 		before := len(allErrs)
 		allErrs = append(allErrs, validateIntOrPercent(&value, rolePath)...)
-		if len(allErrs) > before || isMaxUnavailable {
+		if len(allErrs) > before || isMaxUnavailable || !enforceReplicaLimit {
 			continue
 		}
 

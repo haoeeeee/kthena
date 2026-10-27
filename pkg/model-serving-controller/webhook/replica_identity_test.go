@@ -428,5 +428,51 @@ func TestHashValidationScope(t *testing.T) {
 	ms.Spec.Template.Roles[1].MaxSurge = nil
 	ms.Spec.Replicas = ptr.To[int32](0)
 	ms.Spec.RolloutStrategy.EvictionStrategy = &workload.EvictionStrategySpec{MinAvailable: ptr.To(intstr.FromInt(1))}
+	// A retained eviction floor can exceed zero after a scale update.
+	require.NoError(t, ValidateHashReconcile(ms).Fatal)
+	require.ErrorContains(t, validateEvictionStrategy(ms).ToAggregate(), "minAvailable")
+	ms.Spec.RolloutStrategy.EvictionStrategy.MinAvailable = ptr.To(intstr.FromInt(-1))
 	require.ErrorContains(t, ValidateHashReconcile(ms).Fatal, "minAvailable")
+}
+
+func TestHashRetainedEvictionFloorAfterScale(t *testing.T) {
+	for _, level := range []workload.ProtectionLevelType{workload.ProtectionLevelServingGroup, workload.ProtectionLevelRole} {
+		t.Run(string(level), func(t *testing.T) {
+			ms := immutableAdmissionModelServing(workload.ServingGroupRollingUpdate)
+			ms.Spec.ReplicaIdentity = workload.ReplicaIdentityHash
+			cfg := &workload.EvictionStrategySpec{ProtectionLevel: level}
+			ms.Spec.RolloutStrategy.EvictionStrategy = cfg
+			setFloor := func(n int32) {
+				if level == workload.ProtectionLevelRole {
+					cfg.RoleMinAvailable = map[string]intstr.IntOrString{"prefill": intstr.FromInt32(n)}
+				} else {
+					cfg.MinAvailable = ptr.To(intstr.FromInt32(n))
+				}
+			}
+			setFloor(3)
+			if level == workload.ProtectionLevelRole {
+				ms.Spec.RolloutStrategy.Type = workload.RoleRollingUpdate
+			}
+			for i, n := range []int32{5, 2, 0, 2, 5} {
+				old := ms.DeepCopy()
+				if level == workload.ProtectionLevelRole {
+					ms.Spec.Template.Roles[0].Replicas = ptr.To(n)
+				} else {
+					ms.Spec.Replicas = ptr.To(n)
+				}
+				if i > 0 {
+					resp := admitPlugins(t, admissionv1.Update, old, ms)
+					require.True(t, resp.Allowed, "%v", resp.Result)
+				}
+				before := ms.DeepCopy()
+				require.NoError(t, ValidateHashReconcile(ms).Fatal)
+				require.Equal(t, before, ms)
+				if n == 2 {
+					require.False(t, admitPlugins(t, admissionv1.Create, nil, ms).Allowed)
+				}
+			}
+			setFloor(-1)
+			require.Error(t, ValidateHashReconcile(ms).Fatal)
+		})
+	}
 }
