@@ -26,9 +26,11 @@ import (
 // EvictionStrategySpecApplyConfiguration represents a declarative configuration of the EvictionStrategySpec type for use
 // with apply.
 type EvictionStrategySpecApplyConfiguration struct {
-	ProtectionLevel  *workloadv1alpha1.ProtectionLevelType `json:"protectionLevel,omitempty"`
-	MinAvailable     *intstr.IntOrString                   `json:"minAvailable,omitempty"`
-	RoleMinAvailable map[string]intstr.IntOrString         `json:"roleMinAvailable,omitempty"`
+	ProtectionLevel    *workloadv1alpha1.ProtectionLevelType `json:"protectionLevel,omitempty"`
+	MinAvailable       *intstr.IntOrString                   `json:"minAvailable,omitempty"`
+	MaxUnavailable     *intstr.IntOrString                   `json:"maxUnavailable,omitempty"`
+	RoleMinAvailable   map[string]intstr.IntOrString         `json:"roleMinAvailable,omitempty"`
+	RoleMaxUnavailable map[string]intstr.IntOrString         `json:"roleMaxUnavailable,omitempty"`
 }
 
 // EvictionStrategySpecApplyConfiguration constructs a declarative configuration of the EvictionStrategySpec type for use with
@@ -53,6 +55,14 @@ func (b *EvictionStrategySpecApplyConfiguration) WithMinAvailable(value intstr.I
 	return b
 }
 
+// WithMaxUnavailable sets the MaxUnavailable field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MaxUnavailable field is set to the value of the last call.
+func (b *EvictionStrategySpecApplyConfiguration) WithMaxUnavailable(value intstr.IntOrString) *EvictionStrategySpecApplyConfiguration {
+	b.MaxUnavailable = &value
+	return b
+}
+
 // WithRoleMinAvailable puts the entries into the RoleMinAvailable field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, the entries provided by each call will be put on the RoleMinAvailable field,
@@ -63,6 +73,20 @@ func (b *EvictionStrategySpecApplyConfiguration) WithRoleMinAvailable(entries ma
 	}
 	for k, v := range entries {
 		b.RoleMinAvailable[k] = v
+	}
+	return b
+}
+
+// WithRoleMaxUnavailable puts the entries into the RoleMaxUnavailable field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the RoleMaxUnavailable field,
+// overwriting an existing map entries in RoleMaxUnavailable field with the same key.
+func (b *EvictionStrategySpecApplyConfiguration) WithRoleMaxUnavailable(entries map[string]intstr.IntOrString) *EvictionStrategySpecApplyConfiguration {
+	if b.RoleMaxUnavailable == nil && len(entries) > 0 {
+		b.RoleMaxUnavailable = make(map[string]intstr.IntOrString, len(entries))
+	}
+	for k, v := range entries {
+		b.RoleMaxUnavailable[k] = v
 	}
 	return b
 }
