@@ -243,3 +243,10 @@ func (p *PodDiscoveryPlugin) syncDiscovery(ctx context.Context, req *HookRequest
 		return true, nil
 	})
 }
+
+func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest, requireOwner bool) error {
+	if requireOwner && (req.ModelServing == nil || req.ModelServing.UID == "") {
+		return fmt.Errorf("cannot maintain discovery without owner UID")
+	}
+	return p.syncDiscovery(ctx, req, true)
+}

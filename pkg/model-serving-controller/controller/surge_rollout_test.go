@@ -707,14 +707,13 @@ func TestDelayedDeleteEventDoesNotRecoverRecreatedUnit(t *testing.T) {
 		deleted, grace, other time.Duration
 		otherRoleID           string
 		policy                workloadv1alpha1.RecoveryPolicy
-		wantRecover           bool
 	}{
-		{"group recreated after the deletion", -10 * time.Second, 0, 0, "inference-0", workloadv1alpha1.RoleRecreate, false},
-		{"group recreated in the second of the deletion", 0, 0, 0, "inference-0", workloadv1alpha1.RoleRecreate, false},
-		{"former Pod last seen terminating", 20 * time.Second, 30 * time.Second, 0, "inference-0", workloadv1alpha1.RoleRecreate, false},
-		{"a Pod of the Role predates the deletion", -10 * time.Second, 0, -time.Minute, "inference-0", workloadv1alpha1.RoleRecreate, true},
-		{"a Pod of another Role instance predates the deletion", -10 * time.Second, 0, -time.Minute, "inference-1", workloadv1alpha1.RoleRecreate, false},
-		{"a Pod of the group predates the deletion", -10 * time.Second, 0, -time.Minute, "inference-1", workloadv1alpha1.ServingGroupRecreate, true},
+		{"group recreated after the deletion", -10 * time.Second, 0, 0, "inference-0", workloadv1alpha1.RoleRecreate},
+		{"group recreated in the second of the deletion", 0, 0, 0, "inference-0", workloadv1alpha1.RoleRecreate},
+		{"former Pod last seen terminating", 20 * time.Second, 30 * time.Second, 0, "inference-0", workloadv1alpha1.RoleRecreate},
+		{"a Pod of the Role predates the deletion", -10 * time.Second, 0, -time.Minute, "inference-0", workloadv1alpha1.RoleRecreate},
+		{"a Pod of another Role instance predates the deletion", -10 * time.Second, 0, -time.Minute, "inference-1", workloadv1alpha1.RoleRecreate},
+		{"a Pod of the group predates the deletion", -10 * time.Second, 0, -time.Minute, "inference-1", workloadv1alpha1.ServingGroupRecreate},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c, ms, _ := newSurgeFixture(t, surgeServingGroup)
@@ -742,14 +741,14 @@ func TestDelayedDeleteEventDoesNotRecoverRecreatedUnit(t *testing.T) {
 			kube.ClearActions()
 
 			c.deletePod(former)
+			require.NoError(t, c.processPodInputs(context.Background(), ms))
 
 			recovered := slices.ContainsFunc(kube.Actions(), func(action kubetesting.Action) bool {
 				return action.GetResource().Resource == "pods" && (action.GetVerb() == "delete" || action.GetVerb() == "delete-collection")
 			})
-			assert.Equal(t, tt.wantRecover, recovered, "Pods deleted for recovery")
-			if !tt.wantRecover {
-				assert.Equal(t, 1, c.workqueue.Len(), "the ModelServing is reconciled to refill a Pod that is really missing")
-			}
+			// A surviving older sibling does not authorize deleting a replacement UID.
+			assert.False(t, recovered, "a stale DELETE must not recover the replacement")
+			assert.Equal(t, 1, c.workqueue.Len(), "the ModelServing is reconciled to refill a Pod that is really missing")
 		})
 	}
 }
@@ -770,23 +769,27 @@ func TestDelayedPodEventDoesNotRestoreDeletedGroup(t *testing.T) {
 	c.store.DeleteServingGroup(key, group)
 
 	c.updatePod(nil, pod)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	assert.Equal(t, datastore.ServingGroupNotFound, c.store.GetServingGroupStatus(key, group), "the Pod is gone")
 
 	replacement := pod.DeepCopy()
 	replacement.UID = types.UID("replacement")
 	require.NoError(t, c.podsInformer.GetIndexer().Add(replacement))
 	c.updatePod(nil, pod)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	assert.Equal(t, datastore.ServingGroupNotFound, c.store.GetServingGroupStatus(key, group), "the Pod was replaced")
 
 	terminating := pod.DeepCopy()
 	terminating.DeletionTimestamp = ptr.To(metav1.Now())
 	require.NoError(t, c.podsInformer.GetIndexer().Update(terminating))
 	c.updatePod(nil, pod)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	assert.Equal(t, datastore.ServingGroupNotFound, c.store.GetServingGroupStatus(key, group), "the Pod is terminating")
 	require.NoError(t, c.podsInformer.GetIndexer().Update(replacement))
 
 	// The event of the Pod in the cache is recorded.
 	c.updatePod(nil, replacement)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	assert.NotEqual(t, datastore.ServingGroupNotFound, c.store.GetServingGroupStatus(key, group))
 }
 
@@ -805,6 +808,7 @@ func TestDelayedReadyEventDoesNotReviveDeletingGroup(t *testing.T) {
 	require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupDeleting))
 
 	c.updatePod(nil, pod)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	assert.Equal(t, datastore.ServingGroupDeleting, c.store.GetServingGroupStatus(key, group))
 
 	// The delete event then only continues the deletion of the group.
@@ -812,5 +816,6 @@ func TestDelayedReadyEventDoesNotReviveDeletingGroup(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.podsInformer.GetIndexer().Delete(cached))
 	c.deletePod(pod)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	assert.Equal(t, datastore.RoleRunning, c.store.GetRoleStatus(key, group, "inference", "inference-0"), "the Role is not recovered")
 }

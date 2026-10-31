@@ -72,6 +72,7 @@ func TestInstanceLifecycleCreationBeforeReadyControlsMissingPodRecovery(t *testi
 					// None of these Pods has become Ready; creation is a separate fact.
 					if cold {
 						c.store = datastore.New()
+						c.members = memberObservations{} // process-local CREATE evidence does not survive restart
 					}
 					for i := range original.Items {
 						pod := &original.Items[i]

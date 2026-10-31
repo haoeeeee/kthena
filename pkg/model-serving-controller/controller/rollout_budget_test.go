@@ -189,6 +189,7 @@ func TestPodReadinessLossRevokesAvailabilityWithoutRecovery(t *testing.T) {
 	unready.Status.Conditions[0].Status = corev1.ConditionFalse
 	require.NoError(t, c.podsInformer.GetIndexer().Update(unready))
 	c.updatePod(pod, unready)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	key := utils.GetNamespaceName(ms)
 	require.Equal(t, datastore.RoleCreating, c.store.GetRoleStatus(key, "readiness-loss-0", "prefill", "prefill-0"))
 	require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(key, "readiness-loss-0"))
@@ -197,6 +198,7 @@ func TestPodReadinessLossRevokesAvailabilityWithoutRecovery(t *testing.T) {
 	}
 	require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
 	c.updatePod(unready, pod)
+	require.NoError(t, c.processPodInputs(context.Background(), ms))
 	require.Equal(t, datastore.RoleRunning, c.store.GetRoleStatus(key, "readiness-loss-0", "prefill", "prefill-0"))
 	require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, "readiness-loss-0"))
 }

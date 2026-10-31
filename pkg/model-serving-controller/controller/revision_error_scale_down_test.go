@@ -305,6 +305,12 @@ func TestDesiredRevisionFailureStillBoundsReplicaDecrease(t *testing.T) {
 					if action.GetResource().Resource != "pods" {
 						continue
 					}
+					if patch, ok := action.(kt.PatchAction); ok && action.GetVerb() == "patch" {
+						require.Contains(t, originalUIDs, patch.GetName())
+						require.Contains(t, string(patch.GetPatch()), deletionScopeAnnotation)
+						require.Contains(t, string(patch.GetPatch()), string(originalUIDs[patch.GetName()]))
+						continue
+					}
 					require.NotContains(t, []string{"create", "update", "patch"}, action.GetVerb())
 					if deletion, ok := action.(kt.DeleteAction); ok {
 						deletions++

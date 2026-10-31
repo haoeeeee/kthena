@@ -322,6 +322,12 @@ func TestCoordinatedScaleDownRetainsHistorySafetyForTheSurvivingGroup(t *testing
 				if action.GetResource().Resource != "pods" || action.GetVerb() == "list" || action.GetVerb() == "get" {
 					continue
 				}
+				if action.GetVerb() == "patch" {
+					patch := action.(clienttesting.PatchAction)
+					require.Contains(t, patch.GetName(), discarded+"-")
+					require.Contains(t, string(patch.GetPatch()), deletionScopeAnnotation)
+					continue
+				}
 				deletion, ok := action.(clienttesting.DeleteAction)
 				require.True(t, ok, "only the selected excess group may have a Pod mutation; got %s", action.GetVerb())
 				require.Contains(t, deletion.GetName(), discarded+"-")
