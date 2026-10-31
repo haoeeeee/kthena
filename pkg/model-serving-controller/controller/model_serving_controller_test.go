@@ -1944,6 +1944,9 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		// Verify ServingGroups were created in store
 		verifyServingGroups(t, controller, updatedMS, 2)
 
+		// Informer callbacks now queue observations. Run the worker after
+		// the simulated removals before checking the final Store membership.
+		require.NoError(t, lockedSync(context.Background(), "default/test-role-scale-down"))
 		// Verify total number of roles across all groups matches spec (role scaling doesn't guarantee per-group equality)
 		servingGroups, err := controller.store.GetServingGroupByModelServing(utils.GetNamespaceName(updatedMS))
 		assert.NoError(t, err)

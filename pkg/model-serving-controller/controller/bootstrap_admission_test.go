@@ -129,6 +129,9 @@ func (h *testControllerHarness) markRoleReady(ms *workloadv1alpha1.ModelServing,
 		require.NoError(h.t, err)
 	}
 	require.Eventually(h.t, func() bool {
+		if err := h.controller.processPodInputs(context.Background(), ms); err != nil {
+			return false
+		}
 		return h.controller.store.GetRoleStatus(utils.GetNamespaceName(ms), group, roleName, roleID) == datastore.RoleRunning
 	}, 2*time.Second, 10*time.Millisecond, "role %s/%s should become Running", group, roleID)
 }

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -225,4 +226,93 @@ func (c *ModelServingController) podsForRoleObservation(ctx context.Context, ms 
 		}
 	}
 	return result, nil
+}
+
+type lifecycleLocks struct {
+	mu      sync.Mutex
+	entries map[string]*lifecycleLock
+}
+
+type lifecycleLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+func (l *lifecycleLocks) lock(key string) func() {
+	l.mu.Lock()
+	if l.entries == nil {
+		l.entries = make(map[string]*lifecycleLock)
+	}
+	e := l.entries[key]
+	if e == nil {
+		e = &lifecycleLock{}
+		l.entries[key] = e
+	}
+	e.users++
+	l.mu.Unlock()
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		e.users--
+		if e.users == 0 {
+			delete(l.entries, key)
+		}
+	}
+}
+func (c *ModelServingController) deletionObservation(ctx context.Context, ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) (bool, []*corev1.Pod, error) {
+	if pod.Annotations[deletionScopeAnnotation] == deleteRoleScope || pod.Annotations[deletionScopeAnnotation] == deleteGroupScope {
+		return true, nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// A removed worker ordinal may have no same-name replacement. Its surviving
+	// siblings still identify whether the Role/SG has already been replaced.
+	selector := labels.Set{workloadv1alpha1.GroupNameLabelKey: pod.Labels[workloadv1alpha1.GroupNameLabelKey]}
+	pods, err := c.podsLister.Pods(pod.Namespace).List(selector.AsSelector())
+	if ms.ResourceVersion != "" {
+		var live *corev1.PodList
+		live, err = c.kubeClientSet.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+		pods = nil
+		if err == nil {
+			for i := range live.Items {
+				pods = append(pods, &live.Items[i])
+			}
+		}
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	owned := make([]*corev1.Pod, 0, len(pods))
+	for _, sibling := range pods {
+		if !utils.IsOwnedByModelServingWithUID(sibling, ms.UID) {
+			continue
+		}
+		if sibling.Annotations[groupInstanceAnnotation] != pod.Annotations[groupInstanceAnnotation] {
+			return true, nil, nil
+		}
+		// RecoveryPolicy and rollout mode are mutable. The event must still
+		// belong to the current Role incarnation before its failure can be
+		// expanded to a whole-group recovery under the latest policy.
+		if utils.GetRoleName(sibling) == utils.GetRoleName(pod) && utils.GetRoleID(sibling) == utils.GetRoleID(pod) &&
+			sibling.Annotations[roleInstanceAnnotation] != pod.Annotations[roleInstanceAnnotation] {
+			return true, nil, nil
+		}
+		owned = append(owned, sibling)
+	}
+	latest, err := c.podsLister.Pods(pod.Namespace).Get(pod.Name)
+	if ms.ResourceVersion != "" {
+		latest, err = c.kubeClientSet.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+		if err == nil {
+			return true, nil, nil
+		}
+	}
+	if err == nil && latest.UID != pod.UID {
+		return true, nil, nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, nil, err
+	}
+	return false, owned, nil
 }

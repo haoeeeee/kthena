@@ -412,6 +412,7 @@ func TestIndexReadinessLossOnlyUpdatesAvailability(t *testing.T) {
 	require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
 	f.kubeClient.ClearActions()
 	c.updatePod(old, pod)
+	require.NoError(t, c.processPodInputs(context.Background(), f.oldMS))
 	require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(utils.GetNamespaceName(f.oldMS), inPlaceTestGroup))
 	require.Equal(t, datastore.RoleCreating, f.roleStatus())
 	require.Equal(t, 1, c.workqueue.Len())
@@ -436,6 +437,7 @@ func TestUpdatePodDoesNotRecoverInPlaceUpdatingPod(t *testing.T) {
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
 
 	f.controller.updatePod(nil, pod)
+	require.NoError(t, f.controller.processPodInputs(context.Background(), f.newMS))
 
 	assert.Equal(t, datastore.ServingGroupCreating, f.controller.store.GetServingGroupStatus(utils.GetNamespaceName(f.newMS), inPlaceTestGroup))
 	_, loaded := f.controller.graceMap.Load(getPodGracePeriodKey(pod))
@@ -675,6 +677,7 @@ func TestUpdatePodRecoversCrashDuringInPlaceUpdate(t *testing.T) {
 	require.True(t, inplace.UnexpectedRestart(pod))
 
 	f.controller.updatePod(nil, pod)
+	require.NoError(t, f.controller.processPodInputs(context.Background(), f.newMS))
 
 	assert.Eventually(t, func() bool {
 		for _, action := range f.kubeClient.Actions() {

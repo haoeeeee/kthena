@@ -50,6 +50,7 @@ func TestInstanceLifecycle_LateDeleteTargetsHealthyReplacement(t *testing.T) {
 				}
 				c.kubeClientSet.(*kubefake.Clientset).ClearActions()
 				c.deletePod(old)
+				require.NoError(t, c.processPodInputs(context.Background(), ms))
 				matched := lifecycleDeletionMatches(c, current)
 				require.False(t, matched)
 				count, err := c.store.GetRunningPodNumByServingGroup(utils.GetNamespaceName(ms), "late-delete-0")
@@ -124,6 +125,7 @@ func TestInstanceLifecycleRemovedWorkerCannotRecoverReplacement(t *testing.T) {
 			oldWorker.Annotations[roleInstanceAnnotation] = "old-role"
 			c.kubeClientSet.(*kubefake.Clientset).ClearActions()
 			c.deletePod(oldWorker)
+			require.NoError(t, c.processPodInputs(context.Background(), ms))
 			require.False(t, lifecycleDeletionMatches(c, current), "changing recovery scope cannot make an old Role incarnation fault a replacement")
 		})
 	}
