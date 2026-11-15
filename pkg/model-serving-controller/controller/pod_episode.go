@@ -43,6 +43,7 @@ type podEpisode struct {
 	version     uint64
 	observation uint64
 	started     time.Time
+	failed      bool
 	active      bool
 	armed       bool
 }
@@ -107,7 +108,8 @@ func (c *ModelServingController) observePodEpisodeLocked(ms *workloadv1alpha1.Mo
 	}
 	c.episodes.next++
 	episode.observation = c.episodes.next
-	if latest.DeletionTimestamp != nil || ms.DeletionTimestamp != nil || podRecoveryDisabled(ms) || utils.IsPodRunningAndReady(latest) {
+	episode.failed = utils.IsPodFailed(latest)
+	if latest.DeletionTimestamp != nil || ms.DeletionTimestamp != nil || podRecoveryDisabled(ms, latest) || utils.IsPodRunningAndReady(latest) {
 		c.cancelPodEpisodeLocked(latest)
 		return
 	}
@@ -158,7 +160,8 @@ func (c *ModelServingController) forgetModelServingEpisodes(ms *workloadv1alpha1
 	c.episodes.mu.Lock()
 	defer c.episodes.mu.Unlock()
 	for name, episode := range c.episodes.byName {
-		if episode.owner != ms.UID {
+		// None leaves restart-only faults to kubelet, but Failed Pods keep their original timer.
+		if episode.owner != ms.UID || (episode.failed && ms.Spec.RecoveryPolicy == workloadv1alpha1.NoneRestartPolicy && !allPodRecoveryDisabled(ms)) {
 			continue
 		}
 		c.graceMap.Delete(podGracePeriodKey{NamespacedName: name, UID: episode.pod})
@@ -188,7 +191,7 @@ func (c *ModelServingController) retireModelServingEpisodes(ms *workloadv1alpha1
 func (c *ModelServingController) armPodEpisode(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) (time.Time, bool) {
 	c.episodes.mu.Lock()
 	defer c.episodes.mu.Unlock()
-	if podRecoveryDisabled(ms) {
+	if podRecoveryDisabled(ms, pod) {
 		c.cancelPodEpisodeLocked(pod)
 		return time.Time{}, false
 	}
@@ -205,7 +208,7 @@ func (c *ModelServingController) armPodEpisode(ms *workloadv1alpha1.ModelServing
 			c.episodes.byName = make(map[types.NamespacedName]*podEpisode)
 		}
 		c.episodes.next++
-		episode = &podEpisode{owner: ms.UID, pod: pod.UID, version: c.episodes.next, observation: c.episodes.next, started: started, active: true}
+		episode = &podEpisode{owner: ms.UID, pod: pod.UID, version: c.episodes.next, observation: c.episodes.next, started: started, failed: utils.IsPodFailed(pod), active: true}
 		c.episodes.byName[name] = episode
 	}
 	if episode.owner != ms.UID || episode.pod != pod.UID || !episode.active || episode.armed {
