@@ -187,7 +187,7 @@ func (r *hashRound) stillCurrent() error {
 	if err != nil {
 		return err
 	}
-	if ms.UID != r.ms.UID || ms.Generation != r.ms.Generation || ms.DeletionTimestamp != nil || ms.Spec.ReplicaIdentity != api.ReplicaIdentityHash ||
+	if ms.UID != r.ms.UID || ms.Generation != r.ms.Generation || rolloutVersionChanged(ms, r.ms) || ms.DeletionTimestamp != nil || ms.Spec.ReplicaIdentity != api.ReplicaIdentityHash ||
 		ms.Annotations[scheduling.QueueNameAnnotationKey] != r.ms.Annotations[scheduling.QueueNameAnnotationKey] {
 		return fmt.Errorf("ModelServing %s changed during reconciliation", ms.Name)
 	}
