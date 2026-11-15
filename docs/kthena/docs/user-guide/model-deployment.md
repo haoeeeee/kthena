@@ -329,7 +329,7 @@ Role replica receives a DNS record under the Headless Service domain.
 | --- | --- |
 | `ServingGroupRecreate` | Recreate all Pods in the affected ServingGroup. |
 | `RoleRecreate` (default) | Recreate the affected Role instance, including its entry and worker Pods. |
-| `None` | Leave existing Pods to Kubernetes. Replace missing Pods without restarting their peers. |
+| `None` | Replace missing or terminal `Failed` Pods individually. Kubelet handles container restarts. |
 
 `spec.template.restartGracePeriodSeconds` controls when an unhealthy Pod is
 actively deleted so its Role or ServingGroup can recover:
@@ -357,23 +357,19 @@ spec:
     # roles: ...
 ```
 
-With `recoveryPolicy: None`, the grace period has no effect. Kthena does not delete
-Pods because of container restarts or a `Failed` phase. Kubelet follows the Pod's
-own `restartPolicy`; a terminal `Failed` Pod remains until an external actor
-removes it. If a Pod is deleted, Kthena still creates the missing Pod to maintain
-the desired replicas.
-
-The same terminal-Pod behavior applies to a grace period of `-1`. Readiness and
+With `recoveryPolicy: None`, kubelet handles container restarts. Kthena
+replaces only the terminal `Failed` Pod after the grace period. Other Pods
+in its Role and ServingGroup keep running. A grace period of `-1` disables
+automatic replacement even for terminal Pods. Readiness and
 available replica counts still reflect actual health. Planned rolling updates
 and scaling continue to use their own settings.
 
-Changing the policy to `None` or the grace period to `-1` cancels pending recovery
-when the controller observes the new configuration. It cannot undo a Pod deletion
+Switching to `None` cancels restart-only recovery and keeps the original timer for
+a `Failed` Pod. Setting the grace period to `-1` cancels both. Neither change can undo a Pod deletion
 that has already been submitted or a Role/ServingGroup recreation already started.
 
 When upgrading from earlier behavior, review negative grace periods: `-1` now
-means indefinite tolerance instead of immediate recovery. `None` now also retains
-terminal `Failed` Pods.
+means indefinite tolerance instead of immediate recovery.
 
 ### GPU PD Disaggregation
 

@@ -136,7 +136,7 @@ func (r *hashRound) evaluateReplica(g *hashGroup, x *hashReplica) error {
 			x.updating = true
 		}
 		x.reserved = x.reserved || r.reserved(pod)
-		if r.failed(pod) {
+		if r.failed(pod) && r.ms.Spec.RecoveryPolicy != api.NoneRestartPolicy {
 			x.fault = true
 		}
 		if !utils.IsPodRunningAndReady(pod) || x.reserved || x.fault {

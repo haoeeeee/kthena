@@ -193,3 +193,37 @@ func TestPodEpisodeObservedTimestampActuallyStartsProductionTimer(t *testing.T) 
 	require.NoError(t, c.handleErrorPod(ms, ms.Name+"-0", fault))
 	require.Eventually(t, func() bool { return len(recoveryDeletedPods(kube)) == 1 }, 2*time.Second, 10*time.Millisecond)
 }
+
+func TestPodEpisodeNonePreservesFailedTimerOnly(t *testing.T) {
+	ms, pods := recoveryFixture(workloadv1alpha1.RoleRecreate, 1)
+	c, _ := recoveryController(t, ms, pods...)
+	restarting, failed := episodeFault(pods[0]), episodeFault(pods[1])
+	failed.Status.Phase = corev1.PodFailed
+	for _, pod := range []*corev1.Pod{restarting, failed} {
+		updateRecoveryPod(t, c, pod)
+		c.observePodEpisode(pod)
+		_, armed := c.armPodEpisode(ms, pod)
+		require.True(t, armed)
+	}
+	key := getPodGracePeriodKey(failed)
+	started, ok := c.graceMap.Load(key)
+	require.True(t, ok)
+
+	none := ms.DeepCopy()
+	none.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
+	c.updateModelServing(ms, none)
+	c.updateModelServing(none, none.DeepCopy())
+	_, waiting := c.graceMap.Load(getPodGracePeriodKey(restarting))
+	require.False(t, waiting)
+	current, waiting := c.graceMap.Load(key)
+	require.True(t, waiting)
+	require.Equal(t, started, current)
+	_, armed := c.armPodEpisode(none, failed)
+	require.False(t, armed, "the original timer is still armed")
+
+	disabled := none.DeepCopy()
+	disabled.Spec.Template.RestartGracePeriodSeconds = ptr.To[int64](-1)
+	c.updateModelServing(none, disabled)
+	_, waiting = c.graceMap.Load(key)
+	require.False(t, waiting)
+}

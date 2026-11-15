@@ -261,7 +261,7 @@ func (p *hashPool) independentExit(u *hashUnit) bool {
 }
 
 func (r *hashRound) failed(p *corev1.Pod) bool {
-	if p.DeletionTimestamp != nil || recoveryDisabled(r.ms) {
+	if p.DeletionTimestamp != nil || podRecoveryDisabled(r.ms, p) {
 		delete(r.state.failures, p.UID)
 		return false
 	}

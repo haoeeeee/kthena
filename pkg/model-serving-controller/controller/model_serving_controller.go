@@ -382,13 +382,14 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		return
 	}
 	// A policy change need not produce another Pod event.
-	if recoveryDisabled(oldms) && !recoveryDisabled(curms) && curms.DeletionTimestamp == nil && c.podsLister != nil {
+	if (allPodRecoveryDisabled(oldms) && !allPodRecoveryDisabled(curms) || recoveryDisabled(oldms) && !recoveryDisabled(curms)) && curms.DeletionTimestamp == nil && c.podsLister != nil {
 		pods, err := c.podsLister.Pods(curms.Namespace).List(labels.Set{workloadv1alpha1.ModelServingNameLabelKey: curms.Name}.AsSelector())
 		if err != nil {
 			klog.ErrorS(err, "List Pods after enabling recovery")
 		} else {
 			for _, pod := range pods {
 				if pod.DeletionTimestamp == nil && utils.IsOwnedByModelServingWithUID(pod, curms.UID) && (utils.IsPodFailed(pod) || inplace.StateOf(pod).UnexpectedRestart(pod)) && !utils.IsPodRunningAndReady(pod) {
+					c.observePodEpisode(pod)
 					if err := c.handleErrorPod(curms, pod.Labels[workloadv1alpha1.GroupNameLabelKey], pod); err != nil {
 						klog.ErrorS(err, "Restart Pod recovery", "pod", pod.Name)
 					}
@@ -2723,9 +2724,17 @@ func (c *ModelServingController) handleObservedReadyPod(ms *workloadv1alpha1.Mod
 	return revisionErr
 }
 
-// recoveryDisabled reports whether the controller must never delete a faulty Pod:
-// recoveryPolicy is None or restartGracePeriodSeconds is -1. A Pod deleted by
-// others is still handled by handleDeletedPod.
+func allPodRecoveryDisabled(ms *workloadv1alpha1.ModelServing) bool {
+	grace := ms.Spec.Template.RestartGracePeriodSeconds
+	return grace != nil && *grace == -1
+}
+
+// Under None a terminal Failed Pod cannot restart, but its peers are healthy.
+func podRecoveryDisabled(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) bool {
+	return allPodRecoveryDisabled(ms) || (ms.Spec.RecoveryPolicy == workloadv1alpha1.NoneRestartPolicy && !utils.IsPodFailed(pod))
+}
+
+// recoveryDisabled applies to whole-unit recovery and in-place fallback.
 func recoveryDisabled(ms *workloadv1alpha1.ModelServing) bool {
 	grace := ms.Spec.Template.RestartGracePeriodSeconds
 	return ms.Spec.RecoveryPolicy == workloadv1alpha1.NoneRestartPolicy || (grace != nil && *grace == -1)
@@ -2733,7 +2742,7 @@ func recoveryDisabled(ms *workloadv1alpha1.ModelServing) bool {
 
 func (c *ModelServingController) handleErrorPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, errPod *corev1.Pod) error {
 	// Recovery disabled: leave the pod to the kubelet (do not delete it), but mark it unavailable.
-	if recoveryDisabled(ms) {
+	if podRecoveryDisabled(ms, errPod) {
 		if err := c.markPodUnavailable(ms, servingGroupName, errPod); err != nil {
 			klog.Warningf("mark pod %s unavailable: %v", errPod.Name, err)
 		}
@@ -2809,7 +2818,7 @@ func (c *ModelServingController) waitForPodRecovery(ms *workloadv1alpha1.ModelSe
 				latest, err := c.modelServingLister.ModelServings(ms.Namespace).Get(ms.Name)
 				if err == nil && latest.UID == ms.UID {
 					delay = restartGraceRemaining(latest, started)
-					if delay > 0 && !recoveryDisabled(latest) {
+					if delay > 0 && !allPodRecoveryDisabled(latest) {
 						continue
 					}
 				}
@@ -2857,7 +2866,7 @@ func (c *ModelServingController) recoverPodAfterGrace(ctx context.Context, ms *w
 	if err != nil {
 		return 0, err
 	}
-	if latestMS.UID != ms.UID || latestMS.DeletionTimestamp != nil || recoveryDisabled(latestMS) {
+	if latestMS.UID != ms.UID || latestMS.DeletionTimestamp != nil || allPodRecoveryDisabled(latestMS) {
 		return 0, nil
 	}
 	if remaining := restartGraceRemaining(latestMS, started); remaining > 0 {
@@ -2873,7 +2882,7 @@ func (c *ModelServingController) recoverPodAfterGrace(ctx context.Context, ms *w
 	if c.deletionCoversPod(latestMS, latestPod) {
 		return enqueueAfter, nil
 	}
-	if latestPod.UID != pod.UID || latestPod.DeletionTimestamp != nil ||
+	if latestPod.UID != pod.UID || latestPod.DeletionTimestamp != nil || podRecoveryDisabled(latestMS, latestPod) ||
 		!utils.IsOwnedByModelServingWithUID(latestPod, ms.UID) || (utils.IsPodRunningAndReady(latestPod) && !inplace.Updating(latestPod)) ||
 		(!inplace.Updating(latestPod) && !utils.IsPodFailed(latestPod) && !utils.ContainerRestarted(latestPod)) {
 		return 0, nil
@@ -4067,9 +4076,8 @@ func (c *ModelServingController) createPod(
 			}
 			c.observeKnownMember(ms, existing)
 			if utils.IsPodFailed(existing) && podOwnedForDeletion(existing, ms) {
-				if err := c.deleteConflictingPod(ctx, ms, existing); err != nil && !apierrors.IsNotFound(err) {
-					return err
-				}
+				// A retried POST must not bypass the current owner's grace period.
+				c.publishPodChange(existing)
 				c.enqueueModelServingAfter(ms, enqueueAfter)
 				return nil
 			}

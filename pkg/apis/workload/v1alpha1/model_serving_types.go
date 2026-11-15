@@ -90,7 +90,9 @@ type ModelServingSpec struct {
 	// +optional
 	RolloutStrategy *RolloutStrategy `json:"rolloutStrategy,omitempty"`
 
-	// RecoveryPolicy defines the recovery policy for the failed Pod to be rebuilt
+	// RecoveryPolicy defines the scope of recovery after a Pod is deleted or fails
+	// to recover within restartGracePeriodSeconds. None leaves restarted non-failed
+	// Pods to kubelet and replaces only missing Pods.
 	// +kubebuilder:default=RoleRecreate
 	// +kubebuilder:validation:Enum={ServingGroupRecreate,RoleRecreate,None}
 	// +optional
@@ -223,8 +225,9 @@ const (
 	// in a pod is restarted.
 	RoleRecreate RecoveryPolicy = "RoleRecreate"
 
-	// NoneRestartPolicy never deletes a failed or restarted Pod; the kubelet handles it
-	// according to the Pod's restartPolicy. A Pod deleted by others is recreated on its own.
+	// NoneRestartPolicy leaves restarted non-failed Pods to kubelet's restartPolicy.
+	// Failed Pods are deleted after restartGracePeriodSeconds unless it is -1.
+	// Missing Pods are still replaced without restarting other Pods.
 	NoneRestartPolicy RecoveryPolicy = "None"
 )
 

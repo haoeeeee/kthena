@@ -162,6 +162,10 @@ func (r *hashRound) finishExit(p *corev1.Pod) error {
 	if p.Annotations[api.HashDeletionAnnotationKey] != marker {
 		return r.patchMember(p, "annotations", api.HashDeletionAnnotationKey, marker)
 	}
+	return r.deleteHashPod(p)
+}
+
+func (r *hashRound) deleteHashPod(p *corev1.Pod) error {
 	if !r.beginPodWrite(p, writeDelete, "") {
 		return nil
 	}
