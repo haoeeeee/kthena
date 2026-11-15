@@ -1548,3 +1548,33 @@ func TestHashPendingLossUsesOnlyRequiredCapacity(t *testing.T) {
 	ready, _ = r.confirmedGroup(g)
 	require.True(t, ready, "an old receipt cannot charge a new UID")
 }
+
+func TestHashProductionNoneReplacesOnlyFailedPod(t *testing.T) {
+	ctx := t.Context()
+	ms := hashTestMS("decode")
+	ms.Spec.RecoveryPolicy = api.NoneRestartPolicy
+	role := &ms.Spec.Template.Roles[0]
+	role.WorkerReplicas = 1
+	role.WorkerTemplate = role.EntryTemplate.DeepCopy()
+	c, kube, _ := newHashExecutionTest(t, ms)
+	pods := kube.CoreV1().Pods(ms.Namespace)
+	syncPods := func() []corev1.Pod {
+		for range 10 {
+			require.NoError(t, c.reconcileHash(ctx, ms))
+		}
+		list, err := pods.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		require.Len(t, list.Items, 2)
+		return list.Items
+	}
+	before := syncPods()
+	before[0].Status = corev1.PodStatus{Phase: corev1.PodFailed}
+	_, err := pods.UpdateStatus(ctx, &before[0], metav1.UpdateOptions{})
+	require.NoError(t, err)
+	syncPods()
+	for i, p := range before {
+		live, err := pods.Get(ctx, p.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Equal(t, i == 0, live.UID != p.UID)
+	}
+}

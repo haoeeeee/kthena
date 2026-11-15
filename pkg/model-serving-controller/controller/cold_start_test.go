@@ -36,12 +36,14 @@ func TestInstanceLifecycle_ColdStartRetainsFailedInstanceForRollout(t *testing.T
 			for _, recovery := range []string{"none", "grace-minus-one"} {
 				for _, health := range []string{"failed", "restarting", "plain-not-ready"} {
 					t.Run(fmt.Sprintf("changed=%t/%s/%s/%s", changed, mode, recovery, health), func(t *testing.T) {
-						ctx := context.Background()
+						ctx, cancel := context.WithCancel(context.Background())
+						t.Cleanup(cancel)
 						old := lifecycleMS("cold-fault", 1, 1, 0)
 						old.ResourceVersion = "1"
 						old.Spec.RolloutStrategy.Type = mode
 						old.Spec.Template.Roles[0].MaxUnavailable = ptr.To(intstr.FromInt(1))
 						old.Spec.RecoveryPolicy = api.NoneRestartPolicy
+						old.Spec.Template.RestartGracePeriodSeconds = ptr.To[int64](60)
 						if recovery == "grace-minus-one" {
 							old.Spec.RecoveryPolicy = api.RoleRecreate
 							old.Spec.Template.RestartGracePeriodSeconds = ptr.To[int64](-1)
@@ -54,6 +56,7 @@ func TestInstanceLifecycle_ColdStartRetainsFailedInstanceForRollout(t *testing.T
 						ms.Status.CurrentRevision = utils.ModelServingRevision(old)
 						ms.Status.UpdateRevision = utils.ModelServingRevision(ms)
 						c := lifecycleController(t, ms, old)
+						c.recoveryCtx = ctx
 						role := *old.Spec.Template.Roles[0].DeepCopy()
 						pod := utils.GenerateEntryPod(role, ms, "cold-fault-0", "prefill-0", utils.ModelServingRevision(old), utils.CalRoleTemplateHash(role))
 						pod.UID, pod.ResourceVersion = "old-fault", "5"

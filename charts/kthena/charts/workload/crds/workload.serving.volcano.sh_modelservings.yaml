@@ -167,8 +167,10 @@ spec:
                 type: array
               recoveryPolicy:
                 default: RoleRecreate
-                description: RecoveryPolicy defines the recovery policy for the failed
-                  Pod to be rebuilt
+                description: |-
+                  RecoveryPolicy defines the scope of recovery after a Pod is deleted or fails
+                  to recover within restartGracePeriodSeconds. None leaves restarted non-failed
+                  Pods to kubelet and replaces only missing Pods.
                 enum:
                 - ServingGroupRecreate
                 - RoleRecreate

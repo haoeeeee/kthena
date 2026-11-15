@@ -52,6 +52,7 @@ const (
 	bindRevision hashOperation = iota
 	setRepresentative
 	resumeExit
+	replaceFailedPod
 	cleanupTail
 	cleanupHistory
 	ensurePG
@@ -182,6 +183,14 @@ func (r *hashRound) collectCandidates() error {
 			}
 			if retiring[&x.hashUnit] {
 				continue
+			}
+			// None delegates restarts to kubelet, but terminal Pods cannot restart.
+			if r.ms.Spec.RecoveryPolicy == api.NoneRestartPolicy && !x.reserved && !x.protected {
+				for _, p := range x.pods {
+					if utils.IsPodFailed(p) && r.failed(p) {
+						r.offer(hashCandidate{class: rootRepair, op: replaceFailedPod, parent: g, x: x, pod: p})
+					}
+				}
 			}
 			if x.fault && !recoveryDisabled(r.ms) && !x.reserved && !x.protected {
 				r.offer(hashCandidate{class: rootRepair, op: retireUnit, parent: g, unit: &x.hashUnit, role: x.role})
@@ -593,7 +602,7 @@ func (r *hashRound) recheckPlan(plan []hashCandidate) error {
 		return errHashWaiting
 	}
 	if slices.ContainsFunc(plan, func(a hashCandidate) bool {
-		return a.op == retireUnit || a.op == startImages || a.op == continueImages || a.op == finishImages || a.op == resumeExit
+		return a.op == retireUnit || a.op == startImages || a.op == continueImages || a.op == finishImages || a.op == resumeExit || a.op == replaceFailedPod
 	}) {
 		return r.verifyDisruption()
 	}
@@ -672,6 +681,8 @@ func (r *hashRound) execute(a hashCandidate) error {
 		}
 	case setRepresentative:
 		return r.patchMember(a.pod, "labels", api.ScaleRepresentativeLabelKey, a.value)
+	case replaceFailedPod:
+		return r.deleteHashPod(a.pod)
 	case resumeExit:
 		return r.finishExit(a.pod)
 	case cleanupTail:

@@ -69,6 +69,8 @@ func recoveryController(t *testing.T, ms *workloadv1alpha1.ModelServing, pods ..
 	c, err := NewModelServingController(kube, kthenafake.NewSimpleClientset(ms.DeepCopy()), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
 	require.NoError(t, err)
 	c.recorder = record.NewFakeRecorder(1000)
+	_, err = utils.CreateControllerRevision(context.Background(), kube, ms, utils.ModelServingRevision(ms), ms.Spec.Template.Roles)
+	require.NoError(t, err)
 	require.NoError(t, c.modelServingsInformer.GetIndexer().Add(ms.DeepCopy()))
 	for _, pod := range pods {
 		require.NoError(t, c.podsInformer.GetIndexer().Add(pod.DeepCopy()))
@@ -96,4 +98,30 @@ func recoveryDeletedPods(kube *kubefake.Clientset) []string {
 		}
 	}
 	return names
+}
+
+func TestRecoveryFailedPodCreationDoesNotBypassPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		policy workloadv1alpha1.RecoveryPolicy
+		grace  int64
+	}{
+		{workloadv1alpha1.NoneRestartPolicy, 30},
+		{workloadv1alpha1.RoleRecreate, -1},
+		{workloadv1alpha1.ServingGroupRecreate, -1},
+		{workloadv1alpha1.RoleRecreate, 30},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.policy, tc.grace), func(t *testing.T) {
+			ms, pods := recoveryFixture(tc.policy, 0)
+			ms.Spec.Template.RestartGracePeriodSeconds = ptr.To(tc.grace)
+			pods[0].Status.Phase = corev1.PodFailed
+			pods[0].Status.Conditions[0].Status = corev1.ConditionFalse
+			c, kube := recoveryController(t, ms, pods...)
+			desired := pods[0].DeepCopy()
+			desired.Status = corev1.PodStatus{}
+			require.NoError(t, c.createPod(context.Background(), ms, "ms-0", "prefill", "prefill-0", &ms.Spec.Template.Roles[0], desired, true, nil, "entry"))
+			for _, action := range kube.Actions() {
+				require.False(t, action.Matches("delete", "pods"), "creation must not bypass failure recovery")
+			}
+		})
+	}
 }
