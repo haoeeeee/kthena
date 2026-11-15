@@ -160,6 +160,7 @@ type hashRound struct {
 	*ModelServingController
 	ctx                    context.Context
 	ms                     *api.ModelServing
+	desired                *api.ModelServing // requested workload before rollout guard selection
 	state                  *hashState
 	validation             utils.HashValidation
 	history                *revisionHistory

@@ -95,11 +95,17 @@ func (c *ModelServingController) reconcileHash(ctx context.Context, cached *api.
 		}
 		return nil
 	}
+	desired := ms
+	ms, _, blocked, err := c.resolveModelServingRollout(ctx, ms)
+	if err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, rolloutBlockedKey{}, blocked)
 	validation := c.validateHash(ms)
 	if state.ownerChanges.Load() != ownerVersion {
 		return nil // the callback also enqueued the new spec or owner
 	}
-	r := &hashRound{ModelServingController: c, ctx: ctx, ms: ms, state: state, history: c.revisionHistory(ctx, ms), validation: validation,
+	r := &hashRound{ModelServingController: c, ctx: ctx, ms: ms, desired: desired, state: state, history: c.revisionHistory(ctx, ms), validation: validation,
 		roleMode:  ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == api.RoleRollingUpdate,
 		roles:     &roleRolloutPolicy{enabled: roleCoordination(ms) != nil},
 		workloads: map[string]*api.ModelServing{}, comparisons: map[[3]string]bool{}}
@@ -158,6 +164,19 @@ func (r *hashRound) run() error {
 			return err
 		}
 		return r.executeBatch(rootBind, []hashCandidate{{class: rootBind, op: bindRevision}})
+	}
+	// Persist an accepted target before authorizing any Pod changes.
+	_, protected := rolloutVersion(r.ms)
+	_, recorded := r.history.snapshots[r.target].revision.Annotations[rolloutVersionAnnotation]
+	if protected || recorded {
+		previous := r.ms.Status.UpdateRevision
+		if err := r.saveRolloutProtectionState(r.ctx, r.ms, r.target); err != nil {
+			return err
+		}
+		if r.ms.Status.UpdateRevision != previous {
+			r.truncated = true
+			return nil
+		}
 	}
 	if err := r.project(); err != nil {
 		return err
@@ -453,8 +472,13 @@ func (r *hashRound) writeStatus(copy *api.ModelServing) error {
 		r.truncated = true
 		return nil
 	}
+
 	if reflect.DeepEqual(r.ms.Status, copy.Status) {
 		return nil
+	}
+	// Never submit the historical template as the requested spec.
+	if r.desired != nil && r.desired != r.ms {
+		copy.Spec = r.desired.Spec
 	}
 	_, err := r.modelServingClient.WorkloadV1alpha1().ModelServings(copy.Namespace).UpdateStatus(r.ctx, copy, metav1.UpdateOptions{})
 	if err == nil && (copy.Status.CurrentRevision != r.ms.Status.CurrentRevision || copy.Status.UpdateRevision != r.ms.Status.UpdateRevision ||

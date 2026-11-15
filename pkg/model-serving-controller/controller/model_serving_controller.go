@@ -368,7 +368,7 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 	}
 	// The Volcano queue comes from an annotation, not the spec, but it is
 	// still copied to the PodGroups, so a queue change needs a reconcile too.
-	if reflect.DeepEqual(oldms.Spec, curms.Spec) && oldms.DeletionTimestamp.Equal(curms.DeletionTimestamp) &&
+	if !rolloutVersionChanged(oldms, curms) && reflect.DeepEqual(oldms.Spec, curms.Spec) && oldms.DeletionTimestamp.Equal(curms.DeletionTimestamp) &&
 		oldms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] == curms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] {
 		klog.V(4).InfoS("Spec and queue have not changed, skipping update", "modelServing", klog.KObj(curms))
 		return
@@ -882,6 +882,10 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	if err := c.finishPendingDeletions(ctx, ms); err != nil {
 		return err
 	}
+	ctx, ms, _, err = c.guardModelServingRollout(ctx, ms.DeepCopy())
+	if err != nil {
+		return err
+	}
 	ctx = c.withRevisionHistory(ctx, ms)
 	ctx = withCoordinatedRound(ctx, ms)
 	history := c.revisionHistory(ctx, ms)
@@ -891,6 +895,9 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		// explicit replica decrease is safe without a new template, so retain that
 		// path and return the revision error to keep workqueue retries active.
 		return errors.Join(fmt.Errorf("resolve desired revision: %w", err), c.scaleDownOnRevisionError(ctx, ms))
+	}
+	if err := c.saveRolloutProtectionState(ctx, ms, revision); err != nil {
+		return errors.Join(fmt.Errorf("save rollout protection: %w", err), c.scaleDownOnRevisionError(ctx, ms))
 	}
 	if err := c.persistCoordinatedRoleRevision(ctx, ms, revision); err != nil {
 		return fmt.Errorf("failed to persist coordinated Role revision: %v", err)
@@ -3284,8 +3291,14 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 			return getErr
 		}
 
-		if latestMS.UID != ms.UID || latestMS.Generation != ms.Generation {
+		requested := latestMS
+		if latestMS.UID != ms.UID || latestMS.Generation != ms.Generation || rolloutVersionChanged(ms, latestMS) {
 			return fmt.Errorf("ModelServing changed during reconciliation")
+		}
+		if _, protected := rolloutVersion(ms); protected {
+			latestMS = latestMS.DeepCopy()
+			latestMS.Spec = ms.Spec
+
 		}
 		// Calculate status based on latestMS
 		groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(latestMS))
@@ -3332,6 +3345,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 					copy.Status.CurrentRevision = currentRevision
 					copy.Status.UpdateRevision = revision
 					copy.Status.LabelSelector = selector
+					copy.Spec = requested.Spec
 					_, updateErr := c.modelServingClient.WorkloadV1alpha1().ModelServings(copy.GetNamespace()).UpdateStatus(context.TODO(), copy, metav1.UpdateOptions{})
 					if updateErr != nil {
 						return updateErr
@@ -3556,6 +3570,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 		}
 
 		if shouldUpdate {
+			copy.Spec = requested.Spec
 			_, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(copy.GetNamespace()).UpdateStatus(context.TODO(), copy, metav1.UpdateOptions{})
 			if err != nil {
 				return err

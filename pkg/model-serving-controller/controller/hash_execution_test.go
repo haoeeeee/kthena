@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"slices"
 	"testing"
 	"time"
@@ -1577,4 +1578,38 @@ func TestHashProductionNoneReplacesOnlyFailedPod(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, i == 0, live.UID != p.UID)
 	}
+}
+
+func TestHashProductionRolloutGuard(t *testing.T) {
+	ctx := t.Context()
+	ms := hashTestMS("decode")
+	ms.Annotations = map[string]string{rolloutVersionAnnotation: "1"}
+	c, kube, client := newHashExecutionTest(t, ms)
+	owners := client.WorkloadV1alpha1().ModelServings(ms.Namespace)
+	syncOwner := func() *api.ModelServing {
+		for range 12 {
+			require.NoError(t, c.reconcileHash(ctx, ms))
+		}
+		live, err := owners.Get(ctx, ms.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		return live
+	}
+	before := syncOwner()
+	require.NotEmpty(t, before.Status.UpdateRevision)
+	before.Generation++
+	before.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "b"
+	_, err := owners.Update(ctx, before, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	blocked := syncOwner()
+	require.Equal(t, before.Status.UpdateRevision, blocked.Status.UpdateRevision)
+	require.Equal(t, "b", blocked.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image)
+	blocked.Annotations[rolloutVersionAnnotation] = "2"
+	_, err = owners.Update(ctx, blocked, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	after := syncOwner()
+	require.NotEqual(t, blocked.Status.UpdateRevision, after.Status.UpdateRevision)
+	pods, err := kube.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, pods.Items, 1)
+	require.Equal(t, "b", pods.Items[0].Spec.Containers[0].Image)
 }
