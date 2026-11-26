@@ -25,7 +25,7 @@ import (
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	corev1 "k8s.io/api/core/v1"
-
+	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -126,6 +126,29 @@ func (c *ModelServingController) resolveModelServingRollout(ctx context.Context,
 	}
 	c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, rolloutBlockedCondition, rolloutBlockedMessage)
 	return guarded, revision, true, nil
+}
+
+func updateRolloutBlockedCondition(ctx context.Context, ms *workloadv1alpha1.ModelServing) bool {
+	blocked, decided := ctx.Value(rolloutBlockedKey{}).(bool)
+	if !decided {
+		return false
+	}
+	if !blocked && apiMeta.FindStatusCondition(ms.Status.Conditions, rolloutBlockedCondition) == nil {
+		return false
+	}
+	condition := metav1.Condition{
+		Type:               rolloutBlockedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             "RolloutAllowed",
+		Message:            "No template change is blocked by rollout protection",
+		ObservedGeneration: ms.Generation,
+	}
+	if blocked {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "RolloutVersionUnchanged"
+		condition.Message = rolloutBlockedMessage
+	}
+	return apiMeta.SetStatusCondition(&ms.Status.Conditions, condition)
 }
 
 // saveRolloutProtectionState saves the selected target before normal expansion and

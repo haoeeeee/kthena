@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"k8s.io/apimachinery/pkg/api/meta"
 
 	"slices"
 	"testing"
@@ -1602,12 +1603,14 @@ func TestHashProductionRolloutGuard(t *testing.T) {
 	require.NoError(t, err)
 	blocked := syncOwner()
 	require.Equal(t, before.Status.UpdateRevision, blocked.Status.UpdateRevision)
+	require.True(t, meta.IsStatusConditionTrue(blocked.Status.Conditions, rolloutBlockedCondition))
 	require.Equal(t, "b", blocked.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image)
 	blocked.Annotations[rolloutVersionAnnotation] = "2"
 	_, err = owners.Update(ctx, blocked, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	after := syncOwner()
 	require.NotEqual(t, blocked.Status.UpdateRevision, after.Status.UpdateRevision)
+	require.True(t, meta.IsStatusConditionFalse(after.Status.Conditions, rolloutBlockedCondition))
 	pods, err := kube.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{})
 	require.NoError(t, err)
 	require.Len(t, pods.Items, 1)

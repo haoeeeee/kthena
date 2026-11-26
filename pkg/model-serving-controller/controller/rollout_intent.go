@@ -39,7 +39,7 @@ func (c *ModelServingController) checkRolloutIntent(ctx context.Context, ms *api
 	if err != nil {
 		return err
 	}
-	if current.UID != ms.UID || current.Generation != ms.Generation || current.DeletionTimestamp != nil {
+	if current.UID != ms.UID || current.Generation != ms.Generation || rolloutVersionChanged(current, ms) || current.DeletionTimestamp != nil {
 		c.enqueueModelServing(current)
 		return fmt.Errorf("%w: planned UID=%s generation=%d, current UID=%s generation=%d", errStaleRolloutIntent, ms.UID, ms.Generation, current.UID, current.Generation)
 	}
