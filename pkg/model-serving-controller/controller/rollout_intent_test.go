@@ -113,3 +113,15 @@ func TestRolloutIntentWaitsForRoleShrinkCompletion(t *testing.T) {
 		require.False(t, lifecycleDeletionMatches(c, pod))
 	}
 }
+
+func TestRolloutIntentRejectsChangedVersionWithoutGenerationChange(t *testing.T) {
+	ms := lifecycleMS("guard-change", 1, 1, 0)
+	ms.ResourceVersion = "1"
+	ms.Annotations = map[string]string{rolloutVersionAnnotation: "A"}
+	c := lifecycleController(t, ms)
+	latest := ms.DeepCopy()
+	latest.Annotations[rolloutVersionAnnotation] = "B"
+	_, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Update(context.Background(), latest, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.ErrorIs(t, c.checkRolloutIntent(context.Background(), ms), errStaleRolloutIntent)
+}

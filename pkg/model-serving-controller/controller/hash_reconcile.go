@@ -473,6 +473,7 @@ func (r *hashRound) writeStatus(copy *api.ModelServing) error {
 		return nil
 	}
 
+	updateRolloutBlockedCondition(r.ctx, copy)
 	if reflect.DeepEqual(r.ms.Status, copy.Status) {
 		return nil
 	}

@@ -3321,6 +3321,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 				}
 				selector := selectorSet.String()
 				conditionChanged, _ := rolloutPolicy.setCondition(copy)
+				conditionChanged = updateRolloutBlockedCondition(ctx, copy) || conditionChanged
 				currentRevision := revision
 				if roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0 {
 					// Removing all groups supplies no evidence that an unfinished
@@ -3471,7 +3472,7 @@ func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Con
 			shouldUpdate = true
 		}
 		coordinationConditionChanged, coordinationCondition := rolloutPolicy.setCondition(copy)
-		shouldUpdate = shouldUpdate || coordinationConditionChanged
+		shouldUpdate = updateRolloutBlockedCondition(ctx, copy) || shouldUpdate || coordinationConditionChanged
 
 		// A replacement gap must not discard the baseline used by protected slots.
 		updateRevision := revision
