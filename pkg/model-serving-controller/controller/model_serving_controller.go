@@ -3433,7 +3433,7 @@ func (c *ModelServingController) CreatePodsByRole(ctx context.Context, role work
 			return err
 		}
 	}
-	return c.markRoleCreated(ctx, ms, servingGroupName, role.Name, roleID)
+	return c.confirmCreatedRole(ctx, ms, servingGroupName, role.Name, roleID, instance)
 }
 
 func (c *ModelServingController) createPod(
@@ -3502,7 +3502,7 @@ func (c *ModelServingController) createPod(
 				return fmt.Errorf("failed to verify existing %s pod %s: %v", roleKind, pod.Name, getErr)
 			}
 			ownedByCurrentModelServing := utils.IsOwnedByModelServingWithUID(existing, ms.UID)
-			if ownedByCurrentModelServing && existing.DeletionTimestamp != nil {
+			if ownedByCurrentModelServing && (existing.DeletionTimestamp != nil || existing.Annotations[deletionScopeAnnotation] != "") {
 				klog.V(4).Infof("%s pod %s already exists but is deleting, enqueueing to reconcile", roleKind, pod.Name)
 				c.enqueueModelServingAfter(ms, enqueueAfter)
 				return fmt.Errorf("Pod %s is still deleting", existing.Name)
@@ -3523,6 +3523,8 @@ func (c *ModelServingController) createPod(
 				existing.Labels[workloadv1alpha1.GroupNameLabelKey] == servingGroupName &&
 				existing.Labels[workloadv1alpha1.RoleLabelKey] == roleName &&
 				existing.Labels[workloadv1alpha1.RoleIDKey] == roleID &&
+				existing.Annotations[groupInstanceAnnotation] == pod.Annotations[groupInstanceAnnotation] &&
+				existing.Annotations[roleInstanceAnnotation] == pod.Annotations[roleInstanceAnnotation] &&
 				roleTemplateHashMatches
 			if !identityMatches {
 				labelsMatch := existing.Labels[workloadv1alpha1.ModelServingNameLabelKey] == ms.Name &&
@@ -3535,14 +3537,16 @@ func (c *ModelServingController) createPod(
 					}
 				}
 				c.enqueueModelServingAfter(ms, enqueueAfter)
-				return fmt.Errorf("existing %s pod %s does not match expected identity: owner=%t group=%q/%q role=%q/%q roleID=%q/%q revision=%q/%q roleTemplateHash=%q/%q",
+				return fmt.Errorf("existing %s pod %s does not match expected identity: owner=%t group=%q/%q role=%q/%q roleID=%q/%q revision=%q/%q roleTemplateHash=%q/%q groupInstance=%q/%q roleInstance=%q/%q",
 					roleKind, pod.Name,
 					ownedByCurrentModelServing,
 					existing.Labels[workloadv1alpha1.GroupNameLabelKey], servingGroupName,
 					existing.Labels[workloadv1alpha1.RoleLabelKey], roleName,
 					existing.Labels[workloadv1alpha1.RoleIDKey], roleID,
 					utils.ObjectRevision(existing), utils.ObjectRevision(pod),
-					existingRoleTemplateHash, expectedRoleTemplateHash)
+					existingRoleTemplateHash, expectedRoleTemplateHash,
+					existing.Annotations[groupInstanceAnnotation], pod.Annotations[groupInstanceAnnotation],
+					existing.Annotations[roleInstanceAnnotation], pod.Annotations[roleInstanceAnnotation])
 			}
 			c.observeKnownMember(ms, existing)
 		} else {

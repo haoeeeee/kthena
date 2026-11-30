@@ -174,33 +174,20 @@ func (c *ModelServingController) deletionObservation(ctx context.Context, ms *wo
 // instanceAnnotations survives controller restarts and partial Pod creation.
 // Existing legacy members remain in their untagged cohort until replaced.
 func (c *ModelServingController) instanceAnnotations(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string) (map[string]string, error) {
-	list, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.Set{workloadv1alpha1.GroupNameLabelKey: group}.AsSelector().String(),
-	})
+	members, err := c.podsForInstanceAnnotations(ctx, ms, group, role, instance)
 	if err != nil {
 		return nil, err
 	}
 	groupID, roleID := string(uuid.NewUUID()), string(uuid.NewUUID())
-	groupFound, roleFound := false, false
-	for i := range list.Items {
-		pod := &list.Items[i]
-		if !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
-			continue
-		}
-		c.observeKnownMember(ms, pod)
-		if !groupFound {
-			groupID = pod.Annotations[groupInstanceAnnotation]
-			groupFound = true
-		}
-		if utils.GetRoleName(pod) != role || utils.GetRoleID(pod) != instance {
-			continue
-		}
+	if members.groupMember != nil {
+		groupID = members.groupMember.Annotations[groupInstanceAnnotation]
+	}
+	if len(members.rolePods) > 0 {
+		roleID = members.rolePods[0].Annotations[roleInstanceAnnotation]
+	}
+	for _, pod := range members.rolePods {
 		if pod.DeletionTimestamp != nil || pod.Annotations[deletionScopeAnnotation] != "" {
 			return nil, fmt.Errorf("Role %s/%s still has retiring Pod UID %s", group, instance, pod.UID)
-		}
-		if !roleFound {
-			roleID = pod.Annotations[roleInstanceAnnotation]
-			roleFound = true
 		}
 	}
 	return map[string]string{groupInstanceAnnotation: groupID, roleInstanceAnnotation: roleID}, nil
@@ -231,6 +218,29 @@ func (c *ModelServingController) markRoleCreated(ctx context.Context, ms *worklo
 	if err != nil {
 		return err
 	}
+	return c.markRoleCreatedFromPods(ctx, ms, group, role, instance, pods)
+}
+
+// confirmCreatedRole reads only the replica just submitted. Other callers of
+// markRoleCreated retain their existing rollout-observation semantics.
+func (c *ModelServingController) confirmCreatedRole(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string, expected map[string]string) error {
+	if ms.ResourceVersion == "" {
+		return nil
+	}
+	pods, err := c.listRolePods(ctx, ms, group, role, instance)
+	if err != nil {
+		return err
+	}
+	if len(pods) > 0 && (pods[0].Annotations[groupInstanceAnnotation] != expected[groupInstanceAnnotation] ||
+		pods[0].Annotations[roleInstanceAnnotation] != expected[roleInstanceAnnotation]) {
+		return fmt.Errorf("%w: created Role %s/%s changed incarnation", errMemberObservationChanged, group, instance)
+	}
+	return c.markRoleCreatedFromPods(ctx, ms, group, role, instance, pods)
+}
+
+// pods must come from a server observation, not submitted templates or informer
+// notifications: Initialized is evidence used by missing-member recovery.
+func (c *ModelServingController) markRoleCreatedFromPods(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string, pods []*corev1.Pod) error {
 	if len(pods) == 0 {
 		return fmt.Errorf("cannot record creation of absent Role %s/%s", group, instance)
 	}

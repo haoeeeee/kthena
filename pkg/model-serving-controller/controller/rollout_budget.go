@@ -156,6 +156,12 @@ func (c *ModelServingController) podsForRoleObservation(ctx context.Context, ms 
 	if ms.ResourceVersion == "" {
 		return c.getPodsByIndex(RoleIDKey, key)
 	}
+	return c.listRolePods(ctx, ms, group, role, instance)
+}
+
+// listRolePods always reads the requested replica from the API server. A local
+// creation check must not refresh or mark clean the whole rollout snapshot.
+func (c *ModelServingController) listRolePods(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string) ([]*corev1.Pod, error) {
 	live, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labels.Set{workloadv1alpha1.GroupNameLabelKey: group, workloadv1alpha1.RoleLabelKey: role, workloadv1alpha1.RoleIDKey: instance}.String()})
 	if err != nil {
 		return nil, err
