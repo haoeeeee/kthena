@@ -153,7 +153,7 @@ func (c *Chain) OnPodCreate(ctx context.Context, req *HookRequest) error {
 		if !shouldRun(entry.spec, req) {
 			continue
 		}
-		if err := entry.plugin.OnPodCreate(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnPodCreate", entry.plugin.OnPodCreate); err != nil {
 			return fmt.Errorf("plugin %s OnPodCreate: %w", entry.plugin.Name(), err)
 		}
 	}
@@ -169,7 +169,7 @@ func (c *Chain) OnPodRunning(ctx context.Context, req *HookRequest) error {
 		if !shouldRun(entry.spec, req) {
 			continue
 		}
-		if err := entry.plugin.OnPodRunning(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnPodRunning", entry.plugin.OnPodRunning); err != nil {
 			return fmt.Errorf("plugin %s OnPodRunning: %w", entry.plugin.Name(), err)
 		}
 	}
@@ -204,7 +204,7 @@ func (c *Chain) MaintainPodDiscovery(ctx context.Context, req *HookRequest) (boo
 		req.Pod.Status.Phase != corev1.PodRunning || utils.IsPodRunningAndReady(req.Pod) {
 		return false, nil
 	}
-	return true, plugin.syncConfigMap(ctx, req, true)
+	return true, runHook(ctx, req, plugin.Name(), "MaintainDiscovery", func(ctx context.Context, req *HookRequest) error { return plugin.syncConfigMap(ctx, req, true) })
 }
 
 // RetryPodDiscovery completes an already pending independent output update.
@@ -216,7 +216,7 @@ func (c *Chain) RetryPodDiscovery(ctx context.Context, req *HookRequest) (bool, 
 	if plugin == nil || req.Pod == nil || req.Pod.DeletionTimestamp != nil || req.Pod.Status.Phase != corev1.PodRunning {
 		return false, nil
 	}
-	return true, plugin.syncConfigMap(ctx, req, true)
+	return true, runHook(ctx, req, plugin.Name(), "MaintainDiscovery", func(ctx context.Context, req *HookRequest) error { return plugin.syncConfigMap(ctx, req, true) })
 }
 
 // OnPodReady executes plugins' ready hooks in order.
@@ -228,7 +228,7 @@ func (c *Chain) OnPodReady(ctx context.Context, req *HookRequest) error {
 		if !shouldRun(entry.spec, req) {
 			continue
 		}
-		if err := entry.plugin.OnPodReady(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnPodReady", entry.plugin.OnPodReady); err != nil {
 			return fmt.Errorf("plugin %s OnPodReady: %w", entry.plugin.Name(), err)
 		}
 	}
@@ -244,7 +244,7 @@ func (c *Chain) OnPodDelete(ctx context.Context, req *HookRequest) error {
 		if !shouldRun(entry.spec, req) {
 			continue
 		}
-		if err := entry.plugin.OnPodDelete(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnPodDelete", entry.plugin.OnPodDelete); err != nil {
 			return fmt.Errorf("plugin %s OnPodDelete: %w", entry.plugin.Name(), err)
 		}
 	}
@@ -260,7 +260,7 @@ func (c *Chain) OnRoleSync(ctx context.Context, req *HookRequest) error {
 		if !shouldRunRole(entry.spec, req) {
 			continue
 		}
-		if err := entry.plugin.OnRoleSync(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnRoleSync", entry.plugin.OnRoleSync); err != nil {
 			return fmt.Errorf("plugin %s OnRoleSync: %w", entry.plugin.Name(), err)
 		}
 	}
@@ -276,7 +276,7 @@ func (c *Chain) OnRoleDelete(ctx context.Context, req *HookRequest) error {
 		if !shouldRunRole(entry.spec, req) {
 			continue
 		}
-		if err := entry.plugin.OnRoleDelete(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnRoleDelete", entry.plugin.OnRoleDelete); err != nil {
 			return fmt.Errorf("plugin %s OnRoleDelete: %w", entry.plugin.Name(), err)
 		}
 	}
@@ -292,7 +292,7 @@ func (c *Chain) OnServingGroupDelete(ctx context.Context, req *HookRequest) erro
 		if !shouldRunServingGroup(req) {
 			continue
 		}
-		if err := entry.plugin.OnServingGroupDelete(ctx, req); err != nil {
+		if err := runHook(ctx, req, entry.plugin.Name(), "OnServingGroupDelete", entry.plugin.OnServingGroupDelete); err != nil {
 			return fmt.Errorf("plugin %s OnServingGroupDelete: %w", entry.plugin.Name(), err)
 		}
 	}

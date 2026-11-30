@@ -38,8 +38,9 @@ type discoveryOutput struct {
 }
 
 type discoveryObservations struct {
-	mu     sync.Mutex // different MS workers access the outer map concurrently
-	owners map[ownerInputKey]map[discoveryScope]discoveryOutput
+	mu       sync.Mutex // different MS workers access the outer map concurrently
+	owners   map[ownerInputKey]map[discoveryScope]discoveryOutput
+	versions map[ownerInputKey]uint64
 }
 
 type discoverySnapshot struct {
@@ -48,7 +49,7 @@ type discoverySnapshot struct {
 }
 
 func (c *ModelServingController) discoveryRequest(ms *api.ModelServing, pod *corev1.Pod) *plugins.HookRequest {
-	return &plugins.HookRequest{ModelServing: ms, ServingGroup: pod.Labels[api.GroupNameLabelKey], RoleName: utils.GetRoleName(pod), RoleID: utils.GetRoleID(pod), IsEntry: pod.Labels[api.EntryLabelKey] == utils.Entry, Pod: pod, KubeClient: c.kubeClientSet}
+	return &plugins.HookRequest{ModelServing: ms, ServingGroup: pod.Labels[api.GroupNameLabelKey], RoleName: utils.GetRoleName(pod), RoleID: utils.GetRoleID(pod), IsEntry: pod.Labels[api.EntryLabelKey] == utils.Entry, Pod: pod, KubeClient: c.kubeClientSet, ConfigMapLister: c.configMapsLister, GetGroupPods: c.pluginGroupPods(ms.Namespace, pod.Labels[api.GroupNameLabelKey])}
 }
 
 // This is cache-only and hashes only membership inputs. ResourceVersion,
@@ -110,13 +111,16 @@ func (c *ModelServingController) recordPodDiscovery(ms *api.ModelServing, pod *c
 	if err != nil || !chain.PodDiscoveryEligible(c.discoveryRequest(ms, pod)) {
 		return func() {}
 	}
+	version := c.discoveryVersion(ms)
 	snapshots, err := c.discoverySnapshots(ms, chain)
 	scope := discoveryScope{pod.Labels[api.GroupNameLabelKey], pod.Annotations[groupInstanceAnnotation]}
 	snapshot, exists := snapshots[scope]
 	if err != nil || !exists {
 		return func() {}
 	}
-	return func() { c.storeDiscoveryOutput(ms, scope, discoveryOutput{fingerprint: snapshot.fingerprint}) }
+	return func() {
+		c.storeObservedDiscoveryOutput(ms, scope, discoveryOutput{fingerprint: snapshot.fingerprint}, version)
+	}
 }
 
 // maintainPodDiscovery only performs API work for changed Running/NotReady
@@ -138,6 +142,7 @@ func (c *ModelServingController) maintainPodDiscovery(ctx context.Context, ms *a
 	if err != nil {
 		return err
 	}
+	version := c.discoveryVersion(ms)
 	snapshots, err := c.discoverySnapshots(ms, chain)
 	if err != nil {
 		return err
@@ -148,6 +153,7 @@ func (c *ModelServingController) maintainPodDiscovery(ctx context.Context, ms *a
 	for owner, outputs := range c.discovery.owners {
 		if owner.NamespacedName == key.NamespacedName && owner.UID != key.UID {
 			delete(c.discovery.owners, owner)
+			delete(c.discovery.versions, owner)
 		}
 		if owner != key {
 			continue
@@ -178,7 +184,7 @@ func (c *ModelServingController) maintainPodDiscovery(ctx context.Context, ms *a
 			c.storeDiscoveryOutput(ms, scope, output)
 			errs = append(errs, err)
 		} else if attempted {
-			c.storeDiscoveryOutput(ms, scope, discoveryOutput{fingerprint: snapshot.fingerprint})
+			c.storeObservedDiscoveryOutput(ms, scope, discoveryOutput{fingerprint: snapshot.fingerprint}, version)
 		}
 	}
 	return errors.Join(errs...)
@@ -188,4 +194,5 @@ func (c *ModelServingController) retirePodDiscovery(ms *api.ModelServing) {
 	c.discovery.mu.Lock()
 	defer c.discovery.mu.Unlock()
 	delete(c.discovery.owners, ownerKey(ms))
+	delete(c.discovery.versions, ownerKey(ms))
 }

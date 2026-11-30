@@ -266,6 +266,12 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		},
 	})
 
+	_, _ = c.configMapsInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.pluginConfigMapChanged,
+		UpdateFunc: func(_, obj interface{}) { c.pluginConfigMapChanged(obj) },
+		DeleteFunc: c.pluginConfigMapChanged,
+	})
+
 	c.syncHandler = c.syncModelServing
 
 	return c, nil
@@ -626,7 +632,10 @@ func (c *ModelServingController) processNextWorkItem(ctx context.Context) bool {
 }
 
 func (c *ModelServingController) syncModelServing(ctx context.Context, key string) (syncErr error) {
-	defer c.lifecycle.lock(key)()
+	waitStart := time.Now()
+	unlock := c.lifecycle.lock(key)
+	klog.V(4).InfoS("ModelServing lifecycle lock acquired", "key", key, "wait", time.Since(waitStart))
+	defer unlock()
 	klog.V(4).InfoS("Started syncing ModelServing", "key", key)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
@@ -2112,6 +2121,7 @@ func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv
 		if err := chain.OnPodReady(context.Background(), &plugins.HookRequest{
 			ModelServing:    ms,
 			ServingGroup:    servingGroupName,
+			GetGroupPods:    c.pluginGroupPods(ms.Namespace, servingGroupName),
 			RoleName:        utils.GetRoleName(newPod),
 			RoleID:          utils.GetRoleID(newPod),
 			IsEntry:         newPod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
@@ -3459,6 +3469,7 @@ func (c *ModelServingController) createPod(
 		req := &plugins.HookRequest{
 			ModelServing:    ms,
 			ServingGroup:    servingGroupName,
+			GetGroupPods:    c.pluginGroupPods(ms.Namespace, servingGroupName),
 			RoleName:        roleName,
 			RoleID:          roleID,
 			Role:            role,

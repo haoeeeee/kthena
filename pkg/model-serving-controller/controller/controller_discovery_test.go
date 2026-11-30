@@ -70,7 +70,7 @@ func TestDiscoveryUnchangedInputsHaveNoAPIWork(t *testing.T) {
 func TestDiscoveryPendingOutputRetriesAfterReadyWithoutHookReplay(t *testing.T) {
 	c, kube, ms, pod := discoveryControllerFixture(t)
 	fail := true
-	kube.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+	kube.PrependReactor("get", "configmaps", func(kubetesting.Action) (bool, runtime.Object, error) {
 		if fail {
 			return true, nil, apierrors.NewServiceUnavailable("unavailable")
 		}
@@ -100,7 +100,7 @@ func TestDiscoveryReadySuccessCannotAcknowledgeNewerCacheInputs(t *testing.T) {
 	changed := pod.DeepCopy()
 	changed.Status.PodIP = "10.0.0.2"
 	first := true
-	kube.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+	kube.PrependReactor("create", "configmaps", func(kubetesting.Action) (bool, runtime.Object, error) {
 		if !first {
 			return false, nil, nil
 		}
@@ -108,7 +108,7 @@ func TestDiscoveryReadySuccessCannotAcknowledgeNewerCacheInputs(t *testing.T) {
 		// Cache advances while the old snapshot's CM write is still in flight.
 		require.NoError(t, c.podsInformer.GetIndexer().Update(changed))
 		require.NoError(t, kube.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), changed, changed.Namespace))
-		return true, &corev1.PodList{Items: []corev1.Pod{*ready}}, nil
+		return false, nil, nil
 	})
 	require.NoError(t, chain.OnPodReady(context.Background(), c.discoveryRequest(ms, ready)))
 	record()
@@ -163,13 +163,13 @@ func TestDiscoveryFailureIsLocalToChangedScope(t *testing.T) {
 	fail = false
 	kube.ClearActions()
 	require.NoError(t, c.maintainPodDiscovery(context.Background(), ms))
-	lists := 0
+	reads := 0
 	for _, a := range kube.Actions() {
-		if a.Matches("list", "pods") {
-			lists++
+		if a.Matches("get", "configmaps") {
+			reads++
 		}
 	}
-	require.Equal(t, 1, lists, "retry only the failed output, not every scope")
+	require.Equal(t, 1, reads, "retry only the failed output, not every scope")
 	require.NoError(t, c.podsInformer.GetIndexer().Delete(second))
 	require.NoError(t, c.maintainPodDiscovery(context.Background(), ms))
 	require.Len(t, c.discovery.owners[ownerKey(ms)], 1, "retired scope fingerprint must be released")
@@ -204,12 +204,12 @@ func TestDiscoveryFailureDoesNotBlockOrdinaryReplicaCreation(t *testing.T) {
 	require.NoError(t, c.modelServingsInformer.GetIndexer().Update(ms))
 	_, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Update(context.Background(), ms, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	// Only the Discovery helper's group-local list fails. The original full
-	// reconciliation view and create APIs remain available.
-	kube.PrependReactor("list", "pods", func(a kubetesting.Action) (bool, runtime.Object, error) {
-		selector := a.(kubetesting.ListAction).GetListRestrictions().Labels.String()
-		if selector == api.GroupNameLabelKey+"=ms-0" {
-			return true, nil, apierrors.NewServiceUnavailable("discovery-only list failure")
+	// Only the Discovery output write fails; member reads now use the
+	// informer. Ordinary reconciliation and Pod creation remain available.
+	kube.PrependReactor("create", "configmaps", func(a kubetesting.Action) (bool, runtime.Object, error) {
+		cm := a.(kubetesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if cm.Name == "ms-0"+plugins.ConfigMapNameSuffix {
+			return true, nil, apierrors.NewServiceUnavailable("discovery output failure")
 		}
 		return false, nil, nil
 	})

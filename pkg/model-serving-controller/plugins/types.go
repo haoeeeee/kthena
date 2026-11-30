@@ -40,6 +40,10 @@ type HookRequest struct {
 	ConfigMapLister listerv1.ConfigMapLister
 	KubeClient      kubernetes.Interface
 	ServiceLister   listerv1.ServiceLister
+
+	// GetGroupPods reads the already-synced informer index; returned objects are read-only.
+	GetGroupPods func() ([]*corev1.Pod, error)
+	Stats        *ExecutionStats
 }
 
 // Plugin defines the lifecycle hooks implemented by a plugin.

@@ -23,6 +23,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync"
 	"text/template"
 	"time"
 
@@ -95,44 +96,57 @@ func (tm *TemplateManager) GetRanktableTemplate(lister listerv1.ConfigMapLister,
 // ParsePodRanktable parses pod ranktable annotation using the parser template
 // For pod-ranktable plugin, this uses pod IP as server ID instead of annotation-based server ID
 func (tm *TemplateManager) ParsePodRanktable(parserTemplate, annotation, podIP, podName string) (*PodRanktableData, error) {
-	// Parse the template
-	tmpl, err := template.New("pod-parser").Funcs(template.FuncMap{
-		"fromJson": func(s string) (interface{}, error) {
-			var result interface{}
-			if err := json.Unmarshal([]byte(s), &result); err != nil {
-				return nil, err
-			}
-			return result, nil
-		},
-		"quote": func(s string) string {
-			return fmt.Sprintf("%q", s)
-		},
-	}).Parse(parserTemplate)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse pod parser template: %w", err)
+	return tm.podParser(parserTemplate)(annotation, podIP, podName)
+}
+
+// podParser lazily compiles once per refresh. Empty/Prepare paths keep their
+// original behavior and do not fail on a parser they never execute.
+func (tm *TemplateManager) podParser(parserTemplate string) func(annotation, podIP, podName string) (*PodRanktableData, error) {
+	var once sync.Once
+	var tmpl *template.Template
+	var compileErr error
+	return func(annotation, podIP, podName string) (*PodRanktableData, error) {
+		once.Do(func() {
+			tmpl, compileErr = template.New("pod-parser").Funcs(template.FuncMap{
+				"fromJson": func(s string) (interface{}, error) {
+					var result interface{}
+					if err := json.Unmarshal([]byte(s), &result); err != nil {
+						return nil, err
+					}
+					return result, nil
+				},
+				"quote": func(s string) string {
+					return fmt.Sprintf("%q", s)
+				},
+			}).Parse(parserTemplate)
+		})
+
+		if compileErr != nil {
+			return nil, fmt.Errorf("failed to parse pod parser template: %w", compileErr)
+		}
+
+		// Execute template with annotation data
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, annotation); err != nil {
+			return nil, fmt.Errorf("failed to execute pod parser template: %w", err)
+		}
+
+		// Parse the YAML output to PodRanktableData
+		var podData PodRanktableData
+		if err := yaml.Unmarshal(buf.Bytes(), &podData); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal pod ranktable data: %w", err)
+		}
+
+		// Override ServerId with Pod IP (key difference from ranktable plugin)
+		podData.ServerId = podIP
+
+		// Ensure PodName is set correctly
+		if podName != "" {
+			podData.PodName = podName
+		}
+
+		return &podData, nil
 	}
-
-	// Execute template with annotation data
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, annotation); err != nil {
-		return nil, fmt.Errorf("failed to execute pod parser template: %w", err)
-	}
-
-	// Parse the YAML output to PodRanktableData
-	var podData PodRanktableData
-	if err := yaml.Unmarshal(buf.Bytes(), &podData); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal pod ranktable data: %w", err)
-	}
-
-	// Override ServerId with Pod IP (key difference from ranktable plugin)
-	podData.ServerId = podIP
-
-	// Ensure PodName is set correctly
-	if podName != "" {
-		podData.PodName = podName
-	}
-
-	return &podData, nil
 }
 
 // BuildRanktableTemplateData builds the template data from pod ranktables
@@ -192,37 +206,48 @@ func (tm *TemplateManager) BuildRanktableTemplateData(status string, podRanktabl
 
 // RenderRanktable renders the final ranktable JSON using the template
 func (tm *TemplateManager) RenderRanktable(ranktableTemplate string, data RanktableTemplateData) (string, error) {
-	// Parse the template
-	tmpl, err := template.New("ranktable").Funcs(template.FuncMap{
-		"quote": func(s string) string {
-			return fmt.Sprintf("%q", s)
-		},
-		"toJson": func(v interface{}) (string, error) {
-			b, err := json.Marshal(v)
-			if err != nil {
-				return "", err
-			}
-			return string(b), nil
-		},
-	}).Parse(ranktableTemplate)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse ranktable template: %w", err)
-	}
+	return tm.ranktableRenderer(ranktableTemplate)(data)
+}
 
-	// Execute template
-	var buf bytes.Buffer
-	if err := tmpl.Execute(&buf, data); err != nil {
-		return "", fmt.Errorf("failed to execute ranktable template: %w", err)
-	}
+func (tm *TemplateManager) ranktableRenderer(source string) func(RanktableTemplateData) (string, error) {
+	var once sync.Once
+	var tmpl *template.Template
+	var compileErr error
+	return func(data RanktableTemplateData) (string, error) {
+		once.Do(func() {
+			tmpl, compileErr = template.New("ranktable").Funcs(template.FuncMap{
+				"quote": func(s string) string {
+					return fmt.Sprintf("%q", s)
+				},
+				"toJson": func(v interface{}) (string, error) {
+					b, err := json.Marshal(v)
+					if err != nil {
+						return "", err
+					}
+					return string(b), nil
+				},
+			}).Parse(source)
+		})
 
-	// Validate JSON output
-	var jsonCheck interface{}
-	if err := json.Unmarshal(buf.Bytes(), &jsonCheck); err != nil {
-		klog.Errorf("Generated ranktable is not valid JSON: %s", buf.String())
-		return "", fmt.Errorf("generated ranktable is not valid JSON: %w", err)
-	}
+		if compileErr != nil {
+			return "", fmt.Errorf("failed to parse ranktable template: %w", compileErr)
+		}
 
-	return buf.String(), nil
+		// Execute template
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, data); err != nil {
+			return "", fmt.Errorf("failed to execute ranktable template: %w", err)
+		}
+
+		// Validate JSON output
+		var jsonCheck interface{}
+		if err := json.Unmarshal(buf.Bytes(), &jsonCheck); err != nil {
+			klog.Errorf("Generated ranktable is not valid JSON: %s", buf.String())
+			return "", fmt.Errorf("generated ranktable is not valid JSON: %w", err)
+		}
+
+		return buf.String(), nil
+	}
 }
 
 // GenerateRanktableConfigMapName generates the ConfigMap name for a role/group ranktable

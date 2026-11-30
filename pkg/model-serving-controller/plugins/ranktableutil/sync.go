@@ -93,7 +93,7 @@ func Sync(ctx context.Context, req *plugins.HookRequest, scope Scope, mode Mode,
 	var uid types.UID
 	klog.V(4).InfoS("Sync ranktable", "namespace", req.ModelServing.Namespace, "scope", scope.Name, "ownerUID", req.ModelServing.UID, "mode", mode)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		cm, err := req.KubeClient.CoreV1().ConfigMaps(req.ModelServing.Namespace).Get(ctx, scope.Name, metav1.GetOptions{})
+		cm, err := plugins.ReadConfigMap(ctx, req, scope.Name, mode == Refresh && !observed)
 		if apierrors.IsNotFound(err) {
 			if mode == UpdateExisting || (observed && uid != "") {
 				return nil
@@ -135,6 +135,7 @@ func Sync(ctx context.Context, req *plugins.HookRequest, scope Scope, mode Mode,
 							return fmt.Errorf("ranktable %s still has retiring members", scope.Name)
 						}
 					}
+					plugins.RecordAPIWrite(req)
 					if err := req.KubeClient.CoreV1().ConfigMaps(cm.Namespace).Delete(ctx, cm.Name, *metav1.NewPreconditionDeleteOptions(string(cm.UID))); err != nil && !apierrors.IsNotFound(err) {
 						return err
 					}
@@ -224,6 +225,7 @@ func Sync(ctx context.Context, req *plugins.HookRequest, scope Scope, mode Mode,
 			bind(cm, anchor, scope.RoleLevel, timestamp)
 			cm.Data = map[string]string{scope.Filename: content}
 			klog.V(4).InfoS("Create active ranktable", "scope", scope.Name, "groupInstance", anchor[GroupInstance], "roleInstance", anchor[RoleInstance], "mode", mode)
+			plugins.RecordAPIWrite(req)
 			_, err = req.KubeClient.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 			return err
 		}
@@ -234,6 +236,7 @@ func Sync(ctx context.Context, req *plugins.HookRequest, scope Scope, mode Mode,
 			return layoutErr
 		}
 		klog.V(4).InfoS("Update ranktable", "scope", scope.Name, "cmUID", cm.UID, "mode", mode, "members", len(participants), "complete", complete)
+		plugins.RecordAPIWrite(req)
 		_, err = req.KubeClient.CoreV1().ConfigMaps(cm.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 		if apierrors.IsNotFound(err) {
 			return nil
@@ -271,26 +274,14 @@ func bind(cm *corev1.ConfigMap, anchor map[string]string, roleLevel bool, timest
 }
 
 func currentMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, mode Mode, cm *corev1.ConfigMap) ([]*corev1.Pod, map[string]string, bool, error) {
-	selector := labels.Set{
-		workloadv1alpha1.ModelServingNameLabelKey: req.ModelServing.Name,
-		workloadv1alpha1.GroupNameLabelKey:        req.ServingGroup,
-	}
-	if scope.RoleLevel {
-		selector[workloadv1alpha1.RoleLabelKey] = req.RoleName
-		selector[workloadv1alpha1.RoleIDKey] = req.RoleID
-	}
-	list, err := req.KubeClient.CoreV1().Pods(req.ModelServing.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.AsSelector().String()})
+	// Only identity-matched preparation can use cached membership. Creating,
+	// adopting or replacing a ConfigMap must observe members through the API.
+	allowCache := mode == Prepare && req.Pod != nil && cm != nil &&
+		cm.Annotations[identityBound] == "v1" && sameInstance(cm.Annotations, req.Pod.Annotations, scope.RoleLevel)
+	members, err := listMembers(ctx, req, scope, allowCache)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	members := make([]*corev1.Pod, 0, len(list.Items))
-	for i := range list.Items {
-		pod := &list.Items[i]
-		if utils.IsOwnedByModelServingWithUID(pod, req.ModelServing.UID) {
-			members = append(members, pod)
-		}
-	}
-	sort.Slice(members, func(i, j int) bool { return members[i].Name < members[j].Name })
 	var anchor map[string]string
 	if req.Pod != nil {
 		if !utils.IsOwnedByModelServingWithUID(req.Pod, req.ModelServing.UID) ||
@@ -300,6 +291,7 @@ func currentMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, 
 		}
 		anchor = req.Pod.Annotations
 		if mode != Prepare {
+			plugins.RecordAPIRead(req)
 			live, getErr := req.KubeClient.CoreV1().Pods(req.Pod.Namespace).Get(ctx, req.Pod.Name, metav1.GetOptions{})
 			if getErr != nil && !apierrors.IsNotFound(getErr) {
 				return nil, nil, false, getErr
@@ -340,6 +332,75 @@ func currentMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, 
 	return members, anchor, true, nil
 }
 
+// listMembers keeps informer objects read-only and applies the same namespace,
+// label and owner filters to indexed and API observations.
+func listMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, allowCache bool) ([]*corev1.Pod, error) {
+	selector := labels.Set{
+		workloadv1alpha1.ModelServingNameLabelKey: req.ModelServing.Name,
+		workloadv1alpha1.GroupNameLabelKey:        req.ServingGroup,
+	}
+	if scope.RoleLevel {
+		selector[workloadv1alpha1.RoleLabelKey] = req.RoleName
+		selector[workloadv1alpha1.RoleIDKey] = req.RoleID
+	}
+	labelSelector := selector.AsSelector()
+	var pods []*corev1.Pod
+	var err error
+	cached := allowCache && (req.GetGroupPods != nil || req.PodLister != nil)
+	if cached {
+		plugins.RecordCacheRead(req)
+		if req.GetGroupPods != nil {
+			pods, err = req.GetGroupPods()
+		} else {
+			pods, err = req.PodLister.Pods(req.ModelServing.Namespace).List(labelSelector)
+		}
+	} else {
+		plugins.RecordAPIRead(req)
+		var list *corev1.PodList
+		list, err = req.KubeClient.CoreV1().Pods(req.ModelServing.Namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector.String()})
+		if err == nil {
+			for i := range list.Items {
+				pods = append(pods, &list.Items[i])
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	plugins.RecordMembers(req, len(pods))
+	members := make([]*corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if pod.Namespace == req.ModelServing.Namespace && labelSelector.Matches(labels.Set(pod.Labels)) &&
+			utils.IsOwnedByModelServingWithUID(pod, req.ModelServing.UID) {
+			members = append(members, pod)
+		}
+	}
+	// A stale positive entry must not prevent preparation of the live instance.
+	// Empty cache membership is safe here: this path never changes CM identity.
+	if cached && req.Pod != nil && !membersMatchInstance(members, req.Pod.Annotations, scope.RoleLevel) {
+		return listMembers(ctx, req, scope, false)
+	}
+	sort.Slice(members, func(i, j int) bool { return members[i].Name < members[j].Name })
+	return members, nil
+}
+
+func membersMatchInstance(members []*corev1.Pod, anchor map[string]string, roleLevel bool) bool {
+	roles := make(map[string]string)
+	for _, pod := range members {
+		if !sameInstance(pod.Annotations, anchor, roleLevel) {
+			return false
+		}
+		if pod.DeletionTimestamp == nil {
+			roleID := utils.GetRoleID(pod)
+			if previous, found := roles[roleID]; found && previous != pod.Annotations[RoleInstance] {
+				return false
+			}
+			roles[roleID] = pod.Annotations[RoleInstance]
+		}
+	}
+	return true
+}
+
 func completeRole(ctx context.Context, req *plugins.HookRequest, pods []*corev1.Pod) (bool, error) {
 	// An entry is the anchor; a surviving worker can resolve the layout when
 	// entry is missing, but the expected-name check will still reject that gap.
@@ -363,6 +424,7 @@ func completeRole(ctx context.Context, req *plugins.HookRequest, pods []*corev1.
 		if role, ok := cache[revision]; ok {
 			return role, nil
 		}
+		plugins.RecordAPIRead(req)
 		cr, err := utils.GetControllerRevision(ctx, req.KubeClient, req.ModelServing, revision)
 		if err != nil {
 			return workloadv1alpha1.Role{}, err

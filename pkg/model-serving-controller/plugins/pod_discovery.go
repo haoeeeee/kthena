@@ -127,22 +127,20 @@ func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest
 	servingGroupName := req.ServingGroup
 	cmName := servingGroupName + ConfigMapNameSuffix
 
-	// Retry loop for updating ConfigMap to handle conflicts
+	// Retry writes against the live resourceVersion after the first attempt.
+	allowCache := true
 	return wait.PollImmediate(100*time.Millisecond, 5*time.Second, func() (bool, error) {
-		// 1. List all pods in the ServingGroup
-		pods, err := req.KubeClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: fmt.Sprintf("%s=%s", workloadv1alpha1.GroupNameLabelKey, servingGroupName),
-		})
+		pods, err := discoveryPods(ctx, req)
 		if err != nil {
-			klog.Errorf("Failed to list pods for ServingGroup %s: %v", servingGroupName, err)
 			return false, err
 		}
+		RecordMembers(req, len(pods))
 
 		// 2. Group IPs by Role
 		// Structure: { "role1": ["ip1", "ip2"], "role2": ["ip3"] }
 		roleIPs := make(map[string][]string)
 
-		for _, pod := range pods.Items {
+		for _, pod := range pods {
 			// Check if pod is ready and has an IP
 			if pod.Status.PodIP == "" {
 				continue
@@ -156,7 +154,7 @@ func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest
 				continue
 			}
 
-			roleName := utils.GetRoleName(&pod)
+			roleName := utils.GetRoleName(pod)
 			if roleName == "" {
 				continue
 			}
@@ -175,7 +173,8 @@ func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest
 		jsonString := string(jsonData)
 
 		// 3. Get or Create ConfigMap
-		cm, err := req.KubeClient.CoreV1().ConfigMaps(namespace).Get(ctx, cmName, metav1.GetOptions{})
+		cm, err := ReadConfigMap(ctx, req, cmName, allowCache)
+		allowCache = false
 		if err != nil {
 			if errors.IsNotFound(err) {
 				// Create
@@ -195,6 +194,7 @@ func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest
 						DiscoveryFileName: jsonString,
 					},
 				}
+				RecordAPIWrite(req)
 				_, err = req.KubeClient.CoreV1().ConfigMaps(namespace).Create(ctx, newCM, metav1.CreateOptions{})
 				if err != nil {
 					if errors.IsAlreadyExists(err) {
@@ -226,6 +226,7 @@ func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest
 		}
 
 		cm.Data[DiscoveryFileName] = jsonString
+		RecordAPIWrite(req)
 		_, err = req.KubeClient.CoreV1().ConfigMaps(namespace).Update(ctx, cm, metav1.UpdateOptions{})
 		if err != nil {
 			if errors.IsConflict(err) {
@@ -237,4 +238,44 @@ func (p *PodDiscoveryPlugin) syncConfigMap(ctx context.Context, req *HookRequest
 		klog.Infof("Updated discovery ConfigMap %s for ServingGroup %s", cmName, servingGroupName)
 		return true, nil
 	})
+}
+
+// discoveryPods uses the existing Group index when provided. The trigger may
+// have been live-validated ahead of the watch cache; overlay its identity only
+// for the indexed path. A direct API LIST retains its original semantics.
+func discoveryPods(ctx context.Context, req *HookRequest) ([]*corev1.Pod, error) {
+	if req.GetGroupPods != nil {
+		RecordCacheRead(req)
+		pods, err := req.GetGroupPods()
+		if err != nil {
+			return nil, err
+		}
+		result := append([]*corev1.Pod(nil), pods...)
+		if trigger := req.Pod; trigger != nil && trigger.Namespace == req.ModelServing.Namespace && trigger.Labels[workloadv1alpha1.GroupNameLabelKey] == req.ServingGroup {
+			found := false
+			for i, pod := range result {
+				if pod.Name == trigger.Name {
+					result[i] = trigger
+					found = true
+					break
+				}
+			}
+			if !found {
+				result = append(result, trigger)
+			}
+		}
+		return result, nil
+	}
+	RecordAPIRead(req)
+	list, err := req.KubeClient.CoreV1().Pods(req.ModelServing.Namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: fmt.Sprintf("%s=%s", workloadv1alpha1.GroupNameLabelKey, req.ServingGroup),
+	})
+	if err != nil {
+		return nil, err
+	}
+	pods := make([]*corev1.Pod, len(list.Items))
+	for i := range list.Items {
+		pods[i] = &list.Items[i]
+	}
+	return pods, nil
 }

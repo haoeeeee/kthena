@@ -118,12 +118,14 @@ func (p *RanktablePlugin) updateRanktableFromPods(ctx context.Context, req *plug
 }
 
 func (p *RanktablePlugin) syncRanktable(ctx context.Context, req *plugins.HookRequest, template *RanktableTemplate, mode ranktableutil.Mode) error {
+	parsePod := p.templateManager.podParser(template.PodParserTemplate)
+	renderTable := p.templateManager.ranktableRenderer(template.RanktableTemplate)
 	scope := ranktableutil.NewScope(req, template.Level == RoleLevelRanktable, template.Filename)
 	return ranktableutil.Sync(ctx, req, scope, mode, template.PodAnnotationName, func(complete bool, pods []*corev1.Pod, timestamp string) (string, error) {
 		var members []PodRanktableData
 		for _, pod := range pods {
 			annotation := pod.Annotations[template.PodAnnotationName]
-			data, err := p.templateManager.ParsePodRanktable(template.PodParserTemplate, annotation)
+			data, err := parsePod(annotation)
 			if err != nil {
 				klog.ErrorS(err, "Cannot parse ranktable member", "pod", pod.Name)
 				complete = false
@@ -138,7 +140,7 @@ func (p *RanktablePlugin) syncRanktable(ctx context.Context, req *plugins.HookRe
 		}
 		data := p.templateManager.BuildRanktableTemplateData(status, members)
 		data.Timestamp = timestamp
-		return p.templateManager.RenderRanktable(template.RanktableTemplate, data)
+		return renderTable(data)
 	})
 }
 
