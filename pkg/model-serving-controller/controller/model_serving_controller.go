@@ -1460,10 +1460,11 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 			}
 		}
 		if missing {
-			if ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate && roleCreationObserved(roleObj) {
+			created := roleCreationObserved(roleObj) || persistedRoleCreationObserved(ms, ownedPods)
+			if ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate && created {
 				return c.deleteServingGroup(ctx, ms, groupName)
 			}
-			if ms.Spec.RecoveryPolicy == workloadv1alpha1.RoleRecreate && roleCreationObserved(roleObj) {
+			if ms.Spec.RecoveryPolicy == workloadv1alpha1.RoleRecreate && created {
 				klog.V(2).Infof("manageRoleReplicasPerGroup: initialized role %s/%s in ServingGroup %s is missing pods (%d/%d), deleting role for RoleRecreate recovery", targetRole.Name, roleObj.Name, groupName, len(ownedPods), expectedPods)
 				if groupStatus := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), groupName); groupStatus == datastore.ServingGroupRunning {
 					if err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupCreating); err != nil {
@@ -1480,7 +1481,14 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 			if err := c.CreatePodsByRole(ctx, *roleToApply.DeepCopy(), ms, roleIndex, servingGroupOrdinal, revisionToUse, hashToUse, inheritedSurgeScope(ownedPods)); err != nil {
 				return fmt.Errorf("restore Role %s/%s: %w", groupName, roleObj.Name, err)
 			}
-		} else if roleObj.Status == datastore.RoleCreating {
+		} else {
+			// Backfill or retry markers even for a complete Role that is not Ready yet.
+			if roleCompletionEnabled(ms) && !persistedRoleCreationObserved(ms, ownedPods) &&
+				c.validateRoleCreation(ctx, ms, groupName, targetRole.Name, roleObj.Name, ownedPods) == nil {
+				c.persistRoleCompletion(ctx, ms, ownedPods)
+			}
+		}
+		if !missing && roleObj.Status == datastore.RoleCreating {
 			// Retry readiness after a transient history lookup failure, even
 			// if no further Pod events arrive after the history is restored.
 			for _, pod := range pods {
