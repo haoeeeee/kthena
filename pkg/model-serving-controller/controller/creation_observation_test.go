@@ -134,12 +134,18 @@ func TestConfirmCreatedRoleValidatesLiveScope(t *testing.T) {
 			require.Equal(t, complete, roles[0].Initialized)
 			require.Equal(t, datastore.RoleCreating, roles[0].Status)
 			require.True(t, ctx.Value(rolloutPodSnapshotKey{}).(*rolloutPodSnapshot).dirty)
-			lists := 0
+			lists, patches := 0, 0
 			for _, action := range kube.Actions() {
 				if action.GetResource().Resource != "pods" {
 					continue
 				}
-				require.Equal(t, "list", action.GetVerb(), "completion must not GET or mutate Pods")
+				if action.Matches("patch", "pods") {
+					require.True(t, complete, "only a complete Role may receive persisted completion markers")
+					require.Contains(t, []string{pods[0].Name, pods[1].Name}, action.(kubetesting.PatchAction).GetName())
+					patches++
+					continue
+				}
+				require.Equal(t, "list", action.GetVerb(), "completion must not GET, delete, or update Pods")
 				selector := action.(kubetesting.ListAction).GetListRestrictions().Labels
 				id, exact := selector.RequiresExactMatch(api.RoleIDKey)
 				require.True(t, exact)
@@ -147,6 +153,11 @@ func TestConfirmCreatedRoleValidatesLiveScope(t *testing.T) {
 				lists++
 			}
 			require.Equal(t, 1, lists)
+			wantPatches := 0
+			if complete {
+				wantPatches = 2
+			}
+			require.Equal(t, wantPatches, patches)
 		})
 	}
 }

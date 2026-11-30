@@ -226,6 +226,7 @@ func (c *ModelServingController) deletePlannedPods(ctx context.Context, ms *api.
 // delayed normal-deletion callbacks and allows a new process to finish these
 // same Pod identities without retaining a separate transaction object.
 func (c *ModelServingController) markPodDeletionPlan(ctx context.Context, ms *api.ModelServing, plan *podDeletionPlan) error {
+	current := make([]*corev1.Pod, 0, len(plan.Pods))
 	for i := range plan.Pods {
 		original := &plan.Pods[i]
 		pod, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, original.Name, metav1.GetOptions{})
@@ -238,6 +239,21 @@ func (c *ModelServingController) markPodDeletionPlan(ctx context.Context, ms *ap
 		if pod.UID != original.UID || !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
 			continue
 		}
+		// Clear completion on every selected UID before writing any deletion-scope.
+		// A restarted controller may restore only the partially written plan.
+		if pod.Annotations[roleCreationCompleteAnnotation] != "" {
+			invalidateRolloutPodSnapshot(ctx)
+			pod, err = c.patchRoleCompletion(ctx, pod, nil)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		current = append(current, pod)
+	}
+	for _, pod := range current {
 		if pod.Annotations[deletionScopeAnnotation] == plan.Key.Scope || pod.Annotations[deletionScopeAnnotation] == deleteGroupScope {
 			continue
 		}

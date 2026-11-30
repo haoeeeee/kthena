@@ -51,9 +51,9 @@ func memberTestFixture(t *testing.T, policy api.RecoveryPolicy) (*ModelServingCo
 	for _, role := range ms.Spec.Template.Roles {
 		id := role.Name + "-0"
 		for ordinal := 0; ordinal <= int(role.WorkerReplicas); ordinal++ {
-			pod := utils.GenerateEntryPod(role, ms, group, id, revision, utils.CalRoleTemplateHash(role))
+			pod := utils.GenerateEntryPod(*role.DeepCopy(), ms, group, id, revision, utils.CalRoleTemplateHash(role))
 			if ordinal > 0 {
-				pod = utils.GenerateWorkerPod(role, ms, group, id, ordinal, revision, utils.CalRoleTemplateHash(role))
+				pod = utils.GenerateWorkerPod(*role.DeepCopy(), ms, group, id, ordinal, revision, utils.CalRoleTemplateHash(role))
 			}
 			pod.UID, pod.ResourceVersion = types.UID(pod.Name+"-uid"), "10"
 			setInstanceAnnotations(pod, map[string]string{groupInstanceAnnotation: "group-original", roleInstanceAnnotation: role.Name + "-original"})

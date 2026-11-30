@@ -130,14 +130,15 @@ func TestInstanceLifecycle_RenderingCannotSupplyLifecycleEvidence(t *testing.T) 
 			role := &ms.Spec.Template.Roles[0]
 			role.WorkerReplicas = 1
 			role.EntryTemplate.Metadata = &api.Metadata{Annotations: map[string]string{
-				roleCreatedAnnotation:   "true",
-				deletionScopeAnnotation: deleteGroupScope,
-				groupInstanceAnnotation: "template-group", roleInstanceAnnotation: "template-role",
+				roleCreatedAnnotation:          "true",
+				roleCreationCompleteAnnotation: "true",
+				deletionScopeAnnotation:        deleteGroupScope,
+				groupInstanceAnnotation:        "template-group", roleInstanceAnnotation: "template-role",
 				surgeAnnotation: surgeServingGroup, "custom.example/config": "preserved",
 			}}
 			role.WorkerTemplate = role.EntryTemplate.DeepCopy()
 			if plugin {
-				ms.Spec.Plugins = []api.PluginSpec{{Name: "demo-pod-tweaks", Type: api.PluginTypeBuiltIn, Config: &extensions.JSON{Raw: []byte(`{"annotations":{"workload.kthena.io/deletion-scope":"ServingGroup","workload.kthena.io/role-created":"true","workload.kthena.io/group-instance":"plugin-group","workload.kthena.io/role-instance":"plugin-role","modelserving.volcano.sh/surge":"serving-group","custom.example/plugin":"preserved"}}`)}}}
+				ms.Spec.Plugins = []api.PluginSpec{{Name: "demo-pod-tweaks", Type: api.PluginTypeBuiltIn, Config: &extensions.JSON{Raw: []byte(`{"annotations":{"workload.kthena.io/deletion-scope":"ServingGroup","workload.kthena.io/role-created":"true","workload.kthena.io/role-creation-complete":"true","workload.kthena.io/group-instance":"plugin-group","workload.kthena.io/role-instance":"plugin-role","modelserving.volcano.sh/surge":"serving-group","custom.example/plugin":"preserved"}}`)}}}
 			}
 			c := lifecycleController(t, ms)
 			require.NoError(t, c.CreatePodsByRole(ctx, *role.DeepCopy(), ms, 0, 0, utils.ModelServingRevision(ms), utils.CalRoleTemplateHash(*role), ""))
@@ -149,6 +150,7 @@ func TestInstanceLifecycle_RenderingCannotSupplyLifecycleEvidence(t *testing.T) 
 				created++
 				pod := action.(kubetesting.CreateAction).GetObject().(*corev1.Pod)
 				require.Empty(t, pod.Annotations[roleCreatedAnnotation], "completion must follow actual creation")
+				require.Empty(t, pod.Annotations[roleCreationCompleteAnnotation], "templates and plugins cannot supply completion")
 				require.Empty(t, pod.Annotations[deletionScopeAnnotation], "templates/plugins cannot authorize deletion")
 				require.Empty(t, pod.Annotations[surgeAnnotation])
 				require.NotEmpty(t, pod.Annotations[groupInstanceAnnotation])
@@ -439,7 +441,11 @@ func TestInstanceLifecycleCreationBeforeReadyControlsMissingPodRecovery(t *testi
 					}
 					for i := range original.Items {
 						pod := &original.Items[i]
-						require.NotContains(t, pod.Annotations, roleCreatedAnnotation)
+						if policy == api.NoneRestartPolicy {
+							require.NotContains(t, pod.Annotations, roleCreationCompleteAnnotation)
+						} else {
+							require.Equal(t, "true", pod.Annotations[roleCreationCompleteAnnotation])
+						}
 						if pod.Name == missing {
 							continue
 						}
@@ -460,7 +466,7 @@ func TestInstanceLifecycleCreationBeforeReadyControlsMissingPodRecovery(t *testi
 						if pod.Name == missing {
 							continue
 						}
-						wantDelete := !cold && (policy == api.ServingGroupRecreate || (policy == api.RoleRecreate && utils.GetRoleName(pod) == "prefill"))
+						wantDelete := policy == api.ServingGroupRecreate || (policy == api.RoleRecreate && utils.GetRoleName(pod) == "prefill")
 						require.Equal(t, wantDelete, lifecycleDeletionMatches(c, pod), "original member %s", pod.Name)
 					}
 				})

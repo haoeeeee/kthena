@@ -25,6 +25,7 @@ import (
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kubefake "k8s.io/client-go/kubernetes/fake"
@@ -37,6 +38,7 @@ func TestCreatedRoleFactsRequireCompleteLayout(t *testing.T) {
 			ctx := context.Background()
 			ms := lifecycleMS("created", 1, 1, 0)
 			ms.ResourceVersion = "1"
+			ms.Spec.RecoveryPolicy = api.RoleRecreate
 			ms.Spec.Template.Roles[0].WorkerReplicas = 1
 			ms.Spec.Template.Roles[0].WorkerTemplate = ms.Spec.Template.Roles[0].EntryTemplate.DeepCopy()
 			c := lifecycleController(t, ms)
@@ -82,15 +84,43 @@ func TestCreatedRoleFactsRequireCompleteLayout(t *testing.T) {
 			require.Len(t, roles, 1)
 			require.Equal(t, complete, roles[0].Initialized, "only a complete layout grants process-local recovery evidence")
 			require.Equal(t, datastore.RoleCreating, roles[0].Status, "completion does not imply Ready")
-			for _, action := range kube.Actions() {
-				require.False(t, action.Matches("patch", "pods") || action.Matches("update", "pods"), "creation observation must not write Pods")
-			}
+
 			current, err := kube.CoreV1().Pods(ms.Namespace).Get(ctx, entry.Name, metav1.GetOptions{})
 			require.NoError(t, err)
-			require.Equal(t, entry, current, "observing completion must not mutate the Pod")
+			if state == "complete-notready" {
+				require.Equal(t, "true", current.Annotations[roleCreationCompleteAnnotation])
+				kube.ClearActions()
+				require.NoError(t, c.markRoleCreated(ctx, ms, "created-0", "prefill", "prefill-0"))
+				for _, action := range kube.Actions() {
+					require.False(t, action.Matches("patch", "pods"), "already marked Pods should not be written again")
+				}
+			} else {
+				require.Empty(t, current.Annotations[roleCreationCompleteAnnotation])
+			}
+
 			cms, err := kube.CoreV1().ConfigMaps(ms.Namespace).List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
 			require.Empty(t, cms.Items)
 		})
 	}
+}
+
+func TestRoleCompletionRequiresAllSurvivorsAndNewAnnotation(t *testing.T) {
+	c, ms, pods := memberTestFixture(t, api.RoleRecreate)
+	ctx := context.Background()
+	require.NoError(t, c.markRoleCreated(ctx, ms, ms.Name+"-0", "prefill", "prefill-0"))
+	kube := c.kubeClientSet.CoreV1().Pods(ms.Namespace)
+	entry, err := kube.Get(ctx, pods[0].Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	worker, err := kube.Get(ctx, pods[1].Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	survivors := []*corev1.Pod{entry, worker}
+	require.True(t, persistedRoleCreationObserved(ms, survivors))
+	delete(worker.Annotations, roleCreationCompleteAnnotation)
+	worker.Annotations[roleCreatedAnnotation] = "true"
+	require.False(t, persistedRoleCreationObserved(ms, survivors))
+	require.False(t, persistedRoleCreationObserved(ms, survivors[1:]))
+	worker.Annotations[roleCreationCompleteAnnotation] = "true"
+	worker.Annotations[roleInstanceAnnotation] = "another-instance"
+	require.False(t, persistedRoleCreationObserved(ms, survivors))
 }

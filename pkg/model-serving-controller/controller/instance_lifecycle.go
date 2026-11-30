@@ -34,10 +34,11 @@ import (
 )
 
 const (
-	groupInstanceAnnotation = "workload.kthena.io/group-instance"
-	roleInstanceAnnotation  = "workload.kthena.io/role-instance"
-	roleCreatedAnnotation   = "workload.kthena.io/role-created"
-	deletionScopeAnnotation = "workload.kthena.io/deletion-scope"
+	groupInstanceAnnotation        = "workload.kthena.io/group-instance"
+	roleInstanceAnnotation         = "workload.kthena.io/role-instance"
+	roleCreatedAnnotation          = "workload.kthena.io/role-created"
+	roleCreationCompleteAnnotation = "workload.kthena.io/role-creation-complete"
+	deletionScopeAnnotation        = "workload.kthena.io/deletion-scope"
 )
 
 // Informer callbacks and workqueue reconciles both change lifecycle state. The
@@ -201,15 +202,15 @@ func setInstanceAnnotations(pod *corev1.Pod, instance map[string]string) {
 		pod.Annotations[key] = value
 	}
 	// Do not propagate the retired completion marker from templates/plugins.
-	// Completion evidence exists only in this controller process.
+	// Completion evidence is assigned only after the live Role is complete.
 	delete(pod.Annotations, roleCreatedAnnotation)
+	delete(pod.Annotations, roleCreationCompleteAnnotation)
 	delete(pod.Annotations, deletionScopeAnnotation)
 	delete(pod.Annotations, creationTokenAnnotation)
 }
 
 // Record that all members were created, independently of whether they are
-// Ready. Only this process's observation grants missing-member recovery scope;
-// a fresh controller completes an unfinished layout without replaying deletions.
+// Ready. The marker preserves this observation across controller restarts.
 func (c *ModelServingController) markRoleCreated(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string) error {
 	if ms.ResourceVersion == "" {
 		return nil
@@ -251,11 +252,14 @@ func (c *ModelServingController) markRoleCreatedFromPods(ctx context.Context, ms
 	// before recording completion; later AddRole calls preserve this evidence.
 	key := utils.GetNamespaceName(ms)
 	c.store.AddRole(key, group, role, instance, utils.ObjectRevision(pods[0]), utils.ObjectRoleTemplateHash(pods[0]))
-	return c.store.MarkRoleInitialized(key, group, role, instance)
+	if err := c.store.MarkRoleInitialized(key, group, role, instance); err != nil {
+		return err
+	}
+	c.persistRoleCompletion(ctx, ms, pods)
+	return nil
 }
 
-// Only completion observed in this process can broaden an absence into
-// recovery. Surviving Pod annotations do not replay an offline deletion.
+// Process-local evidence still covers losses observed by this controller.
 func roleCreationObserved(role datastore.Role) bool {
 	return role.Initialized || role.Status == datastore.RoleRunning
 }
