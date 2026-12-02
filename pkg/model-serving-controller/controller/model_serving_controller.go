@@ -59,6 +59,7 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/pod-ranktable"
 	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktable"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktableutil"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/podgroupmanager"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
@@ -391,7 +392,7 @@ func (c *ModelServingController) syncPodObservation(newObj interface{}) {
 	if pod == nil {
 		return
 	}
-	if err := c.applyPodObservationLocked(pod, true); err != nil {
+	if err := c.applyPodObservationLocked(context.Background(), pod, true); err != nil {
 		klog.ErrorS(err, "Observe Pod", "pod", klog.KObj(pod))
 		c.enqueueModelServingByChildResourceAfter(pod, enqueueAfter)
 	}
@@ -399,7 +400,7 @@ func (c *ModelServingController) syncPodObservation(newObj interface{}) {
 
 // The caller holds lifecycle; a worker prepass need not enqueue itself again
 // when its later reconcile phases will already see these state changes.
-func (c *ModelServingController) applyPodObservationLocked(newPod *corev1.Pod, requeue bool) error {
+func (c *ModelServingController) applyPodObservationLocked(ctx context.Context, newPod *corev1.Pod, requeue bool) error {
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
 
 	ms, servingGroupName, err := c.getModelServingByChildResource(newPod)
@@ -443,7 +444,7 @@ func (c *ModelServingController) applyPodObservationLocked(newPod *corev1.Pod, r
 	}
 
 	if newPod.Status.Phase == corev1.PodRunning {
-		if err = c.handleRunningPod(ms, servingGroupName, newPod); err != nil {
+		if err = c.handleRunningPod(ctx, ms, servingGroupName, newPod); err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
 	}
@@ -452,7 +453,7 @@ func (c *ModelServingController) applyPodObservationLocked(newPod *corev1.Pod, r
 	case utils.IsPodRunningAndReady(newPod):
 		klog.V(4).Infof("handleReadyPod: %s/%s", newPod.Namespace, newPod.Name)
 		// The pod is available, that is, the state is running, and the container is ready
-		err = c.handleObservedReadyPodWithEnqueue(ms, servingGroupName, newPod, requeue)
+		err = c.handleObservedReadyPodWithEnqueue(ctx, ms, servingGroupName, newPod, requeue)
 		if err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
@@ -665,6 +666,7 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	// Failed observations and plugin output remain retryable without stopping
 	// unrelated input consumption. Even a failed old deletion plan must not
 	// starve another scope's DELETE or Ready observation.
+	ctx = ranktableutil.WithRefreshReuse(ctx)
 	inputErr := c.processPodInputs(ctx, ms)
 	defer func() { syncErr = errors.Join(syncErr, inputErr) }()
 	if restoreErr != nil {
@@ -1506,6 +1508,7 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 			if err := chain.OnRoleSync(ctx, &plugins.HookRequest{
 				ModelServing:    ms,
 				ServingGroup:    groupName,
+				GetGroupPods:    c.pluginGroupPods(ms.Namespace, groupName),
 				RoleName:        targetRole.Name,
 				RoleID:          roleObj.Name,
 				RoleIndex:       roleIndex,
@@ -2072,7 +2075,7 @@ func selectOutdatedRolesToDelete(roleName string, outdatedRoles []datastore.Role
 	return rolesToDelete
 }
 
-func (c *ModelServingController) handleRunningPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
+func (c *ModelServingController) handleRunningPod(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
 	chain, err := c.buildPluginChain(ms)
 	if err != nil {
 		return fmt.Errorf("build plugin chain: %w", err)
@@ -2080,9 +2083,10 @@ func (c *ModelServingController) handleRunningPod(ms *workloadv1alpha1.ModelServ
 	if chain == nil {
 		return nil
 	}
-	return chain.OnPodRunning(context.Background(), &plugins.HookRequest{
+	return chain.OnPodRunning(ctx, &plugins.HookRequest{
 		ModelServing:    ms,
 		ServingGroup:    servingGroupName,
+		GetGroupPods:    c.pluginGroupPods(ms.Namespace, servingGroupName),
 		RoleName:        utils.GetRoleName(pod),
 		RoleID:          utils.GetRoleID(pod),
 		IsEntry:         pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
@@ -2103,10 +2107,10 @@ func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServin
 // Reuse that observation instead of issuing a second identical GET for every
 // Ready event, including every Pod replayed during controller initialization.
 func (c *ModelServingController) handleObservedReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
-	return c.handleObservedReadyPodWithEnqueue(ms, servingGroupName, newPod, true)
+	return c.handleObservedReadyPodWithEnqueue(context.Background(), ms, servingGroupName, newPod, true)
 }
 
-func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod, requeue bool) error {
+func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod, requeue bool) error {
 	if newPod == nil || newPod.DeletionTimestamp != nil || !utils.IsPodRunningAndReady(newPod) ||
 		c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting ||
 		c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, utils.GetRoleName(newPod), utils.GetRoleID(newPod)) == datastore.RoleDeleting {
@@ -2118,7 +2122,7 @@ func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv
 	}
 	if chain != nil {
 		recordDiscovery := c.recordPodDiscovery(ms, newPod)
-		if err := chain.OnPodReady(context.Background(), &plugins.HookRequest{
+		if err := chain.OnPodReady(ctx, &plugins.HookRequest{
 			ModelServing:    ms,
 			ServingGroup:    servingGroupName,
 			GetGroupPods:    c.pluginGroupPods(ms.Namespace, servingGroupName),
@@ -2147,12 +2151,18 @@ func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv
 
 	// Check and update role status to Running when all pods in the role are ready
 	roleBecameRunning := false
-	roleReady, err := c.checkRoleReady(ms, servingGroupName, roleName, roleID)
+	rolePods, err := c.podsForRoleObservation(ctx, ms, servingGroupName, roleName, roleID)
+	roleReady := false
+	if err == nil {
+		roleReady, err = c.checkRoleReadyFromPods(ctx, ms, servingGroupName, roleName, roleID, rolePods)
+	}
 	if err != nil {
 		klog.Warningf("failed to check role %s/%s readiness, skipping role status update: %v", roleName, roleID, err)
 	} else if roleReady {
-		if err := c.markRoleCreated(context.Background(), ms, servingGroupName, roleName, roleID); err != nil {
-			return err
+		if ms.ResourceVersion != "" {
+			if err := c.markRoleCreatedFromPods(ctx, ms, servingGroupName, roleName, roleID, rolePods); err != nil {
+				return err
+			}
 		}
 		currentRoleStatus := c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID)
 		if currentRoleStatus != datastore.RoleRunning && currentRoleStatus != datastore.RoleDeleting {
@@ -2487,6 +2497,12 @@ func (c *ModelServingController) checkRoleReadyWithContext(ctx context.Context, 
 	if err != nil {
 		return false, fmt.Errorf("failed to get pods for role %s/%s: %v", roleName, roleID, err)
 	}
+	return c.checkRoleReadyFromPods(ctx, ms, servingGroupName, roleName, roleID, pods)
+}
+
+// checkRoleReadyFromPods lets a Ready observation reuse its member read when
+// recording creation. Rollout still obtains its own complete API snapshot.
+func (c *ModelServingController) checkRoleReadyFromPods(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string, pods []*corev1.Pod) (bool, error) {
 	if len(pods) == 0 {
 		return false, nil
 	}

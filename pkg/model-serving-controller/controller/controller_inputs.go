@@ -155,7 +155,7 @@ func (c *ModelServingController) processPodInputs(ctx context.Context, ms *api.M
 	for id := range dirty {
 		pod, err := c.readPodInput(ctx, ms, id)
 		if err == nil && pod != nil {
-			err = c.applyPodObservationLocked(pod, false)
+			err = c.applyPodObservationLocked(ctx, pod, false)
 		}
 		if err != nil {
 			c.inputs.mu.Lock()

@@ -270,31 +270,21 @@ func TestPrepareInformerErrorIsRetryable(t *testing.T) {
 	noWrites(t, f.client)
 }
 
-func TestRefreshAndDeletionKeepLiveMemberReads(t *testing.T) {
-	for _, mode := range []Mode{Refresh, UpdateExisting} {
-		t.Run(fmt.Sprint(mode), func(t *testing.T) {
-			ctx := context.Background()
-			f := newFixture(t, 1, 0, 1)
-			f.seed(t)
-			f.req.GetGroupPods = func() ([]*corev1.Pod, error) {
-				t.Fatal("refresh/deletion must not use cached Pod membership")
-				return nil, nil
-			}
-			worker := f.pods[1].DeepCopy()
-			if mode == Refresh {
-				worker.Status.Phase = corev1.PodPending
-				_, err := f.client.CoreV1().Pods(worker.Namespace).Update(ctx, worker, metav1.UpdateOptions{})
-				require.NoError(t, err)
-			} else {
-				f.req.Pod = worker
-				require.NoError(t, f.client.CoreV1().Pods(worker.Namespace).Delete(ctx, worker.Name, metav1.DeleteOptions{}))
-			}
-			f.client.ClearActions()
-			f.sync(t, mode)
-			requirePrepareReads(t, f, 1, 1)
-			require.False(t, completeCM(t, f.cm(t)))
-		})
+func TestDeletionKeepsLiveMemberReads(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t, 1, 0, 1)
+	f.seed(t)
+	f.req.GetGroupPods = func() ([]*corev1.Pod, error) {
+		t.Fatal("deletion must not use cached Pod membership")
+		return nil, nil
 	}
+	worker := f.pods[1].DeepCopy()
+	f.req.Pod = worker
+	require.NoError(t, f.client.CoreV1().Pods(worker.Namespace).Delete(ctx, worker.Name, metav1.DeleteOptions{}))
+	f.client.ClearActions()
+	f.sync(t, UpdateExisting)
+	requirePrepareReads(t, f, 1, 1)
+	require.False(t, completeCM(t, f.cm(t)))
 }
 
 func TestCachedRefreshDoesNotFollowSameNameReplacement(t *testing.T) {

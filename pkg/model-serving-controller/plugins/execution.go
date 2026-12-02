@@ -30,6 +30,7 @@ import (
 // no owner-labelled global series, so a large batch does not grow metric labels.
 type ExecutionStats struct {
 	APIReads, APIWrites, CacheReads, Members int
+	OutputReuses                             int
 }
 
 // RecordAPIRead counts an instrumented built-in API read, including retries.
@@ -72,7 +73,7 @@ func runHook(ctx context.Context, req *HookRequest, name, hook string, call func
 	err := call(ctx, req)
 	klog.V(4).InfoS("Plugin hook completed", "plugin", name, "hook", hook,
 		"duration", time.Since(start), "apiReads", stats.APIReads, "apiWrites", stats.APIWrites,
-		"cacheReads", stats.CacheReads, "members", stats.Members,
+		"cacheReads", stats.CacheReads, "members", stats.Members, "outputReuses", stats.OutputReuses,
 		"modelServing", klog.KObj(req.ModelServing), "group", req.ServingGroup, "roleID", req.RoleID, "error", err)
 	return err
 }

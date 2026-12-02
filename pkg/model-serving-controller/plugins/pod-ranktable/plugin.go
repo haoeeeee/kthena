@@ -121,6 +121,7 @@ func (p *PodRanktablePlugin) syncRanktable(ctx context.Context, req *plugins.Hoo
 	parsePod := p.templateManager.podParser(template.PodParserTemplate)
 	renderTable := p.templateManager.ranktableRenderer(template.RanktableTemplate)
 	scope := ranktableutil.NewScope(req, template.Level == RoleLevelRanktable, template.Filename)
+	scope.RenderKey = fmt.Sprintf("%q:%q:%q", PluginName, template.PodParserTemplate, template.RanktableTemplate)
 	return ranktableutil.Sync(ctx, req, scope, mode, template.PodAnnotationName, func(complete bool, pods []*corev1.Pod, timestamp string) (string, error) {
 		var members []PodRanktableData
 		for _, pod := range pods {
