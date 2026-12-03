@@ -247,6 +247,56 @@ func TestValidatePodTemplatesAggregatesRoles(t *testing.T) {
 	assert.Equal(t, "spec.template.roles[1].workerTemplate.spec.hostAliases[0].ip", errs[1].Field)
 }
 
+func TestPrivilegedPodTemplateAdmission(t *testing.T) {
+	for _, target := range []string{"entryTemplate", "workerTemplate"} {
+		for _, kind := range []string{"containers", "initContainers"} {
+			for _, tc := range []struct {
+				name      string
+				security  *corev1.SecurityContext
+				wantField string
+			}{
+				{name: "omitted"},
+				{name: "false", security: &corev1.SecurityContext{Privileged: ptr.To(false)}},
+				{name: "true", security: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+				{name: "true with escalation", security: &corev1.SecurityContext{Privileged: ptr.To(true), AllowPrivilegeEscalation: ptr.To(true)}},
+				{name: "conflicting escalation", security: &corev1.SecurityContext{Privileged: ptr.To(true), AllowPrivilegeEscalation: ptr.To(false)}, wantField: "securityContext"},
+				{name: "invalid user", security: &corev1.SecurityContext{Privileged: ptr.To(true), RunAsUser: ptr.To[int64](-1)}, wantField: "securityContext.runAsUser"},
+			} {
+				t.Run(target+"/"+kind+"/"+tc.name, func(t *testing.T) {
+					ms := modelServingWithValidPodTemplate()
+					role := &ms.Spec.Template.Roles[0]
+					template := &role.EntryTemplate
+					if target == "workerTemplate" {
+						role.WorkerTemplate = role.EntryTemplate.DeepCopy()
+						template = role.WorkerTemplate
+					}
+					if kind == "containers" {
+						template.Spec.Containers[0].SecurityContext = tc.security.DeepCopy()
+					} else {
+						template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "busybox:1.36", SecurityContext: tc.security.DeepCopy()}}
+					}
+					before := ms.DeepCopy()
+					errs := validatePodTemplates(ms)
+					require.Equal(t, before, ms, "validation must preserve the submitted privileged value")
+					want := ""
+					if tc.wantField == "" {
+						require.Empty(t, errs)
+					} else {
+						want = "spec.template.roles[0]." + target + ".spec." + kind + "[0]." + tc.wantField
+						require.NotEmpty(t, errs)
+						require.Contains(t, errs.ToAggregate().Error(), want)
+					}
+					admitContract(t, nil, ms, want)
+					// An existing privileged template must also permit scaling.
+					updated := ms.DeepCopy()
+					updated.Spec.Replicas = ptr.To[int32](2)
+					admitContract(t, ms, updated, want)
+				})
+			}
+		}
+	}
+}
+
 func modelServingWithValidPodTemplate() *workloadv1alpha1.ModelServing {
 	return &workloadv1alpha1.ModelServing{
 		ObjectMeta: metav1.ObjectMeta{Name: "test"},

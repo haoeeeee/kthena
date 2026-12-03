@@ -25,9 +25,17 @@ import (
 	core "k8s.io/kubernetes/pkg/apis/core"
 	coreconversion "k8s.io/kubernetes/pkg/apis/core/v1"
 	corevalidation "k8s.io/kubernetes/pkg/apis/core/validation"
+	"k8s.io/kubernetes/pkg/capabilities"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 )
+
+func init() {
+	// Native validation reads a process-wide capability, defaulting to false.
+	// Initialize it before serving requests: Kthena validates template fields,
+	// while the API server decides whether actual Pods may run privileged.
+	capabilities.Initialize(capabilities.Capabilities{AllowPrivileged: true})
+}
 
 func validatePodTemplates(ms *workloadv1alpha1.ModelServing) field.ErrorList {
 	var allErrs field.ErrorList
