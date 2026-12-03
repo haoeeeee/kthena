@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	appslisters "k8s.io/client-go/listers/apps/v1"
 	"k8s.io/utils/ptr"
 )
 
@@ -435,6 +436,9 @@ func TestSemanticComparisonCacheSeparatesDesiredTemplatesAndRetriesHistory(t *te
 	ms := old.DeepCopy()
 	ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "new:v2"
 	c := newRevisionTestController(t, ms)
+	// Keep the informer empty to exercise API fallback and per-reconcile reuse.
+	// Cache-hit reads are covered separately by the informer tests.
+	c.controllerRevisionLister = appslisters.NewControllerRevisionLister(c.controllerRevisionsInformer.GetIndexer())
 	_, err := utils.CreateControllerRevision(context.Background(), c.kubeClientSet, revisiontest.ControllerRevisions(c.kubeClientSet), ms, "old", old.Spec.Template.Roles)
 	require.NoError(t, err)
 	group := datastore.ServingGroup{Name: "semantic-cache-0", Revision: "old"}

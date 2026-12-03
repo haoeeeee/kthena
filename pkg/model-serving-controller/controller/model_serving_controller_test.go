@@ -233,7 +233,12 @@ type fakePodGroupManager struct {
 	hasCRD             bool
 }
 
-func (f *fakePodGroupManager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string) (error, time.Duration) {
+func (f *fakePodGroupManager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string, beforeWrite func() error) (error, time.Duration) {
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return err, 0
+		}
+	}
 	if f.createOrUpdateFunc != nil {
 		return f.createOrUpdateFunc(ctx, ms, pgName)
 	}

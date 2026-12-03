@@ -222,15 +222,20 @@ func (c *ModelServingController) markRoleCreated(ctx context.Context, ms *worklo
 	return c.markRoleCreatedFromPods(ctx, ms, group, role, instance, pods)
 }
 
-// confirmCreatedRole reads only the replica just submitted. Other callers of
-// markRoleCreated retain their existing rollout-observation semantics.
+// confirmCreatedRole prefers a complete cache view matching the API-observed
+// members just submitted. An unusable cache falls back to a scoped API read.
+// Other callers retain their existing rollout-observation semantics.
 func (c *ModelServingController) confirmCreatedRole(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string, expected map[string]string) error {
 	if ms.ResourceVersion == "" {
 		return nil
 	}
-	pods, err := c.listRolePods(ctx, ms, group, role, instance)
-	if err != nil {
-		return err
+	pods := c.cachedPodsForCreatedRole(ctx, ms, group, role, instance, expected)
+	if pods == nil {
+		var err error
+		pods, err = c.listRolePods(ctx, ms, group, role, instance)
+		if err != nil {
+			return err
+		}
 	}
 	if len(pods) > 0 && (pods[0].Annotations[groupInstanceAnnotation] != expected[groupInstanceAnnotation] ||
 		pods[0].Annotations[roleInstanceAnnotation] != expected[roleInstanceAnnotation]) {
@@ -239,8 +244,9 @@ func (c *ModelServingController) confirmCreatedRole(ctx context.Context, ms *wor
 	return c.markRoleCreatedFromPods(ctx, ms, group, role, instance, pods)
 }
 
-// pods must come from a server observation, not submitted templates or informer
-// notifications: Initialized is evidence used by missing-member recovery.
+// Callers supply an API observation, or a complete cache view matching the
+// API-observed members of the create path. Submitted templates alone cannot
+// establish Initialized, which is evidence used by missing-member recovery.
 func (c *ModelServingController) markRoleCreatedFromPods(ctx context.Context, ms *workloadv1alpha1.ModelServing, group, role, instance string, pods []*corev1.Pod) error {
 	if len(pods) == 0 {
 		return fmt.Errorf("cannot record creation of absent Role %s/%s", group, instance)

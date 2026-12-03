@@ -243,7 +243,9 @@ func (m *Manager) stopPodGroupInformer() {
 // CreateOrUpdatePodGroup creates a PodGroup for the given ServingGroup if it doesn't exist,
 // or updates it if it does.
 // Returns an error and a requeue duration if there is an error.
-func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string) (error, time.Duration) {
+// beforeWrite runs immediately before each API write, including conflict retries.
+// A disabled or unchanged PodGroup does not need a live ModelServing read.
+func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string, beforeWrite func() error) (error, time.Duration) {
 	if err := m.validateTopologyAffinityCapabilities(ms); err != nil {
 		return err, 0
 	}
@@ -260,14 +262,14 @@ func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alph
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("failed to get PodGroup %s: %v", pgName, err), 0
 		}
-		return m.createPodGroup(ctx, ms, pgName), 0
+		return m.createPodGroup(ctx, ms, pgName, beforeWrite), 0
 	}
 
 	if !utils.IsOwnedByModelServingWithUID(podGroup, ms.UID) {
 		return fmt.Errorf("PodGroup %s is not owned by ModelServing %s", pgName, ms.Name), enqueueAfter
 	}
 
-	return m.updatePodGroupIfNeeded(ctx, podGroup, ms), 0
+	return m.updatePodGroupIfNeeded(ctx, podGroup, ms, beforeWrite), 0
 }
 
 // shouldCreatePodGroup checks whether Volcano PodGroup scheduling is enabled for the ModelServing.
@@ -293,7 +295,7 @@ func extractQueueName(ms *workloadv1alpha1.ModelServing) string {
 }
 
 // createPodGroup creates a PodGroup for group-level gang scheduling
-func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string) error {
+func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, podGroupName string, beforeWrite func() error) error {
 	// Calculate total pods and resources for this ServingGroup
 	// minMember: total pods across all roles
 	// minRoleMember: map of roleName to number of pods in that role
@@ -331,6 +333,11 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 		podGroup = appendSubGroupPolicy(ms, podGroup, minRoleMember)
 	}
 
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return err
+		}
+	}
 	_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(ctx, podGroup, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return err
@@ -454,7 +461,7 @@ func (m *Manager) getExistingPodGroups(ctx context.Context, ms *workloadv1alpha1
 }
 
 // updatePodGroupIfNeeded updates a PodGroup if needed for group-level scheduling
-func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *schedulingv1beta1.PodGroup, ms *workloadv1alpha1.ModelServing) error {
+func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *schedulingv1beta1.PodGroup, ms *workloadv1alpha1.ModelServing, beforeWrite func() error) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Get latest podgroup from informer store
 		currentPodGroup, getErr := m.PodGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
@@ -482,6 +489,11 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		}
 
 		if hasPodGroupChanged(currentPodGroup, updated) {
+			if beforeWrite != nil {
+				if err := beforeWrite(); err != nil {
+					return err
+				}
+			}
 			_, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Update(ctx, updated, metav1.UpdateOptions{})
 			if err != nil {
 				return err

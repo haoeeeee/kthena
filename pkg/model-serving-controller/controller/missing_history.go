@@ -153,21 +153,26 @@ func (h *revisionHistory) recordMissingRevisionRollout(ctx context.Context, targ
 // Reading a recovery decision must not select or persist a target as a side
 // effect of rollout/status comparison.
 func (h *revisionHistory) canReplaceMissing(ctx context.Context, revision, role string) bool {
+	seen := map[string]bool{}
 	for _, target := range []string{h.target, h.ms.Status.UpdateRevision, utils.ModelServingRevision(h.ms)} {
-		if target == "" {
+		if target == "" || seen[target] {
 			continue
 		}
+		seen[target] = true
+		// Rollout permission lives in mutable annotations, not immutable template
+		// data. A cached template must not authorize replacing missing history.
 		snapshot, exists := h.snapshots[target]
-		if !exists {
+		if !exists || !snapshot.annotationsObserved {
 			cr, err := utils.GetControllerRevision(ctx, h.controller.kubeClientSet, h.ms, target)
 			if err != nil || cr == nil {
 				continue
 			}
 			snapshot = h.decode(cr)
+			snapshot.annotationsObserved = true
 			h.snapshots[target] = snapshot
 		}
 		cr := snapshot.revision
-		if snapshot.err != nil || cr == nil || !utils.EqualRoleTemplatesForRevision(snapshot.roles, h.ms.Spec.Template.Roles) {
+		if snapshot.err != nil || !utils.EqualRoleTemplatesForRevision(snapshot.roles, h.ms.Spec.Template.Roles) {
 			continue
 		}
 		if !slices.Contains(strings.Split(cr.Annotations[rolloutFromRevisionsAnnotation], ","), revision) {

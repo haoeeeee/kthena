@@ -955,7 +955,7 @@ func TestUpdatePodGroupTopologyAffinity(t *testing.T) {
 		},
 	}
 
-	assert.NoError(t, manager.updatePodGroupIfNeeded(context.Background(), existing, ms))
+	assert.NoError(t, manager.updatePodGroupIfNeeded(context.Background(), existing, ms, nil))
 	updated, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(context.Background(), existing.Name, metav1.GetOptions{})
 	assert.NoError(t, err)
 	if assert.NotNil(t, updated.Spec.TopologyAffinity) && assert.NotNil(t, updated.Spec.TopologyAffinity.PodGroupAntiAffinity) {
@@ -968,7 +968,7 @@ func TestUpdatePodGroupTopologyAffinity(t *testing.T) {
 			Mode: schedulingv1beta1.HardNetworkTopologyMode,
 		},
 	}
-	assert.NoError(t, manager.updatePodGroupIfNeeded(context.Background(), updated, ms))
+	assert.NoError(t, manager.updatePodGroupIfNeeded(context.Background(), updated, ms, nil))
 	cleared, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(context.Background(), existing.Name, metav1.GetOptions{})
 	assert.NoError(t, err)
 	assert.Nil(t, cleared.Spec.TopologyAffinity)
@@ -1592,7 +1592,7 @@ func TestCreatePodGroupQueueBehavior(t *testing.T) {
 		mgr, fakeVolcano := newManager()
 		ms := newMinimalMS("high-priority-queue")
 
-		err := mgr.createPodGroup(context.Background(), ms, "test-pg")
+		err := mgr.createPodGroup(context.Background(), ms, "test-pg", nil)
 		assert.NoError(t, err)
 
 		pg, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(
@@ -1605,7 +1605,7 @@ func TestCreatePodGroupQueueBehavior(t *testing.T) {
 		mgr, fakeVolcano := newManager()
 		ms := newMinimalMS("") // no queue annotation
 
-		err := mgr.createPodGroup(context.Background(), ms, "test-pg")
+		err := mgr.createPodGroup(context.Background(), ms, "test-pg", nil)
 		assert.NoError(t, err)
 
 		pg, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(
@@ -1657,7 +1657,7 @@ func TestUpdatePodGroupQueueBehavior(t *testing.T) {
 		mgr, fakeVolcano := setupManager(pg)
 		ms := newMinimalMS("new-queue")
 
-		err := mgr.updatePodGroupIfNeeded(context.Background(), pg, ms)
+		err := mgr.updatePodGroupIfNeeded(context.Background(), pg, ms, nil)
 		assert.NoError(t, err)
 
 		updated, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(
@@ -1671,7 +1671,7 @@ func TestUpdatePodGroupQueueBehavior(t *testing.T) {
 		mgr, fakeVolcano := setupManager(pg)
 		ms := newMinimalMS("") // annotation removed
 
-		err := mgr.updatePodGroupIfNeeded(context.Background(), pg, ms)
+		err := mgr.updatePodGroupIfNeeded(context.Background(), pg, ms, nil)
 		assert.NoError(t, err)
 
 		updated, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(
@@ -1781,7 +1781,7 @@ func TestUpdatePodGroupNetworkTopologyBehavior(t *testing.T) {
 				ms = newMinimalMSWithGroupTopology(tt.groupTopologyMode)
 			}
 
-			err := mgr.updatePodGroupIfNeeded(context.Background(), pg, ms)
+			err := mgr.updatePodGroupIfNeeded(context.Background(), pg, ms, nil)
 			assert.NoError(t, err)
 
 			updated, err := fakeVolcano.SchedulingV1beta1().PodGroups("default").Get(

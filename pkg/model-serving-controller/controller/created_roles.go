@@ -31,6 +31,48 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+// cachedPodsForCreatedRole never treats a cache miss as physical absence. Each
+// cached UID must match the latest API-observed member; cache-only members must
+// not establish completion or replace authoritative membership observations.
+func (c *ModelServingController) cachedPodsForCreatedRole(ctx context.Context, ms *api.ModelServing, group, role, instance string, expected map[string]string) []*corev1.Pod {
+	key := fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, group, role, instance)
+	pods, err := c.getPodsByIndex(RoleIDKey, key)
+	if err != nil || len(pods) == 0 || c.checkPendingPodDeletion(ms, group, role, instance) != nil {
+		return nil
+	}
+	c.members.mu.Lock()
+	known := c.members.owners[memberOwner(ms)]
+	valid := known != nil
+	for _, pod := range pods {
+		if !valid {
+			break
+		}
+		member := known.current[pod.Name]
+		if member == nil || pod.UID == "" || member.UID != pod.UID ||
+			!utils.IsOwnedByModelServingWithUID(pod, ms.UID) ||
+			pod.DeletionTimestamp != nil || pod.Annotations[deletionScopeAnnotation] != "" ||
+			member.Annotations[deletionScopeAnnotation] != "" ||
+			pod.Annotations[groupInstanceAnnotation] != expected[groupInstanceAnnotation] ||
+			pod.Annotations[roleInstanceAnnotation] != expected[roleInstanceAnnotation] ||
+			member.Annotations[creationTokenAnnotation] != pod.Annotations[creationTokenAnnotation] ||
+			!sameMemberScope(member, pod) {
+			valid = false
+		}
+	}
+	c.members.mu.Unlock()
+	// Template resolution can read history; never hold the member lock over it.
+	if !valid || c.validateRoleCreation(ctx, ms, group, role, instance, pods) != nil {
+		return nil
+	}
+	// Completion persistence updates its observations after PATCH; never let it
+	// mutate objects shared with the informer.
+	observed := make([]*corev1.Pod, len(pods))
+	for i, pod := range pods {
+		observed[i] = pod.DeepCopy()
+	}
+	return observed
+}
+
 // Validate the full historical layout before recording process-local creation
 // completion. A wholly absent Role after restart is simply refilled.
 func (c *ModelServingController) validateRoleCreation(ctx context.Context, ms *api.ModelServing, group, role, instance string, pods []*corev1.Pod) error {
@@ -108,7 +150,7 @@ func (c *ModelServingController) persistRoleCompletion(ctx context.Context, ms *
 			c.enqueueModelServingAfter(ms, enqueueAfter)
 			return
 		}
-		// These Pods come from the API snapshot, not the informer.
+		// Callers supply private API observations or copies of informer objects.
 		pod.Annotations, pod.ResourceVersion = updated.Annotations, updated.ResourceVersion
 	}
 }

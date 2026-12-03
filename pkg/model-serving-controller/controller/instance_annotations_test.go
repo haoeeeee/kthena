@@ -259,8 +259,8 @@ func TestInstanceAnnotationsCreationCost(t *testing.T) {
 					if initial == 0 {
 						first = 1
 					}
-					requireInstanceAnnotationReads(t, kube, first, 2*created-first, created-first)
-					require.Equal(t, created, returned)
+					requireInstanceAnnotationReads(t, kube, first, created-first, created-first)
+					require.Zero(t, returned, "complete creation observations come from the matching informer members")
 				} else {
 					requireInstanceAnnotationReads(t, kube, created, created, 0)
 					require.Equal(t, created*(initial+999)/2+created, returned)

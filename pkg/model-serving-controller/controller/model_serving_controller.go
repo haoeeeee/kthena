@@ -79,7 +79,7 @@ const (
 // PodGroupManager is the interface for managing PodGroups.
 // This interface allows for dependency injection in tests.
 type PodGroupManager interface {
-	CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string) (error, time.Duration)
+	CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string, beforeWrite func() error) (error, time.Duration)
 	DeletePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string) error
 	CleanupPodGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing) error
 	HasPodGroupCRD() bool
@@ -1073,7 +1073,7 @@ func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *w
 			// 1. First startup: use ms.Spec.Template.Roles (which corresponds to CurrentRevision)
 			// 2. During recovery: use template from ControllerRevision retrieved by revision
 			var rolesToUse []workloadv1alpha1.Role
-			cr, err := utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revisionToUse)
+			cr, err := c.getTemplateRevision(ctx, ms, revisionToUse)
 			if err != nil {
 				scaleUpErr = fmt.Errorf("failed to get ControllerRevision %s for protected ordinal %d: %w", revisionToUse, ordinal, err)
 				return false
@@ -3719,10 +3719,15 @@ func (c *ModelServingController) createOrUpdatePodGroupByServingGroupWithRoles(
 			return err
 		}
 	}
-	if err := c.checkRolloutIntent(ctx, ms); err != nil {
-		return err
+	var intentErr error
+	beforeWrite := func() error {
+		intentErr = c.checkRolloutIntent(ctx, ms)
+		return intentErr
 	}
-	if err, retryAfter := c.podGroupManager.CreateOrUpdatePodGroup(ctx, podGroupMS, servingGroupName); err != nil {
+	if err, retryAfter := c.podGroupManager.CreateOrUpdatePodGroup(ctx, podGroupMS, servingGroupName, beforeWrite); err != nil {
+		if intentErr != nil {
+			return intentErr
+		}
 		if c.recorder != nil {
 			c.recorder.Eventf(
 				ms,
@@ -3785,7 +3790,7 @@ func (c *ModelServingController) resolveRoleTemplateHashFromRevision(ms *workloa
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cr, err := utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revision)
+	cr, err := c.getTemplateRevision(ctx, ms, revision)
 	if err != nil {
 		klog.Warningf("failed to get ControllerRevision %s for ModelServing %s/%s: %v", revision, ms.Namespace, ms.Name, err)
 		return "", false

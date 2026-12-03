@@ -178,3 +178,119 @@ func TestDesiredRevisionStaleCacheDoesNotRepromoteRollback(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, client.Actions(), "after watch delivery the latest snapshot is reused entirely from cache")
 }
+
+func TestTemplateRevisionCacheReadAndFallback(t *testing.T) {
+	for _, state := range []string{"hit", "miss", "stale-owner", "terminating", "absent", "foreign-live", "no-lister"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := context.Background()
+			c, ms := revisionInformerController(t)
+			client := c.kubeClientSet.(*kubefake.Clientset)
+			cr, err := utils.CreateControllerRevision(ctx, client, revisiontest.ControllerRevisions(client), ms, "template", ms.Spec.Template.Roles)
+			require.NoError(t, err)
+			cached := cr.DeepCopy()
+			switch state {
+			case "hit":
+				require.NoError(t, c.controllerRevisionsInformer.GetIndexer().Add(cached))
+			case "stale-owner":
+				cached.OwnerReferences[0].UID = "previous-owner"
+				require.NoError(t, c.controllerRevisionsInformer.GetIndexer().Add(cached))
+			case "terminating":
+				now := metav1.Now()
+				cached.DeletionTimestamp = &now
+				require.NoError(t, c.controllerRevisionsInformer.GetIndexer().Add(cached))
+			case "absent":
+				require.NoError(t, client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, cr.Name, metav1.DeleteOptions{}))
+			case "foreign-live":
+				cr.OwnerReferences[0].UID = "another-owner"
+				_, err = client.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, cr, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			case "no-lister":
+				c.controllerRevisionLister = nil
+			}
+			client.ClearActions()
+			got, err := c.getTemplateRevision(ctx, ms, "template")
+			if state == "foreign-live" {
+				require.ErrorContains(t, err, "not controlled")
+			} else {
+				require.NoError(t, err)
+				if state == "absent" {
+					require.Nil(t, got)
+				} else {
+					require.Equal(t, ms.UID, got.OwnerReferences[0].UID)
+				}
+			}
+			if state == "hit" {
+				require.Empty(t, client.Actions(), "a cached template must not GET the API")
+				got.Data.Raw[0] = 'x'
+				require.Equal(t, cr.Data.Raw, cached.Data.Raw, "callers must not mutate informer objects")
+			} else {
+				require.Len(t, client.Actions(), 1)
+				require.True(t, client.Actions()[0].Matches("get", "controllerrevisions"))
+			}
+		})
+	}
+}
+
+func TestHistoricalTemplateAndLegacyHashUseInformer(t *testing.T) {
+	c, ms := revisionInformerController(t)
+	ctx := context.Background()
+	client := c.kubeClientSet.(*kubefake.Clientset)
+	cr, err := utils.CreateControllerRevision(ctx, client, revisiontest.ControllerRevisions(client), ms, "historical", ms.Spec.Template.Roles)
+	require.NoError(t, err)
+	require.NoError(t, c.controllerRevisionsInformer.GetIndexer().Add(cr.DeepCopy()))
+	client.ClearActions()
+	roles, err := c.revisionHistory(ctx, ms).roles(ctx, "historical")
+	require.NoError(t, err)
+	require.Equal(t, ms.Spec.Template.Roles, roles)
+	hash, ok := c.resolveRoleTemplateHashFromRevision(ms, "historical", roles[0].Name)
+	require.True(t, ok)
+	require.Equal(t, utils.CalRoleTemplateHash(roles[0]), hash)
+	require.Empty(t, client.Actions(), "historical template reads should be entirely local on a cache hit")
+}
+
+func TestMissingHistoryPermissionUsesLiveAnnotations(t *testing.T) {
+	for _, state := range []string{"granted", "revoked", "deleted"} {
+		t.Run(state, func(t *testing.T) {
+			c, ms := revisionInformerController(t)
+			ctx := context.Background()
+			client := c.kubeClientSet.(*kubefake.Clientset)
+			cr, err := utils.CreateControllerRevision(ctx, client, revisiontest.ControllerRevisions(client), ms, "target", ms.Spec.Template.Roles)
+			require.NoError(t, err)
+			permission := map[string]string{
+				rolloutFromRevisionsAnnotation: "missing",
+				rolloutFromRolesAnnotation:     "missing/" + ms.Spec.Template.Roles[0].Name,
+			}
+			cached := cr.DeepCopy()
+			if state == "granted" {
+				cr.Annotations = permission
+			} else {
+				cached.Annotations = permission
+			}
+			_, err = client.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, cr, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			if state == "deleted" {
+				require.NoError(t, client.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, cr.Name, metav1.DeleteOptions{}))
+			}
+			require.NoError(t, c.controllerRevisionsInformer.GetIndexer().Add(cached))
+			ms.Status.UpdateRevision = "target"
+			h := c.revisionHistory(ctx, ms)
+			h.target = "target"
+			client.ClearActions()
+			_, err = h.roles(ctx, "target")
+			require.NoError(t, err)
+			require.Empty(t, client.Actions())
+			require.Equal(t, state == "granted", h.canReplaceMissing(ctx, "missing", ms.Spec.Template.Roles[0].Name))
+			if state != "deleted" {
+				require.Equal(t, state == "granted", h.canReplaceMissing(ctx, "missing", ms.Spec.Template.Roles[0].Name), "reuse the live annotation observation within this reconcile")
+			}
+			reads := 0
+			for _, action := range client.Actions() {
+				require.True(t, action.Matches("get", "controllerrevisions"), "permission reads must not mutate history")
+				if action.(kubetesting.GetAction).GetName() == cr.Name {
+					reads++
+				}
+			}
+			require.Equal(t, 1, reads, "deduplicate live checks of the same target without trusting cached annotations")
+		})
+	}
+}

@@ -43,9 +43,10 @@ const (
 )
 
 type revisionSnapshot struct {
-	roles    []workloadv1alpha1.Role
-	err      error
-	revision *appsv1.ControllerRevision
+	roles               []workloadv1alpha1.Role
+	err                 error
+	revision            *appsv1.ControllerRevision
+	annotationsObserved bool // Recovery annotations were read live in this reconcile.
 }
 
 // revisionHistory is a read-only interpretation of persisted identities. Its
@@ -195,13 +196,30 @@ func (h *revisionHistory) decode(cr *appsv1.ControllerRevision) revisionSnapshot
 	return revisionSnapshot{roles: roles, err: err, revision: cr}
 }
 
+// getTemplateRevision uses cached immutable template data when available. A
+// cache miss or unusable owner falls back to the API; missing-history decisions
+// and mutable rollout annotations must still be observed through live reads.
+func (c *ModelServingController) getTemplateRevision(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) (*appsv1.ControllerRevision, error) {
+	if c.controllerRevisionLister != nil {
+		name := utils.GenerateControllerRevisionName(ms.Name, revision)
+		cr, err := c.controllerRevisionLister.ControllerRevisions(ms.Namespace).Get(name)
+		if err == nil && metav1.IsControlledBy(cr, ms) && cr.DeletionTimestamp == nil {
+			return cr.DeepCopy(), nil
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+	}
+	return utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revision)
+}
+
 func (h *revisionHistory) roles(ctx context.Context, revision string) ([]workloadv1alpha1.Role, error) {
 	if snapshot, ok := h.snapshots[revision]; ok {
 		return snapshot.roles, snapshot.err
 	}
 	snapshot := revisionSnapshot{err: fmt.Errorf("revision or Kubernetes client is missing")}
 	if revision != "" && h.controller.kubeClientSet != nil {
-		cr, err := utils.GetControllerRevision(ctx, h.controller.kubeClientSet, h.ms, revision)
+		cr, err := h.controller.getTemplateRevision(ctx, h.ms, revision)
 		if err != nil {
 			snapshot.err = err
 		} else if cr == nil {
