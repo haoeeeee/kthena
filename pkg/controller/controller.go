@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
@@ -43,6 +44,8 @@ const (
 	defaultLeaseDuration = 15 * time.Second
 	defaultRenewDeadline = 10 * time.Second
 	defaultRetryPeriod   = 2 * time.Second
+	leaderElectionQPS    = 5
+	leaderElectionBurst  = 10
 	leaderElectionId     = "kthena.controller-manager"
 	leaseName            = "lease.kthena.controller-manager"
 
@@ -169,7 +172,7 @@ func SetupController(ctx context.Context, cc Config, health *HealthMonitor) erro
 			startControllers(ctx)
 			klog.Info("Start as leader")
 		}
-		leaderElector, err := initLeaderElector(kubeClient, startedLeading)
+		leaderElector, err := initLeaderElector(config, startedLeading)
 		if err != nil {
 			return fmt.Errorf("initialize leader election: %w", err)
 		}
@@ -184,8 +187,23 @@ func SetupController(ctx context.Context, cc Config, health *HealthMonitor) erro
 	return health.wait()
 }
 
-// initLeaderElector inits a leader elector for leader election
-func initLeaderElector(kubeClient kubernetes.Interface, startedLeading func(ctx context.Context)) (*leaderelection.LeaderElector, error) {
+// newLeaderElectionClient reserves a separate rate limit budget for Lease
+// requests. CopyConfig retains RateLimiter pointers, so clear it explicitly.
+func newLeaderElectionClient(config *rest.Config) (kubernetes.Interface, error) {
+	leaderConfig := rest.CopyConfig(config)
+	leaderConfig.RateLimiter = nil
+	leaderConfig.QPS = leaderElectionQPS
+	leaderConfig.Burst = leaderElectionBurst
+	leaderConfig.Timeout = defaultRenewDeadline / 2
+	return kubernetes.NewForConfig(rest.AddUserAgent(leaderConfig, "leader-election"))
+}
+
+// initLeaderElector inits a leader elector with its own Lease client.
+func initLeaderElector(config *rest.Config, startedLeading func(ctx context.Context)) (*leaderelection.LeaderElector, error) {
+	kubeClient, err := newLeaderElectionClient(config)
+	if err != nil {
+		return nil, fmt.Errorf("create leader election client: %w", err)
+	}
 	resourceLock, err := newResourceLock(kubeClient)
 	if err != nil {
 		return nil, err
