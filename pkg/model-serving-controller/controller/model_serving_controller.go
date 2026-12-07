@@ -3080,9 +3080,6 @@ func (c *ModelServingController) updateModelServingStatus(
 				}
 				continue
 			}
-			if group.Revision != "" {
-				referencedRevisions = append(referencedRevisions, group.Revision)
-			}
 			// Independent Role updates can leave multiple observed revisions in
 			// one group. Preserve every live snapshot for comparison and recovery.
 			rolesByName, rolesErr := c.store.GetRolesByGroup(utils.GetNamespaceName(latestMS), group.Name)
@@ -3248,6 +3245,24 @@ func (c *ModelServingController) updateModelServingStatus(
 			// Retry incomplete scaling even when empty groups or status-only
 			// updates provide no subsequent Pod event.
 			c.enqueueModelServingAfter(ms, enqueueAfter)
+		}
+
+		for _, group := range groups {
+			if virtualGroups.Has(group.Name) {
+				continue
+			}
+			// A completed independent Role rollout establishes a new group
+			// baseline. Keep each Role/Pod's observed revision, but release the
+			// group's obsolete creation snapshot after status is persisted.
+			if rolloutComplete && !servingGroupRollout(copy) && group.Revision != revision {
+				if err := c.store.UpdateServingGroupRevision(utils.GetNamespaceName(copy), group.Name, revision); err != nil {
+					return err
+				}
+				group.Revision = revision
+			}
+			if group.Revision != "" {
+				referencedRevisions = append(referencedRevisions, group.Revision)
+			}
 		}
 
 		// Retry cleanup even when status has already converged. The last Pod
