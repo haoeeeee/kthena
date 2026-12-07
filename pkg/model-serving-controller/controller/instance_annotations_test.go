@@ -33,8 +33,93 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 )
+
+type instanceAnnotationOrderedInformer struct {
+	cache.SharedIndexInformer
+	indexer cache.Indexer
+}
+
+func (i instanceAnnotationOrderedInformer) GetIndexer() cache.Indexer {
+	return i.indexer
+}
+
+type instanceAnnotationOrderedIndexer struct {
+	cache.Indexer
+	firstPod string
+}
+
+func (i instanceAnnotationOrderedIndexer) ByIndex(name, value string) ([]interface{}, error) {
+	objects, err := i.Indexer.ByIndex(name, value)
+	if err != nil {
+		return nil, err
+	}
+	for n, object := range objects {
+		if object.(*corev1.Pod).Name == i.firstPod {
+			objects[0], objects[n] = objects[n], objects[0]
+			break
+		}
+	}
+	return objects, nil
+}
+
+func TestInstanceAnnotationsRetiringCacheMember(t *testing.T) {
+	for _, state := range []string{"deleted", "still-retiring", "marker-cleared", "list-error"} {
+		t.Run(state, func(t *testing.T) {
+			c, ms, pods := creationObservationFixture(t)
+			ctx, group := context.Background(), ms.Name+"-0"
+			kube := c.kubeClientSet.(*kubefake.Clientset)
+			retiring := pods[0].DeepCopy()
+			retiring.Annotations[deletionScopeAnnotation] = deleteRoleScope
+			require.NoError(t, c.podsInformer.GetIndexer().Update(retiring))
+			switch state {
+			case "deleted", "list-error":
+				require.NoError(t, kube.CoreV1().Pods(ms.Namespace).Delete(ctx, retiring.Name, metav1.DeleteOptions{}))
+			case "still-retiring":
+				_, err := kube.CoreV1().Pods(ms.Namespace).Update(ctx, retiring.DeepCopy(), metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			// The surviving worker must be selected for the identity GET. Choosing
+			// the deleted entry instead would hide the bug behind a NotFound fallback.
+			c.podsInformer = instanceAnnotationOrderedInformer{
+				SharedIndexInformer: c.podsInformer,
+				indexer: instanceAnnotationOrderedIndexer{
+					Indexer:  c.podsInformer.GetIndexer(),
+					firstPod: pods[1].Name,
+				},
+			}
+			if state == "list-error" {
+				kube.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewServiceUnavailable("membership read failed")
+				})
+			}
+			kube.ClearActions()
+			annotations, err := c.instanceAnnotations(ctx, ms, group, "prefill", "prefill-0")
+			switch state {
+			case "still-retiring":
+				require.ErrorContains(t, err, "retiring Pod")
+			case "list-error":
+				require.True(t, apierrors.IsServiceUnavailable(err), "membership errors must propagate: %v", err)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, "group-original", annotations[groupInstanceAnnotation])
+				require.Equal(t, "prefill-0", annotations[roleInstanceAnnotation])
+			}
+			requireInstanceAnnotationReads(t, kube, 0, 1, 1)
+			for _, action := range kube.Actions() {
+				if action.Matches("get", "pods") {
+					require.Equal(t, pods[1].Name, action.(kubetesting.GetAction).GetName())
+				}
+			}
+			cached, exists, err := c.podsInformer.GetIndexer().GetByKey(ms.Namespace + "/" + retiring.Name)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Equal(t, deleteRoleScope, cached.(*corev1.Pod).Annotations[deletionScopeAnnotation], "API fallback must leave informer storage unchanged")
+		})
+	}
+}
 
 func requireInstanceAnnotationReads(t *testing.T, kube *kubefake.Clientset, broad, scoped, gets int) {
 	t.Helper()

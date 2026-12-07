@@ -62,6 +62,14 @@ func (c *ModelServingController) podsForInstanceAnnotations(ctx context.Context,
 	// An incomplete or otherwise unusable cache view falls back to an API read.
 	// This check does not record Role creation.
 	useCachedRole := len(cached.rolePods) > 0 && c.validateRoleCreation(ctx, ms, group, role, instance, cached.rolePods) == nil
+	// A live identity source does not make other cached members current.
+	// Reobserve retiring members before deciding whether they block creation.
+	for _, pod := range cached.rolePods {
+		if pod.DeletionTimestamp != nil || pod.Annotations[deletionScopeAnnotation] != "" {
+			useCachedRole = false
+			break
+		}
+	}
 	member := cached.groupMember
 	if useCachedRole {
 		member = cached.rolePods[0]
