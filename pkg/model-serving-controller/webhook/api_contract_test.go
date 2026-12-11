@@ -95,8 +95,9 @@ func TestAdmissionBudgetContract(t *testing.T) {
 		{name: "full partition double zero", replicas: 3, unavailable: integer(0), surge: integer(0), partition: integer(3), invalid: true},
 		{name: "full partition rounded zero", replicas: 3, unavailable: percent("1%"), surge: integer(0), partition: integer(3), invalid: true},
 		{name: "partition equals replicas", replicas: 3, partition: integer(3)},
-		{name: "partition exceeds replicas", replicas: 3, partition: integer(4), invalid: true},
-		{name: "zero replicas positive partition", replicas: 0, partition: integer(1), invalid: true},
+		{name: "partition exceeds replicas", replicas: 3, partition: integer(4)},
+		{name: "zero replicas positive partition", replicas: 0, partition: integer(1)},
+		{name: "partition maximum integer", replicas: 0, partition: integer(math.MaxInt32)},
 		{name: "unavailable equals replicas", replicas: 3, unavailable: integer(3)},
 		{name: "unavailable exceeds replicas", replicas: 3, unavailable: integer(4), invalid: true},
 		{name: "surge exceeds replicas", replicas: 3, surge: integer(8)},
@@ -192,7 +193,20 @@ func TestAdmissionBudgetContract(t *testing.T) {
 			} else {
 				ms.Spec.Replicas = ptr.To[int32](2)
 			}
-			admitContract(t, old, ms, "partition")
+			admitContract(t, old, ms, "maxUnavailable")
+			// The partition survives shrink; only the availability budget needs adjustment.
+			if mode == workload.RoleRollingUpdate {
+				ms.Spec.Template.Roles[0].MaxUnavailable = integer(1)
+			} else {
+				ms.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable = integer(1)
+			}
+			admitContract(t, old, ms, "")
+			if mode == workload.RoleRollingUpdate {
+				ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](0)
+			} else {
+				ms.Spec.Replicas = ptr.To[int32](0)
+			}
+			admitContract(t, old, ms, "")
 		})
 	}
 }
