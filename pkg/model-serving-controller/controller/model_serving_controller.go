@@ -867,6 +867,10 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 			formal = append(formal, group)
 		}
 	}
+	// Explicit scale-to-zero removes temporary capacity too, even below partition.
+	if replicas == 0 {
+		formal = servingGroupList
+	}
 	if len(formal) > replicas {
 		c.enqueueModelServingAfter(ms, enqueueAfter)
 		return c.scaleDownServingGroups(ctx, ms, formal, replicas)
@@ -1543,6 +1547,10 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		if !temporary.Has(role.Name) {
 			formal = append(formal, role)
 		}
+	}
+	// Explicit scale-to-zero removes temporary capacity too, even below partition.
+	if roleReplicas(targetRole) == 0 {
+		formal = roleList
 	}
 	if len(formal) > roleReplicas(targetRole) {
 		c.enqueueModelServingAfter(ms, enqueueAfter)

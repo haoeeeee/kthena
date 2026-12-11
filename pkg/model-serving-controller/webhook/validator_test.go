@@ -779,7 +779,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "invalid partition - greater than replicas",
+			name: "valid partition - greater than replicas",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -808,7 +808,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 				},
 			},
-			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration", "partition"), ptr.To(intstr.FromInt(5)), "cannot be greater than replicas (3)")},
+			want: nil,
 		},
 		{
 			name: "valid partition - zero value",

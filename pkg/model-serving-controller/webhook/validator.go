@@ -335,8 +335,6 @@ func validateRollingUpdateConfiguration(ms *workloadv1alpha1.ModelServing) field
 		replicas := int(*ms.Spec.Replicas)
 		// The API defaults maxUnavailable to 1, including for zero replicas.
 		allErrs = append(allErrs, validateIntegerReplicaLimit(maxUnavailable, max(1, replicas), maxUnavailablePath)...)
-		allErrs = append(allErrs, validateIntegerReplicaLimit(ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition,
-			replicas, rollingUpdateConfigurationPath.Child("partition"))...)
 		maxUnavailableValue := 1
 		maxSurgeValue := 0
 		budgetsValid := true
@@ -396,7 +394,6 @@ func validateMaxUnavailableForRoles(ms *workloadv1alpha1.ModelServing) field.Err
 		if role.Replicas != nil {
 			replicas = int(*role.Replicas)
 		}
-		allErrs = append(allErrs, validateIntegerReplicaLimit(role.Partition, replicas, rollingCfgPath.Child("partition"))...)
 		maxUnavailableValue := 1
 		maxSurgeValue := 0
 		budgetsValid := true

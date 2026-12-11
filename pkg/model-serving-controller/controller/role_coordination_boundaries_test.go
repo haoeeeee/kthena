@@ -188,3 +188,34 @@ func TestLegacyPartitionConflictStopsFurtherStableDeletions(t *testing.T) {
 	}
 	require.Equal(t, before, ms)
 }
+
+func TestOversizedCoordinatedPartitionsFreezeStableDeletions(t *testing.T) {
+	ms := &api.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "frozen", Namespace: "default", UID: "frozen"}, Spec: api.ModelServingSpec{RolloutStrategy: &api.RolloutStrategy{Type: api.RoleRollingUpdate, RoleCoordination: coordinationForTest("20%")}, Template: api.ServingGroup{Roles: []api.Role{
+		{Name: "a", Replicas: ptr.To[int32](2), RollingUpdateConfiguration: api.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt(5))}},
+		{Name: "b", Replicas: ptr.To[int32](4), RollingUpdateConfiguration: api.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt(9))}},
+	}}}}
+	c := &ModelServingController{kubeClientSet: kubefake.NewSimpleClientset(), store: datastore.New()}
+	recordDifferentRevision(t, c, ms, "old")
+	nsn := utils.GetNamespaceName(ms)
+	c.store.AddServingGroup(nsn, 0, "old")
+	for _, role := range ms.Spec.Template.Roles {
+		for ordinal := int32(0); ordinal < *role.Replicas; ordinal++ {
+			id := fmt.Sprintf("%s-%d", role.Name, ordinal)
+			c.store.AddRole(nsn, "frozen-0", role.Name, id, "old", "old-hash")
+			require.NoError(t, c.store.UpdateRoleStatus(nsn, "frozen-0", role.Name, id, datastore.RoleRunning))
+		}
+	}
+	before := ms.DeepCopy()
+	ctx := context.Background()
+	policy, err := c.resolveRoleRolloutPolicy(ctx, ms, "new")
+	require.NoError(t, err)
+	groupPolicy := policy.group("frozen-0")
+	require.Nil(t, groupPolicy.blocker, "full protection is a valid coordinated partition stop")
+	groups, err := c.store.GetServingGroupByModelServing(nsn)
+	require.NoError(t, err)
+	selected, outdated, err := c.rolesToDeleteForRoleRollingUpdate(ctx, ms, groups[0], groupPolicy)
+	require.NoError(t, err)
+	require.True(t, outdated, "protected old replicas still differ from the target")
+	require.Empty(t, selected, "normalizing protected counts must not release any old instance")
+	require.Equal(t, before, ms)
+}

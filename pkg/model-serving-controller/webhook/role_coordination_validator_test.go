@@ -207,14 +207,17 @@ func TestValidateRoleCoordinationUpdateCapacity(t *testing.T) {
 	})
 
 	t.Run("fully partitioned changed dependency is rejected", func(t *testing.T) {
-		oldMS := modelServing("old", 2)
-		newMS := modelServing("new", 2)
-		partition := intstr.FromString("100%")
-		newMS.Spec.Template.Roles[1].Partition = &partition
+		for _, partition := range []intstr.IntOrString{intstr.FromString("100%"), intstr.FromInt(5)} {
+			t.Run(partition.String(), func(t *testing.T) {
+				oldMS := modelServing("old", 2)
+				newMS := modelServing("new", 2)
+				newMS.Spec.Template.Roles[1].Partition = &partition
 
-		errs := validateRoleCoordinationUpdate(oldMS, newMS)
-		require.NotEmpty(t, errs)
-		assert.Contains(t, errs.ToAggregate().Error(), "must leave target-version capacity outside partition")
+				errs := validateRoleCoordinationUpdate(oldMS, newMS)
+				require.NotEmpty(t, errs)
+				assert.Contains(t, errs.ToAggregate().Error(), "must leave target-version capacity outside partition")
+			})
+		}
 	})
 
 	t.Run("single replica dependency without concurrent capacity is rejected", func(t *testing.T) {

@@ -256,6 +256,8 @@ type RollingUpdateConfiguration struct {
 	// For a contiguous ordinal set, this is equivalent to protecting [0, Partition).
 	// Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).
 	// Absolute number is calculated from percentage by rounding up.
+	// An absolute partition may exceed replicas, including at zero replicas.
+	// It preserves the ordinal boundary across scaling and does not prevent scale-down.
 	// The default value is 0.
 	// +kubebuilder:validation:XIntOrString
 	// +optional
