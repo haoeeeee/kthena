@@ -24,6 +24,7 @@ import (
 	"time"
 
 	api "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 	corev1 "k8s.io/api/core/v1"
@@ -236,6 +237,16 @@ func (c *ModelServingController) processPodDeletionLocked(ctx context.Context, m
 		hookErr := c.notifyPodPlugins(ms, group, pod, (*plugins.Chain).OnPodDelete)
 		if hookErr != nil {
 			klog.ErrorS(hookErr, "Best-effort OnPodDelete", "pod", pod.Name)
+		}
+	}
+	// A delayed delete can arrive after scale-to-zero has already retired
+	// the Role. Do not start recovery for an identity that no longer exists.
+	if c.store.GetRoleStatus(utils.GetNamespaceName(ms), group, role, id) == datastore.RoleNotFound {
+		for _, spec := range ms.Spec.Template.Roles {
+			if spec.Name == role && (modelServingReplicas(ms) == 0 || roleReplicas(spec) == 0) {
+				c.forgetKnownMember(ms, pod)
+				return true, nil
+			}
 		}
 	}
 	if c.handleDeletionInProgress(ms, group, role, id) {

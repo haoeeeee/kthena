@@ -39,6 +39,12 @@ func TestCoordinatedPartitionNominalProportions(t *testing.T) {
 		{"integer common interval", []int32{8, 4, 10}, []intstr.IntOrString{intstr.FromInt(1), intstr.FromInt(1), intstr.FromInt(1)}, true},
 		{"open boundary rejects", []int32{2, 4}, []intstr.IntOrString{intstr.FromInt(1), intstr.FromInt(3)}, false},
 		{"zero does not constrain", []int32{0, 4}, []intstr.IntOrString{intstr.FromInt(0), intstr.FromInt(2)}, true},
+		{"zero with positive partition does not constrain", []int32{0, 4}, []intstr.IntOrString{intstr.FromInt(5), intstr.FromInt(2)}, true},
+		{"all zero with positive partitions", []int32{0, 0}, []intstr.IntOrString{intstr.FromInt(5), intstr.FromInt(9)}, true},
+		{"oversized partitions protect all current replicas", []int32{2, 4}, []intstr.IntOrString{intstr.FromInt(5), intstr.FromInt(9)}, true},
+		{"oversized partition matches full percentage", []int32{2, 4}, []intstr.IntOrString{intstr.FromInt(5), intstr.FromString("100%")}, true},
+		{"oversized partition still permits common rounding", []int32{3, 4}, []intstr.IntOrString{intstr.FromInt(5), intstr.FromInt(3)}, true},
+		{"oversized partition rejects incompatible proportion", []int32{4, 4}, []intstr.IntOrString{intstr.FromInt(5), intstr.FromInt(2)}, false},
 		{"different nominal percentages", []int32{4, 4}, []intstr.IntOrString{intstr.FromString("10%"), intstr.FromString("20%")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
