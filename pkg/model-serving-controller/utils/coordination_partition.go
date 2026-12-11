@@ -28,6 +28,8 @@ import (
 
 // CoordinatedPartitionConflict finds the first selected Role whose partition
 // cannot be obtained by rounding up a common nominal fraction of its replicas.
+// An integer partition above replicas covers the entire desired ordinal range;
+// cap only its protected count for this comparison, never the configured ordinal.
 // It does not default or rewrite the supplied configuration.
 func CoordinatedPartitionConflict(ms *api.ModelServing) (int, error) {
 	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type != api.RoleRollingUpdate || ms.Spec.RolloutStrategy.RoleCoordination == nil {
@@ -55,12 +57,13 @@ func CoordinatedPartitionConflict(ms *api.ModelServing) (int, error) {
 				return i, err
 			}
 		}
-		if n < 0 || p < 0 || p > int(n) {
-			return i, fmt.Errorf("partition must be within the Role replica count")
+		if n < 0 || p < 0 {
+			return i, fmt.Errorf("replicas and partition must be non-negative")
 		}
 		if n == 0 {
 			continue
 		}
+		p = min(p, int(n))
 		lo, hi, open := new(big.Rat), new(big.Rat), false
 		if role.Partition != nil && role.Partition.Type == intstr.String {
 			percent, err := strconv.Atoi(strings.TrimSuffix(role.Partition.StrVal, "%"))

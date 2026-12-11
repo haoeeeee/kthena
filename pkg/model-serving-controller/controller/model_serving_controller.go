@@ -1084,6 +1084,10 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 		return err
 	}
 	replicas := modelServingReplicas(ms)
+	// Explicit scale-to-zero drains every instance, including protected surge.
+	if replicas == 0 && len(servingGroupList) > 0 {
+		return c.scaleDownServingGroups(ctx, ms, servingGroupList, 0)
+	}
 	expectedCount := replicas
 	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
 	if isServingGroupRollingUpdate {
@@ -1744,6 +1748,13 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 		return fmt.Errorf("manageRoleReplicasPerGroup: cannot get role %s in ServingGroup %s: %w", targetRole.Name, groupName, err)
 	}
 
+	// No rollout capacity is needed when the entire Role is scaled to zero.
+	if roleReplicas(targetRole) == 0 {
+		if len(roleList) == 0 {
+			return nil
+		}
+		return c.scaleDownRoles(ctx, ms, groupName, targetRole, roleList, 0)
+	}
 	if roleCoordination(ms) != nil {
 		if err := c.adoptCoordinatedSurge(ctx, ms, groupName, targetRole); err != nil {
 			c.enqueueModelServingAfter(ms, enqueueAfter)

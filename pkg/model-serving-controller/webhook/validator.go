@@ -147,11 +147,10 @@ func (v *ModelServingValidator) validateModelServingUpdate(
 	return validationResult(allErrs)
 }
 
-// validationViewForScale caps unchanged eviction floors for admission only.
-// Preserve the original values for eviction decisions and subsequent scale-up.
+// validationViewForScale caps unchanged partitions and eviction floors for
+// admission only. Keep the submitted values for rollout, eviction and scale-up.
 func validationViewForScale(old, next *workloadv1alpha1.ModelServing) *workloadv1alpha1.ModelServing {
-	if old.Spec.RolloutStrategy == nil || next.Spec.RolloutStrategy == nil ||
-		old.Spec.RolloutStrategy.EvictionStrategy == nil || next.Spec.RolloutStrategy.EvictionStrategy == nil {
+	if old.Spec.RolloutStrategy == nil || next.Spec.RolloutStrategy == nil {
 		return next
 	}
 	view := next.DeepCopy()
@@ -161,7 +160,18 @@ func validationViewForScale(old, next *workloadv1alpha1.ModelServing) *workloadv
 		}
 	}
 	before, after := old.Spec.RolloutStrategy, view.Spec.RolloutStrategy
-	if before.EvictionStrategy.ProtectionLevel == after.EvictionStrategy.ProtectionLevel {
+	if effectiveRolloutType(old) == effectiveRolloutType(next) {
+		if effectiveRolloutType(next) == workloadv1alpha1.RoleRollingUpdate {
+			previous := roleSpecsByName(old.Spec.Template.Roles)
+			for i := range view.Spec.Template.Roles {
+				role := &view.Spec.Template.Roles[i]
+				capRetained(previous[role.Name].Partition, role.Partition, replicasOrDefault(role.Replicas))
+			}
+		} else if before.RollingUpdateConfiguration != nil && after.RollingUpdateConfiguration != nil {
+			capRetained(before.RollingUpdateConfiguration.Partition, after.RollingUpdateConfiguration.Partition, replicasOrDefault(next.Spec.Replicas))
+		}
+	}
+	if before.EvictionStrategy != nil && after.EvictionStrategy != nil && before.EvictionStrategy.ProtectionLevel == after.EvictionStrategy.ProtectionLevel {
 		prev, cur := before.EvictionStrategy, after.EvictionStrategy
 		capRetained(prev.MinAvailable, cur.MinAvailable, replicasOrDefault(next.Spec.Replicas))
 		for _, role := range view.Spec.Template.Roles {

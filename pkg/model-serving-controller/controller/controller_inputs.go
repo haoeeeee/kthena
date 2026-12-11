@@ -239,6 +239,16 @@ func (c *ModelServingController) processPodDeletionLocked(ctx context.Context, m
 			klog.ErrorS(hookErr, "Best-effort OnPodDelete", "pod", pod.Name)
 		}
 	}
+	// A delayed delete can arrive after scale-to-zero has already retired
+	// the Role. Do not start recovery for an identity that no longer exists.
+	if c.store.GetRoleStatus(utils.GetNamespaceName(ms), group, role, id) == datastore.RoleNotFound {
+		for _, spec := range ms.Spec.Template.Roles {
+			if spec.Name == role && (modelServingReplicas(ms) == 0 || roleReplicas(spec) == 0) {
+				c.forgetKnownMember(ms, pod)
+				return true, nil
+			}
+		}
+	}
 	if c.handleDeletionInProgress(ms, group, role, id) {
 		c.forgetKnownMember(ms, pod)
 		return true, nil

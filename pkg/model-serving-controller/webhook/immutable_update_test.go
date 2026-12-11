@@ -271,3 +271,44 @@ func TestAdmissionRetainsRoleFloorButRejectsNewOversizedValue(t *testing.T) {
 	next.Spec.RolloutStrategy.EvictionStrategy.RoleMinAvailable["prefill"] = intstr.FromInt(3)
 	require.False(t, immutableAdmissionResponse(t, raw, next, admissionv1.Update).Allowed)
 }
+
+func TestAdmissionRetainedPartitionAcrossScaling(t *testing.T) {
+	for _, mode := range []workloadv1alpha1.RolloutStrategyType{workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRollingUpdate} {
+		for _, identity := range []workloadv1alpha1.ReplicaIdentity{workloadv1alpha1.ReplicaIdentityIndex, workloadv1alpha1.ReplicaIdentityHash} {
+			t.Run(string(identity)+"/"+string(mode), func(t *testing.T) {
+				set := func(ms *workloadv1alpha1.ModelServing, replicas, partition int32) {
+					if mode == workloadv1alpha1.RoleRollingUpdate {
+						ms.Spec.Template.Roles[0].Replicas = &replicas
+						ms.Spec.Template.Roles[0].Partition = ptr.To(intstr.FromInt32(partition))
+					} else {
+						ms.Spec.Replicas = &replicas
+						ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workloadv1alpha1.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt32(partition))}
+					}
+				}
+				old := immutableAdmissionModelServing(mode)
+				old.Spec.ReplicaIdentity = identity
+				set(old, 5, 3)
+				for _, n := range []int32{2, 0, 2, 5} {
+					next := old.DeepCopy()
+					set(next, n, 3)
+					before := next.DeepCopy()
+					allowed, reason := NewModelServingValidator().validateModelServingUpdate(old, next)
+					require.True(t, allowed, "%s", reason)
+					require.Equal(t, before, next)
+					old = next
+				}
+				next := old.DeepCopy()
+				set(next, 2, 4)
+				raw, err := json.Marshal(old)
+				require.NoError(t, err)
+				for _, resp := range []*admissionv1.AdmissionResponse{
+					immutableAdmissionResponse(t, nil, next, admissionv1.Create),
+					immutableAdmissionResponse(t, raw, next, admissionv1.Update),
+				} {
+					require.False(t, resp.Allowed)
+					require.Contains(t, resp.Result.Message, "partition")
+				}
+			})
+		}
+	}
+}
