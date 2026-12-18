@@ -25,6 +25,7 @@ import (
 // ModelServingSpecApplyConfiguration represents a declarative configuration of the ModelServingSpec type for use
 // with apply.
 type ModelServingSpecApplyConfiguration struct {
+	ReplicaIdentity             *workloadv1alpha1.ReplicaIdentity              `json:"replicaIdentity,omitempty"`
 	Replicas                    *int32                                         `json:"replicas,omitempty"`
 	SchedulerName               *string                                        `json:"schedulerName,omitempty"`
 	Plugins                     []PluginSpecApplyConfiguration                 `json:"plugins,omitempty"`
@@ -39,6 +40,14 @@ type ModelServingSpecApplyConfiguration struct {
 // apply.
 func ModelServingSpec() *ModelServingSpecApplyConfiguration {
 	return &ModelServingSpecApplyConfiguration{}
+}
+
+// WithReplicaIdentity sets the ReplicaIdentity field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ReplicaIdentity field is set to the value of the last call.
+func (b *ModelServingSpecApplyConfiguration) WithReplicaIdentity(value workloadv1alpha1.ReplicaIdentity) *ModelServingSpecApplyConfiguration {
+	b.ReplicaIdentity = &value
+	return b
 }
 
 // WithReplicas sets the Replicas field in the declarative configuration to the given value

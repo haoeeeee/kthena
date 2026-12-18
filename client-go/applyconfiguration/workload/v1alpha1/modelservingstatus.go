@@ -34,6 +34,7 @@ type ModelServingStatusApplyConfiguration struct {
 	UnschedulableReplicas *int32                               `json:"unschedulableReplicas,omitempty"`
 	UnschedulableSince    *v1.Time                             `json:"unschedulableSince,omitempty"`
 	CurrentRevision       *string                              `json:"currentRevision,omitempty"`
+	RoleCurrentRevisions  map[string]string                    `json:"roleCurrentRevisions,omitempty"`
 	UpdateRevision        *string                              `json:"updateRevision,omitempty"`
 	CollisionCount        *int32                               `json:"collisionCount,omitempty"`
 	Conditions            []metav1.ConditionApplyConfiguration `json:"conditions,omitempty"`
@@ -107,6 +108,20 @@ func (b *ModelServingStatusApplyConfiguration) WithUnschedulableSince(value v1.T
 // If called multiple times, the CurrentRevision field is set to the value of the last call.
 func (b *ModelServingStatusApplyConfiguration) WithCurrentRevision(value string) *ModelServingStatusApplyConfiguration {
 	b.CurrentRevision = &value
+	return b
+}
+
+// WithRoleCurrentRevisions puts the entries into the RoleCurrentRevisions field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, the entries provided by each call will be put on the RoleCurrentRevisions field,
+// overwriting an existing map entries in RoleCurrentRevisions field with the same key.
+func (b *ModelServingStatusApplyConfiguration) WithRoleCurrentRevisions(entries map[string]string) *ModelServingStatusApplyConfiguration {
+	if b.RoleCurrentRevisions == nil && len(entries) > 0 {
+		b.RoleCurrentRevisions = make(map[string]string, len(entries))
+	}
+	for k, v := range entries {
+		b.RoleCurrentRevisions[k] = v
+	}
 	return b
 }
 
