@@ -91,6 +91,7 @@ func SetupController(ctx context.Context, cc Config, health *HealthMonitor) erro
 				msc, err = modelserving.NewModelServingController(kubeClient, client, volcanoClient, apiextClient,
 					modelserving.WithHashProtection(cc.HashProtectionEnabled, mswebhook.ValidateHashReconcile),
 					modelserving.WithEvictionTracking(cc.EvictionEnabled, mswebhook.HashReservations),
+					modelserving.WithEvictionTrackerCache(mswebhook.HashReservationSnapshot),
 					modelserving.WithModelExpressServerAddress(cc.ModelExpressServerAddress))
 				if err != nil {
 					return fmt.Errorf("failed to create ModelServing controller: %w", err)

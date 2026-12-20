@@ -406,7 +406,10 @@ func TestUpdateAndDeletePodEnqueuesForReadinessGate(t *testing.T) {
 
 		c.updatePod(oldW, newW)
 		assertReadinessGateQueued(t, c, entryKey)
-		// Only the entry Pod is synced, not the whole ModelServing.
+		// Index also refreshes availability when an existing worker loses readiness.
+		assertQueuedKey(t, c.workqueue, namespacedKey(ms.Namespace, ms.Name))
+		_, recovering := c.graceMap.Load(getPodGracePeriodKey(newW))
+		require.False(t, recovering)
 		assertQueueEmpty(t, c.workqueue)
 	})
 
