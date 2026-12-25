@@ -2,6 +2,8 @@
 
 配套[联合评审稿](./modelserving-isolation-protocol.zh-CN.md)。以 [028 双模式设计，固定提交 505f9a8](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/README.md) 为基础。本文给出拟改动和验证方法，本地源码链接指向当前 Index 实现，只用于定位原有假设。
 
+> **版本说明**　本文保留了新增 `PodHash` 枚举和固定候选名称的早期方案。当前评审采用 Hash 模式下的随机命名插件，配置、重试和换主边界以[评审稿第 4.2 节](./modelserving-isolation-protocol.zh-CN.md#42-pod-hash-随机命名与创建重试)为准。
+
 ## 1. 结论与保证范围
 
 **可以省掉每次创建的持久化记录。** 对仍有受管成员的 Role，完整父身份可以从兄弟 Pod 还原。原现场继续占名，替代 Pod 自己就是创建成功的证据。给每个 rank 一串固定候选名，先找已存在的受管成员，缺员时按顺序选第一个未占用的名字。换主后用同样的输入得到同样的名字。
@@ -82,7 +84,7 @@
 
 ### 3.1 读入请求与现场
 
-[评审稿 4.1 和 4.2](./modelserving-isolation-protocol.zh-CN.md) 分开定义创建配置和单次请求。普通 Hash 支持 Role 和组级，`spec.replicaIdentity: PodHash` 额外支持单 Pod。只用 `workload.kthena.io/fault-isolation` 传递当次请求，无需回写确认。
+[评审稿 4.2 和 4.3](./modelserving-isolation-protocol.zh-CN.md) 分开定义创建配置和单次请求。普通 Hash 支持 Role 和组级，`spec.replicaIdentity: PodHash` 额外支持单 Pod。只用 `workload.kthena.io/fault-isolation` 传递当次请求，无需回写确认。
 
 **目标格式。** [Kubernetes HPA](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/) 用 `scaleTargetRef` 的 kind 和 name 定位对象，[Chaos Mesh](https://chaos-mesh.org/docs/define-chaos-experiment-scope/) 支持按命名空间和 Pod 名指定故障实验对象。这里由 MS 确定命名空间，逻辑 Role 和组没有独立 CR，使用 `scope` 和 `name`，无需把每一层都建成资源引用。
 
@@ -366,7 +368,7 @@ plan(K):
 
 ### 5.4 用现有字段定位现场
 
-沿用[评审稿 4.5](./modelserving-isolation-protocol.zh-CN.md) 的候选查询。原 Pod 只移除关联字段，不写入额外标签或注解。
+沿用[评审稿 4.6](./modelserving-isolation-protocol.zh-CN.md) 的候选查询。原 Pod 只移除关联字段，不写入额外标签或注解。
 
 1. 上层服务取当前任务的原 Pod 清单，用 namespace、Pod 名逐个 GET，校验原 UID。检查无控制型 owner、启用 Headless Service 时无 MS name、无原 PG 关联、无原 scale-owner。允许有不相关的普通引用和独立 PG。若仍受原 MS 管理，仅当原暂停有效且目标一致时续做。
 2. 完整隔离后按原 Pod 名、原 group-name 与 role-id、或原 group-name 分别查询三种现场，无需统一过滤 owner。部分脱管时另查控制引用。异常无主 Pod 和历次保留的同 rank 成员都可能命中。无原清单时只能列举候选，不能可靠区分操作批次、原 MS UID 和无关孤儿。Controller 用第 4 节的受保护身份与候选名验证占名，不依赖上层任务记录。
@@ -374,7 +376,7 @@ plan(K):
 
 ## 6. 上层服务联调时的条件写入
 
-联调协议见[联合评审稿第 4.2 节](./modelserving-isolation-protocol.zh-CN.md)。以下为 JSON Patch 示例。原控制引用下标由实时 GET 确定。原组名缺失时省略对应两行。若 Pod 无 annotations，无需创建该字典。下例为已启用 Headless Service 且带有代表标签的 Entry。未启用时省略 MS name 标签的 test 和 remove。若无该标签，省略 scale-owner 的 test 和 remove。移除 name 前必须确认它等于当前 MS 名称（例中为 model），scale-owner 若存在必须等于当前 MS UID。发现冲突时停止并核查。出现版本冲突应重读原 UID 后再判断是否需要重试。
+联调协议见[联合评审稿第 4.3 节](./modelserving-isolation-protocol.zh-CN.md)。以下为 JSON Patch 示例。原控制引用下标由实时 GET 确定。原组名缺失时省略对应两行。若 Pod 无 annotations，无需创建该字典。下例为已启用 Headless Service 且带有代表标签的 Entry。未启用时省略 MS name 标签的 test 和 remove。若无该标签，省略 scale-owner 的 test 和 remove。移除 name 前必须确认它等于当前 MS 名称（例中为 model），scale-owner 若存在必须等于当前 MS UID。发现冲突时停止并核查。出现版本冲突应重读原 UID 后再判断是否需要重试。
 
 ### 写入暂停请求
 
@@ -515,5 +517,5 @@ plan(K):
 
 - **扩缩容。** 扩容先补期望数量的净缺口，缩容按版本需要保留的份数选择退出实例。纯扩缩容和同版修复单独计算，不借用滚动升级的额外容量。已脱管的 Pod 不计入受管副本，但继续占用实际资源。
 - **协调升级。** 配有跨 Role 协调时，换版要满足启动依赖和进度偏差限制，关联 Role 达标后共同晋升稳定版。净扩容不受换版偏差限制。原地更新期间只暂停正在更新单元内部的子副本调整。
-- **恢复与重启。** 重启后只看到 Entry 和 Worker 1，无法仅凭 Worker 2 缺失判断它是尚未建成还是被删除。没有其他故障证据时，按该实例已应用的模板补 Worker 2。确认故障或实际删除后才按恢复策略判断是否扩大重建范围。主动脱管按第 4.3 节单独处理。
+- **恢复与重启。** 重启后只看到 Entry 和 Worker 1，无法仅凭 Worker 2 缺失判断它是尚未建成还是被删除。没有其他故障证据时，按该实例已应用的模板补 Worker 2。确认故障或实际删除后才按恢复策略判断是否扩大重建范围。主动脱管按评审稿第 4.4 节单独处理。
 - **版本统计。** 按完整实例判断版本归属，按实际可服务能力判断可用性。Role 滚动期间，同一 ServingGroup 中的 Prefill 和 Decode 可能暂时属于不同版本，该 ServingGroup 可以可用，但不能计为完整的新版或旧版。

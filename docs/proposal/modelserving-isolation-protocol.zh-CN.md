@@ -43,7 +43,7 @@ ModelServing 需要处理三层关系。一个 ServingGroup 内可以有多个 R
 
 ### 3.2 功能规格
 
-`Index`（默认）不支持隔离。`Hash` 支持 Role 实例和 ServingGroup 隔离。`PodHash` 支持全部三种粒度，只有该模式允许单 Pod 隔离。
+`Index`（默认）不支持隔离。`Hash` 支持 Role 实例和 ServingGroup 隔离。在 `Hash` 下启用 `pod-hash` 插件后，额外支持单 Pod 隔离。
 
 **恢复粒度 ≤ 隔离粒度。** 隔离期间只暂停所选目标。若故障恢复会重建更大的范围，目标之外的健康成员也可能被意外删除。上层服务在发起前同时检查命名模式和 `spec.recoveryPolicy`。
 
@@ -53,7 +53,7 @@ ModelServing 需要处理三层关系。一个 ServingGroup 内可以有多个 R
 | Role 实例 | `None`、`RoleRecreate` | 恢复范围最多覆盖这个实例，不影响同一 ServingGroup 的其他实例 |
 | ServingGroup | `None`、`RoleRecreate`、`ServingGroupRecreate` | 三种策略的恢复范围都在目标 ServingGroup 内 |
 
-`None` 关闭主动故障恢复，仍会补齐缺员。默认策略为 `RoleRecreate`。例如即使启用了 `PodHash`，在默认策略下也不能只隔离 Worker，因为故障恢复还会重建同一实例的 Entry。
+`None` 关闭主动故障恢复，仍会补齐缺员。默认策略为 `RoleRecreate`。例如即使启用了 `pod-hash` 插件，在默认策略下也不能只隔离 Worker，因为故障恢复还会重建同一实例的 Entry。
 
 ### 3.3 风险与设计约束
 
@@ -83,9 +83,9 @@ ModelServing 需要处理三层关系。一个 ServingGroup 内可以有多个 R
 | --- | --- | --- |
 | `Index` | `model-0-decode-0-1` | 沿用 ServingGroup 和 Role 实例序号 |
 | `Hash` | `model-x7k2p-decode-h4q9m-1` | 替换 Role 实例时更换 `h4q9m`，同一实例内的成员名称固定 |
-| `PodHash` | `model-x7k2p-decode-h4q9m-1-75xhs` | 额外增加 Pod 后缀，允许同一编号的新旧 Pod 同时存在 |
+| `Hash` + `pod-hash` 插件 | `model-x7k2p-decode-h4q9m-1-75xhs` | 额外增加 Pod 后缀，允许同一编号的新旧 Pod 同时存在 |
 
-`Hash` 和 `PodHash` 共用下述调谐逻辑。`PodHash` 下的 hostname 随 Pod 名称变化，启动脚本和监控应从标签或环境变量取成员编号（rank）。补建前先查该 rank 是否已有受管 Pod。若原名仍被隔离现场占用，按固定顺序选择下一候选名。现场不变时，创建重试和控制器换主后仍能选中同一名称。
+下文介绍两种 Hash 配置共用的副本管理逻辑。Pod 的随机后缀及创建重试见第 4.2 节。
 
 #### 示例一 · 一个 Worker 消失，控制器如何决定补什么
 
@@ -128,7 +128,63 @@ ModelServing 需要处理三层关系。一个 ServingGroup 内可以有多个 R
 
 更多状态转换和逐轮执行细节见[技术设计附录](./modelserving-isolation-code-walkthrough.zh-CN.md#附录-hash-状态机与逐轮调谐示例)。
 
-### 4.2 上层服务如何发起、执行和解除隔离
+### 4.2 Pod Hash 随机命名与创建重试
+
+**同一个 Worker 可以换一个 Pod 名称，仍然是原 Role 实例的第 1 号成员。** 普通 Hash 将成员编号放在名称末尾，旧 Pod 仍在时，同名请求无法创建新 Pod。Pod Hash 给 Entry 和 Worker 都追加随机后缀，允许保留旧对象，同时为同一成员创建新对象。
+
+#### 成员身份与 Pod 名称
+
+沿用示例一。假设恢复策略为 `None`，Entry 一直受管，Worker 1 被手动删除。下图的短 ID 和后缀仅作示意。
+
+```text
+ServingGroup model-x7k2p  /  Role 实例 decode-h4q9m
+
+Entry  0   model-x7k2p-decode-h4q9m-0-b3q7n  （保留原 Pod 和 UID）
+Worker 1   model-x7k2p-decode-h4q9m-1-75xhs  （旧 Pod 已删除）
+                ↓ 同一 Role 实例补建 rank 1
+Worker 1   model-x7k2p-decode-h4q9m-1-k8f2d  （新 Pod，新 UID）
+```
+
+在同一个 ModelServing UID 下，Kthena 用完整的 ServingGroup 实例 ID、Role 名、Role 实例 ID 和 rank 定位受管成员，用 Pod UID 区分每次实际创建的对象。容器重启和原地升级保留 Pod 名称与 UID。故障删除或手动删除后重新创建时，名称可以变化，也允许复用已释放的名称。保留现场时，旧 Pod 已脱管且仍占用原名，替代 Pod 必须使用另一个名称。
+
+#### 配置与实现选择
+
+本稿采用 Hash 模式下的内置插件方案。创建 ModelServing 时一次配置，覆盖所有 Role 的 Entry 和 Worker，运行期间不能增删插件或改变其作用范围。
+
+```yaml
+spec:
+  replicaIdentity: Hash
+  plugins:
+    - name: pod-hash
+      type: BuiltIn
+```
+
+另一种做法是新增 `replicaIdentity: PodHash`，由 Controller 在构造 Pod 时直接生成最终名称。这样其他插件天然能读到最终名称，但需要扩展 CRD 枚举、准入校验、调谐入口和各处 Hash 模式判断。采用插件可以保留现有的 `Index`、`Hash` 两种取值，代价是需要保证命名插件先执行，并由 Controller 传入重试名称。
+
+#### 一次创建只随机命名一次
+
+第 4.1 节的状态机先决定是否需要补建。Controller 只对缺失的 rank 构造 Pod，已存在的受管 Pod 即使处于 Pending 也占据该位置。命名插件在 `OnPodCreate` 中确定名称，Controller 随后用最终名称登记内存中的在途请求（`inFlight`），再向 API Server 提交创建。
+
+以补建 Worker 1 时请求超时为例，后缀 `k8f2d` 在同一次创建中保持不变。
+
+| 调谐轮次 | Controller 观察到什么 | 本轮动作 |
+| --- | --- | --- |
+| 第 1 轮 | Worker 1 缺失 | 随机生成 `…-1-k8f2d` 并提交创建。请求超时，保留原名称，记录结果未知 |
+| 第 2 轮，已查到 | 发现名称、归属、成员身份和版本匹配的 Pod | 确认创建完成，清除记录，等待 Pod 就绪 |
+| 第 2 轮，仍未查到 | 到达复查时间，直接查询 API Server 后仍缺员 | 重新判断是否仍允许补建。允许时只给该 rank 传回原名 `…-1-k8f2d`，插件复用原名重试 |
+| 后续轮次 | 重试返回 `AlreadyExists` | 继续核实第一次请求的结果。不能换名再建，也不能仅凭名称相同确认成功 |
+
+首次创建明确被拒绝时可结束本次请求。若首次就返回同名冲突，先刷新实际成员，仅在确认原名被已脱管的旧 Pod 占用、该 rank 仍缺员时重新取名。归属不明时报告冲突。正常路径无需为生成后缀逐个查询候选名，也无需保存候选序号。
+
+#### 对现有行为的影响
+
+- **副本管理。** 扩缩容和滚动升级仍按 ServingGroup、Role 实例和版本计算。单个 Worker 换名不增加 Role 副本，不改变 `partition`、`maxSurge` 或恢复粒度。替换整个实例时沿用第 4.1 节的新实例 ID 分配规则。
+- **身份校验。** Controller 重建快照和驱逐准入共用名称校验。仅开启插件时接受带合法后缀的名称，仍校验控制引用、完整身份标签和 rank。普通 Hash 保留原校验。超长名称先缩短基础名，为后缀预留空间，最终名称满足 63 字符的 hostname 限制。
+- **网络与启动参数。** 命名插件先于 Headless Service 插件执行。自动设置的 hostname 跟随最终 Pod 名称，Entry 和全成员 Service 仍按 Role 实例命名。单 Pod 补建不更换 Service 名称或 UID。启动脚本、监控和依赖名称解析的插件应从 rank 标签或 `WORKER_INDEX` 取编号，名称末段已变为随机串。
+
+**待评审 · 换主时旧创建请求仍在途。** 已落库的 Pod 可通过受管成员快照恢复。若旧请求尚未落库，新 Controller 看不到原进程的随机名称，可能为同一 rank 创建另一个 Pod。两个请求都成功时，当前快照校验会报 `conflicting member`，阻塞该 ModelServing 的正常调谐。此窗口的处理方案暂未确定，本文不承诺跨重启的在途创建幂等，也不预设自动删除策略。
+
+### 4.3 上层服务如何发起、执行和解除隔离
 
 #### 第一步　在 ModelServing 上声明目标
 
@@ -177,7 +233,7 @@ metadata:
 
 Kthena 在首次读取时安排到期唤醒，即使没有新的 Pod 事件也会重新协调。计时只保存在内存中。换主后注解仍在就重新计时，实际等待可能延长。清键失败时当前主控制器继续恢复并重试清理。上层服务到时停止发送新 Patch，核对已发出的操作。
 
-### 4.3 Pod、Role 实例和 ServingGroup 三种粒度的隔离实现
+### 4.4 Pod、Role 实例和 ServingGroup 三种粒度的隔离实现
 
 #### 隔离如何改变第 4.1 节的状态转移
 
@@ -189,7 +245,7 @@ Kthena 在首次读取时安排到期唤醒，即使没有新的 Pod 事件也�
 
 #### 示例 · 同一个 Worker 故障下的三种隔离选择
 
-沿用第 4.1 节示例一，采用 `PodHash`，每个 ServingGroup 另有一个 Prefill 实例。假设当前没有版本变更。
+沿用第 4.1 节示例一，启用 `pod-hash` 插件，每个 ServingGroup 另有一个 Prefill 实例。假设当前没有版本变更。
 
 这次 `model-x7k2p` 中的 `decode-h4q9m` 出现故障。**与第 4.1 节中 Worker 已经丢失的情况不同，这次故障 Worker 仍在，能够保留现场。** 上层服务选择隔离范围，记录目标 Pod 的名称和 UID，向 ModelServing 写入对应注解。写入成功后即可逐个脱管。
 
@@ -197,7 +253,7 @@ Kthena 在首次读取时安排到期唤醒，即使没有新的 Pod 事件也�
 
 ##### US-1 · 只保留故障 Worker
 
-上层服务指定 `scope=Pod`，按原 Pod 名选择 Worker 1。按第 4.2 节移除它的控制引用和适用的关联字段后，原 Pod 仍占用名称 `model-x7k2p-decode-h4q9m-1-75xhs`。
+上层服务指定 `scope=Pod`，按原 Pod 名选择 Worker 1。按第 4.3 节移除它的控制引用和适用的关联字段后，原 Pod 仍占用名称 `model-x7k2p-decode-h4q9m-1-75xhs`。
 
 控制器从原 Pod 标签定位对应的 ServingGroup、Role 实例和 rank。Entry 仍受管，局部汇总结果与第 4.1 节相同，10 个 Decode 实例都在，仅缺 rank 1。区别在于这次有有效隔离请求，控制器暂缓该 rank 的 `Repair`。上层服务删除隔离注解后，下一轮 `Observe → Repair` 创建 `model-x7k2p-decode-h4q9m-1-k8f2d`。新旧 Worker 名称不同，原 Entry 的 UID 和 Role ID 都不变。
 
@@ -232,9 +288,9 @@ Kthena 在首次读取时安排到期唤醒，即使没有新的 Pod 事件也�
 
 Controller 重启后从仍保留的原 Pod 标签、当前控制引用和隔离注解重算范围。残留的 Service 或 PodGroup 不能证明实例仍在。主动解除和超时都按最新期望和实际受管成员补建。
 
-### 4.4 受管成员变化后同步关联资源
+### 4.5 受管成员变化后同步关联资源
 
-第 4.3 节更新受管成员后，Kthena 需要同步使用这些成员的资源。脱管 Pod 可能仍处于 Running，不能等新 Pod Ready 后才清理旧地址或采样对象。
+第 4.4 节更新受管成员后，Kthena 需要同步使用这些成员的资源。脱管 Pod 可能仍处于 Running，不能等新 Pod Ready 后才清理旧地址或采样对象。
 
 | 关联资源 | 原实例仍在时 | 替换整个实例时 |
 | --- | --- | --- |
@@ -243,7 +299,7 @@ Controller 重启后从仍保留的原 Pod 标签、当前控制引用和隔离�
 | 原生 HPA 和内置伸缩 | Hash 路径为每个 ServingGroup 选择一个 Entry，新增 `scale-owner` 标签供原生 HPA 选择。代表脱管时重选。内置采样单独按控制引用和 UID 过滤 | ServingGroup 未变时保留仍有效的代表。新 ServingGroup 独立选举代表 |
 | Volcano PodGroup | ServingGroup 仍在时复用原 PodGroup。新 Pod 按原调度约束加入，已脱管 Pod 不再计入该 PodGroup | 新 Role 实例在原 PodGroup 中使用新 Role ID。替换 ServingGroup 时创建新 PodGroup，确认引用后清理旧资源 |
 
-### 4.5 隔离现场查询
+### 4.6 隔离现场查询
 
 完整脱管后，按原名称或标签查询即可。新建的 Role 实例和 ServingGroup 使用新 ID，不会匹配旧 ID，无需额外过滤 OwnerReference。
 
@@ -269,27 +325,28 @@ kubectl get pods -n demo -l 'modelserving.volcano.sh/group-name=model-x7k2p' -o 
 
 ## 5. 性能影响
 
-预计隔离不会显著增加日常协调开销。隔离期间每个目标 Pod 需要一次修改，隔离 ServingGroup 的耗时随成员数增长。PodHash 补建时需要额外查重，重点压测大型 ServingGroup 分批脱管和同一编号多次隔离的场景。
+预计隔离不会显著增加日常协调开销。隔离期间每个目标 Pod 需要一次修改，隔离 ServingGroup 的耗时随成员数增长。Pod Hash 正常命名只做本地计算。重点压测批量创建、超时后的复查和同一 rank 多次隔离。
 
 ## 6. 生产升级与回退
 
-**升级。** 存量 ModelServing 继续使用 Index，不自动改名或重建。先升级 CRD、准入和 Controller，确认所有写入方均支持三种取值，再允许创建 `Hash` 或 `PodHash` 负载。存量服务若要切换模式，需另建负载并迁移流量。
+**升级。** 存量 ModelServing 继续使用 Index，不自动改名或重建。先升级 CRD、准入和 Controller，确认各组件支持 Hash 和命名插件后，再开放对应配置。存量服务若要切换模式，需另建负载并迁移流量。
 
-**回退到只支持 Index 的版本前，必须清理全部 `Hash` 和 `PodHash` 模式的 ModelServing，包括已缩到零副本的对象。** 旧控制器无法按 Hash 身份管理这些对象。只删除隔离注解、清空 Pod 或将副本缩零都不满足回退条件。
+**回退到只支持 Index 的版本前，必须清理全部 `Hash` 模式的 ModelServing（含启用命名插件的负载），包括已缩到零副本的对象。** 旧控制器无法按 Hash 身份管理这些对象。只删除隔离注解、清空 Pod 或将副本缩零都不满足回退条件。
 
-1. 停止发起隔离和新建 `Hash`、`PodHash` 负载，结束在途任务，清除残留请求。
+1. 停止发起隔离和新建 `Hash` 负载，结束在途任务，清除残留请求。
 2. 对仍在服务的负载，先新建兼容目标版本的负载并切流，再由当前版本删除不兼容的 ModelServing。已脱管的现场单独核实，不随原负载自动清理。
-3. 确认集群内没有目标版本无法管理的对象，再回退控制器及相关配置。若目标版本支持普通 Hash 但不支持 PodHash，至少需迁出并清理 PodHash 负载。无法完成迁移时保留当前控制器。
+3. 确认集群内没有目标版本无法管理的对象，再回退控制器及相关配置。若目标版本支持 Hash 但不支持命名插件，需先迁出并清理启用了该插件的负载。无法完成迁移时保留当前控制器。
 
 ## 7. 测试建议
 
-- **升级兼容。** 存量 Index 负载升级后 UID 和名称不变。普通 Hash 与 PodHash 分别验证扩缩容、滚动升级、回滚和恢复。模式不可原地切换。
+- **升级兼容。** 存量 Index 负载升级后 UID 和名称不变。在 Hash 下分别关闭和启用命名插件，验证扩缩容、滚动升级、回滚和恢复。模式不可原地切换。
 - **分层增量计算。** 按第 4.1 节的 100 个 ServingGroup、1,000 个 Decode 实例构造场景。分别模拟缺少一个 Worker、整个实例消失和主动隔离，核对动作选择、重算范围及全局计数，并与重启后全量重建的结果对照。
 - **状态机与隔离。** 验证同一轮只派发一类动作。构造目标缺员、目标清空、其他 ServingGroup 同时故障三种情况，确认暂停的 Scale 不阻塞可执行的 Repair，解除后无需新 Pod 事件也能补建。
-- **滚动语义。** 对 Hash 和 PodHash 分别验证增大分区触发灰度回滚、稳定版晋升、连续发布和滚动中扩缩容。验证连续发布示例中 Index 可保留 A、B、C，Hash 最终仅保留 A、C。按 4.1 节三副本示例核对首个新版 UID 最终保留，新实例未 Ready 时不提前删除旧实例。
-- **三种隔离。** 按 3.2 节验证各恢复策略和命名模式。逐项核实 4.3 节的原 Pod UID、实际补建层级和数量，覆盖仅含一个 Pod 的 Role 实例和仅含一个 Role 实例的 ServingGroup。
+- **滚动语义。** 分别在启用和关闭命名插件时验证增大分区触发灰度回滚、稳定版晋升、连续发布和滚动中扩缩容。验证连续发布示例中 Index 可保留 A、B、C，Hash 最终仅保留 A、C。按 4.1 节三副本示例核对首个新版 UID 最终保留，新实例未 Ready 时不提前删除旧实例。
+- **三种隔离。** 按 3.2 节验证各恢复策略和命名模式。逐项核实 4.4 节的原 Pod UID、实际补建层级和数量，覆盖仅含一个 Pod 的 Role 实例和仅含一个 Role 实例的 ServingGroup。
 - **分批脱管。** 分别在移出首个和最后一个成员后暂停操作。验证目标范围无提前删除、无提前补建，其他实例仍可恢复。ServingGroup 隔离时不在原 ServingGroup 补建 Role 实例。
 - **超时和重启。** 覆盖默认时长、指定超过 300 秒、提前解除、部分脱管后中断、换主重新计时、无新事件时到期唤醒和清键失败。验证携带过期资源版本的清理请求被拒绝，同一目标重复隔离时上一笔重试已经结束。
-- **创建幂等。** 创建响应丢失、换主、连续隔离同一编号时，检查只有一个受管成员。提前移除现场时验证冲突告警。
+- **Pod Hash。** 分别覆盖 Entry、Worker、超长名称、同一 Role 同时缺两个 rank、手动删除和连续隔离。检查启动参数、hostname、Service UID 以及驱逐校验，确认两个 rank 不会共用重试名称。
+- **创建重试。** 注入响应丢失和重试同名冲突，核实同一进程的重试始终使用首次名称。已落库后重启应识别现有成员。另行复现第 4.2 节的在途换主窗口，记录重复 rank 和调谐影响，作为待决项。
 - **关联资源。** 分别开关 Headless Service，覆盖保留和移除 `name` 的两条事件路径。检查服务地址、RankTable、HPA 代表、内置采样及 原 Volcano PodGroup 成员。
-- **异常与回退。** 注入在途删除、GPU 不足、目标并发缩容。验证旧版本上线前能发现不兼容对象，包括零副本的 Hash 和 PodHash 负载。
+- **异常与回退。** 注入在途删除、GPU 不足、目标并发缩容。验证旧版本上线前能发现不兼容对象，包括零副本且启用了命名插件的 Hash 负载。
