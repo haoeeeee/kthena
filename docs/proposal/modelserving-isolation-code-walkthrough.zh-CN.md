@@ -2,20 +2,18 @@
 
 配套[联合评审稿](./modelserving-isolation-protocol.zh-CN.md)。以 [028 双模式设计，固定提交 505f9a8](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/README.md) 为基础。本文给出拟改动和验证方法，本地源码链接指向当前 Index 实现，只用于定位原有假设。
 
-> **版本说明**　本文保留了新增 `PodHash` 枚举和固定候选名称的早期方案。当前评审采用 Hash 模式下的随机命名插件，配置、重试和换主边界以[评审稿第 4.2 节](./modelserving-isolation-protocol.zh-CN.md#42-pod-hash-随机命名与创建重试)为准。
-
 ## 1. 结论与保证范围
 
-**可以省掉每次创建的持久化记录。** 对仍有受管成员的 Role，完整父身份可以从兄弟 Pod 还原。原现场继续占名，替代 Pod 自己就是创建成功的证据。给每个 rank 一串固定候选名，先找已存在的受管成员，缺员时按顺序选第一个未占用的名字。换主后用同样的输入得到同样的名字。
+**Hash 模式下由内置 `pod-hash` 插件生成随机后缀。** 同一进程内重试复用原名，换主后按逻辑成员恢复，允许短暂超量。第 4 节描述基于 Hash Controller 的拟议改动，配置和示例见[评审稿第 4.2 节](./modelserving-isolation-protocol.zh-CN.md#42-pod-hash-随机命名与创建重试)。
 
-| 问题 | 可交付的保证 |
+| 问题 | 设计结论 |
 | --- | --- |
-| 旧请求超时，换主后还能创建吗 | 父身份、布局和占名现场稳定时，两任控制器最多创建一个同时存在的同名对象。允许发出多次请求 |
-| 旧现场被提前清掉，或整套 Role 消失呢 | 无法保证选回原名或原父身份。需检测重复、停止扩大冲突，不能承诺任意时序下只创建一次 |
+| 旧请求超时，换主后还能创建吗 | 按受管成员快照判断。旧请求迟到导致同一 rank 重复时，只清理可核实的多余受管对象 |
+| 整个 Role 身份改变怎么办 | 不同 Role 实例分别计数，由实例池处理超量。已脱管现场始终排除 |
 | 需要保存什么 | 复用 MS 的模式、暂停注解以及现有 Pod、PG、Service、历史。上层服务沿用自己的任务记录保存原 UID 清单。Kthena 不新增 ConfigMap、Lease、CRD、创建流水、状态游标或每个 rank 的代际号 |
 | 完全没有上层任务记录行不行 | 单靠一个 Role 路径无法还原操作前的全部 UID，也无法区分已被外部删除和从未存在。可以重算当前缺口，无法承诺逐个核实原现场 |
 
-[028 生命周期](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/lifecycle.md#L11-L21) 为组和 Role 分配 128 位实例 ID，名称中的短串初始取 12 位。Pod 名止于 rank。整 Role 退出会换 Role ID，因此通常不冲突。单独保留 Worker 时，原 Role 仍在，原名一直被占用。直接对原名做一次固定散列也会撞名。关键在于**同一成员有多个可重算的候选名**。
+[028 生命周期](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/lifecycle.md#L11-L21) 为组和 Role 分配 128 位实例 ID，名称中的短串初始取 12 位。Pod 名止于 rank。整 Role 退出会换 Role ID，因此通常不冲突。单独保留 Worker 时，原 Role 仍在，原名一直被占用。直接对原名做一次固定散列也会撞名。因此由插件为新 Pod 随机命名，按成员身份做数量判断。
 
 ## 2. 控制器改造全景
 
@@ -29,13 +27,13 @@
 共享控制器、Informer 和工作队列
   ├─ Index 或未指定模式
   │    原事件处理、序号 Store、序号补洞、原版本计划和状态写回
-  └─ Hash 或 PodHash
+  └─ Hash（可选 pod-hash 插件）
        子资源事件、宽限到期、暂停到期只唤醒所属 MS
        每个 MS UID 仅允许一轮协调决策，不同 UID 可并行
        同一轮先读取和规划，再统一执行，最后发布状态
 ```
 
-`spec.replicaIdentity` 取值为 `Index`、`Hash` 或 `PodHash`，缺省为 `Index`。下文的 Hash 路径同时包含后两种模式。准入、分流、滚动升级、恢复、插件和状态统计共用同一判断。只有 Pod 命名、按 rank 查重和单 Pod 隔离准入需要区分 `PodHash`。未知取值拒绝处理，不回落到 Index。
+`spec.replicaIdentity` 取值为 `Index` 或 `Hash`，缺省为 `Index`。仅在 Hash 下允许启用 `pod-hash`，不增加第三种枚举。插件覆盖所有 Entry 和 Worker，创建后配置不可变。
 
 分派必须早于 Index 的删除续办、序号清理和状态写入。子对象按真实控制引用和父 UID 查找所属模式，禁止通过名字猜分支。脱管事件通过旧引用唤醒原 MS。MS 删除或失租时停止派发，清除该 UID 的进程内状态。迟到回执不能用于同名新 MS。
 
@@ -43,7 +41,7 @@
 
 | 模块 | 本地起点 | Hash 目标行为 |
 | --- | --- | --- |
-| API、准入和兼容 | [ModelServingSpec](../../pkg/apis/workload/v1alpha1/model_serving_types.go#L60)、[校验](../../pkg/model-serving-controller/webhook/validator.go#L130) | 增加不可变 `spec.replicaIdentity`，缺省 Index。同步 CRD、生成客户端、准入、权限和父控制器写入。Hash 固定滚动粒度，LWS 继续 Index。CRD 枚举和客户端同步支持三种取值。旧版回退前清理目标版本不能管理的 MS，含零副本对象 |
+| API、准入和兼容 | [ModelServingSpec](../../pkg/apis/workload/v1alpha1/model_serving_types.go#L60)、[校验](../../pkg/model-serving-controller/webhook/validator.go#L130) | 增加不可变 `spec.replicaIdentity`，缺省 Index。同步 CRD、生成客户端、准入、权限和父控制器写入。Hash 固定滚动粒度，LWS 继续 Index。校验插件作用范围及顺序。旧版回退前清理目标版本不能管理的 MS，含零副本对象 |
 | 实例索引 | [组同步](../../pkg/model-serving-controller/controller/model_serving_controller.go#L847)、[Role 同步](../../pkg/model-serving-controller/controller/model_serving_controller.go#L1142) | `hash_snapshot` 以 MS UID、组 ID、角色名、实例 ID、rank 建索引。一个物理 Pod 另看 UID。每轮快照与跨轮在途记录分开，重启后用实物和可信标记重建 |
 | 数量、分区与依赖 | [序号补洞](../../pkg/model-serving-controller/controller/model_serving_controller.go#L3292)、[Role 协调](../../pkg/model-serving-controller/controller/role_rolling_update_coordinator.go#L90) | `hash_pools` 按滚动层计算版本份数。组滚动用 MS 下的组池，Role 滚动用每组每角色的实例池。分区按份数保留稳定版，不能用序号比较。联动检查启动依赖和升级偏差 |
 | 恢复和原地更新 | [故障处理](../../pkg/model-serving-controller/controller/model_serving_controller.go#L2230)、[删除事件](../../pkg/model-serving-controller/controller/model_serving_controller.go#L2427) | `hash_recovery` 区分真实故障、初建未齐、控制引用移除和已批准退出。宽限到期重新核实。原地更新从目标版本、原 UID 和容器状态判断完成，更新期间冻结该单元内部子扩缩 |
@@ -73,7 +71,7 @@
 | --- | --- |
 | [MS 更新](../../pkg/model-serving-controller/controller/model_serving_controller.go#L280)、[Pod 更新](../../pkg/model-serving-controller/controller/model_serving_controller.go#L352) | 单改注解可能被过滤。显式比较暂停键的新旧值。Pod 更新同时识别新旧控制引用，给原 MS 入队，不能依赖 Delete 事件 |
 | [Pod 同步](../../pkg/model-serving-controller/controller/model_serving_controller.go#L1454)、[成员完整性](../../pkg/model-serving-controller/controller/created_roles.go#L50) | 不把脱管 Pod 当孤儿删除。先分离受管与脱管，再做 rank 去重、完整性和故障判断 |
-| [生成名称](../../pkg/model-serving-controller/utils/utils.go#L94)、[按 Role 创建](../../pkg/model-serving-controller/controller/model_serving_controller.go#L3428) | 原逻辑能按序号生成 Entry 和 Worker 全部名字。Hash 先确定实际缺失的 rank 集合，每个 rank 只提交一个确定名称 |
+| [生成名称](../../pkg/model-serving-controller/utils/utils.go#L94)、[按 Role 创建](../../pkg/model-serving-controller/controller/model_serving_controller.go#L3428) | 原逻辑能按序号生成 Entry 和 Worker 全部名字。Hash 先确定实际缺失的 rank 集合，同一次创建重试沿用首次提交的名称 |
 | [处理同名](../../pkg/model-serving-controller/controller/model_serving_controller.go#L3516) | 原分支有标签匹配且非当前 owner 时调用删除的路径。Hash 必须在此之前独立分流，禁止对保留现场调用 deleteConflictingPod |
 | [Ready 判断](../../pkg/model-serving-controller/controller/model_serving_controller.go#L2544)、[RankTable](../../pkg/model-serving-controller/plugins/ranktableutil/sync.go#L347)、[发现](../../pkg/model-serving-controller/plugins/pod_discovery.go#L124) | 由同一份受管成员索引返回真实 Pod 名、UID、IP，不用拼出的确定名反查，不凭标签和 Running 判定归属 |
 | [滚动意图](../../pkg/model-serving-controller/controller/rollout_intent.go#L34) | 仅比较 generation 不能发现暂停变化。对受影响的写入再读 MS 和目标实物，校验 UID、请求值、期望与当前归属 |
@@ -84,22 +82,23 @@
 
 ### 3.1 读入请求与现场
 
-[评审稿 4.2 和 4.3](./modelserving-isolation-protocol.zh-CN.md) 分开定义创建配置和单次请求。普通 Hash 支持 Role 和组级，`spec.replicaIdentity: PodHash` 额外支持单 Pod。只用 `workload.kthena.io/fault-isolation` 传递当次请求，无需回写确认。
+[评审稿 4.2 和 4.3](./modelserving-isolation-protocol.zh-CN.md) 分开定义创建配置和单次请求。普通 Hash 支持 Role 和 ServingGroup 隔离。启用 `pod-hash` 且 `recoveryPolicy=None` 时，支持单个和批量 Pod 隔离。只用 `workload.kthena.io/fault-isolation` 传递当次请求，无需回写确认。
 
-**目标格式。** [Kubernetes HPA](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/) 用 `scaleTargetRef` 的 kind 和 name 定位对象，[Chaos Mesh](https://chaos-mesh.org/docs/define-chaos-experiment-scope/) 支持按命名空间和 Pod 名指定故障实验对象。这里由 MS 确定命名空间，逻辑 Role 和组没有独立 CR，使用 `scope` 和 `name`，无需把每一层都建成资源引用。
+**目标格式。** [Kubernetes HPA](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale-walkthrough/) 用 `scaleTargetRef` 的 kind 和 name 定位对象，[Chaos Mesh](https://chaos-mesh.org/docs/define-chaos-experiment-scope/) 支持按命名空间和 Pod 名指定故障实验对象。这里由 MS 确定命名空间，逻辑 Role 和组没有独立 CR，用 `scope` 选择粒度。`name` 和 `names` 必须且只能提供一个，后者仅供 Pod 批量隔离使用。
 
 - `ServingGroup` 直接用完整 group-name。`Role` 用 `<group-name>/<role-id>`，按两个完整标签等值匹配，不按连字符拆 Hash，也不用角色名批量选取。保留这两个标签，目标清空后仍能识别原组和实例。角色名取原成员的 role 标签。
-- `Pod` 按完整物理名 GET，包括短名回退场景。从对象的受保护标签取得组、Role 和 rank。上层按原 UID 条件修改。换主后即使已脱管，也能从保留的原 Pod 还原路径。已脱管时需按第 4 节核验候选名和身份。若现场被外部删除且无法再确定原路径，报告现场丢失，不从 Pod 名猜 rank 或扩大暂停范围。读取错误则重试。
-- 上层首次写入前确认目标存在且唯一，按原 UID 清单操作。清空后控制器不能要求目标仍有受管成员才接受暂停。同一 MS 的操作由上层串行执行，上一笔的在途修改和清理重试结束后再开始下一笔。
+- 批量 Pod 的 `names` 是非空数组，元素为不重复的完整 Pod 名。上层发起前校验所有目标的命名空间、控制引用及 MS UID。允许跨 Role 和 ServingGroup。名单一次写全，整笔共用一个截止时间、一次解除。逐项核对 UID，不授权同名替代对象。
+- `Pod` 按完整物理名 GET，包括短名回退场景。从对象的受保护标签取得组、Role 和 rank。上层按原 UID 条件修改。换主后即使已脱管，也能从保留的原 Pod 还原路径。已脱管时核验原 UID 和受保护的身份标签。若现场被外部删除且无法再确定原路径，报告现场丢失，不从 Pod 名猜 rank 或扩大暂停范围。读取错误则重试。
+- 上层首次写入前确认每个目标存在且唯一，按原 UID 清单操作。清空后控制器不能要求目标仍有受管成员才接受暂停。同一 MS 的操作由上层串行执行，上一笔的在途修改和清理重试结束后再开始下一笔。
 
 - 上层服务在发起前检查 MS UID、模式、角色存在性、完整路径、目标 UID、当前受管范围及策略。`None` 允许三种粒度，`RoleRecreate` 允许 Role 和组，`ServingGroupRecreate` 只允许组。仍遵守 [028 的组合限制](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/contract.md)，例如 RoleRollingUpdate 不能搭配 ServingGroupRecreate。暂停键通过条件写防止覆盖。上层服务按评审稿 2.4 避开同范围的扩缩容、滚动升级和目标退出，不依赖 Webhook 判断发布进度或拦截这些操作。
 - 给可信上层服务开放最小例外。仅在匹配暂停目标时，允许同一 Patch 移除当前 MS 控制引用、原 PodGroup 关联和存在的本 MS 代表标签。启用 Headless Service 时同时移除 `modelserving.volcano.sh/name`。使用更新前的 name 和控制引用核验身份，继续保护完整组 ID、Role ID、rank 等身份标签、禁止伪造无主的相同身份对象、禁止任意改挂。普通用户不能靠复制标签制造可跳过的占名现场。准入不可用或无法保证这项约束时关闭入口。
 - 读取包括终止中和 Failed 的 Pod、PG、专用 Service、历史及本进程未决请求。使用控制引用的 GVK、名称、UID 确认归属。按全量身份索引受管成员。脱管现场只参与占名和引用核实，不参与计数、删除、故障判定、发现或版本信用。
-- 脱管后不再有原 owner UID 可查。带后缀模式用当前 MS UID 重算候选名，再核对受保护的组、Role、rank、无控制引用、已脱离原 PG、未终止。历史可信性来自准入约束，名称本身不能证明授权。基础 Hash 不需要跳过同 rank 的原名，未能证明归属的对象一律不给写权限。
+- 脱管后原 owner UID 已不可见。随机后缀无法证明归属。核对原 UID、受保护的实例标签与脱管结果，任何无法确认归属的对象均不得自动删除。
 
 ### 3.2 沿用 028 的统计，只过滤当前允许发起的动作
 
-**暂停键包含 scope、name 和可选的 timeoutSeconds。** 暂停是否有效不比较 Generation。仍沿用原有写前校验，Spec 变化使本轮旧计划作废，下一轮继续读取同一个暂停请求。MS 仅修改注解也要入队。不能用 `observedGeneration` 推断是否已完成隔离。
+**暂停键包含 `scope`、`name` 或 `names`，以及可选的 `timeoutSeconds`。** 暂停是否有效不比较 Generation。仍沿用原有写前校验，Spec 变化使本轮旧计划作废，下一轮继续读取同一个暂停请求。MS 仅修改注解也要入队。不能用 `observedGeneration` 推断是否已完成隔离。
 
 [028 根状态机](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/state-machine.md#L70-L94) 先筛选可执行动作，再从 Resume、Scale、Repair、Roll 中选一类。必须在选择前去掉被暂停的候选，否则每轮可能都选中一条不能执行的 Scale，饿死其他实例的 Repair。
 
@@ -113,7 +112,15 @@
 | Roll 与删除 | 沿用原版本配额和退出规则。正常换版、缩容、删除不受暂停保护。涉及旧现场的删除仍须核实当前控制引用和 UID |
 | 执行与发布 | 每批写前重查请求值、MS UID、当前归属及期望。暂停键变化或本地计时到期即放弃未发送的受影响动作并重算。状态按实物发布，暂缓的缺口不算 Ready，不触发版本晋升 |
 
-#### 每轮只在实际缺口所在层处理一次
+#### 将批量目标映射到 rank 和副本池
+
+单个 Pod 也按一个元素的名单处理。按 MS UID 隔离请求上下文，以 `(group-instance-id, role-instance-id, rank)` 建集合，另存原 Pod 名和 UID 供核实。各目标共享 MS 上同一条计时记录。换主时按原名单和仍保留的 Pod 重算，不重置单个成员的计时。
+
+- [collectCandidates](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_batch.go#L173-L195) 只为仍有可补 rank 或需要同步 Service 的实例生成 `ensureReplica`。在 [ensureMembers](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_write.go#L449-L516) 的 rank 循环中再次跳过目标，避免同一 Role 的非目标成员无法补建。
+- 按 [poolKey](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_batch.go#L262-L267) 汇总已确认清空的实例。在 `groups` 池按完整 ServingGroup ID 去重。仅对仍存续的 ServingGroup，在 `groupID/roleName` 池按完整 Role 实例 ID 去重。每轮根据实际受管成员重算，不能累加事件次数。
+- 一笔请求中可同时有缺 rank、缺 Role 和缺 ServingGroup 三类情况。聚合时先判断父级是否已清空，避免对同一缺口重复扣减。统一解除后仍由原状态机选择每轮的动作类别。
+
+#### 每个缺口只在实际所在层处理一次
 
 使用 [028 原有数量计算](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/rollout.md#L66-L112)。`N` 为池的期望数量，`C` 含已受管实例、已预约创建和原地更新，`G` 是已批准的待补份额。原始净缺口 `H = max(0, N − ΣC − ΣG)`。先核清终止成员和未决写，未查清时等待，不能按零成员处理。
 
@@ -122,11 +129,13 @@
 | 无暂停，或本池与目标无关 | 仍允许按原算法补至多 H 份 |
 | 组仍在，隔离整个组 | 禁止在该组新发起所有子 Role 和 rank 补缺。其他组不受影响，组池不扣缺口 |
 | 组仍在，隔离的 Role 还有成员 | 过滤这个实例全部 rank 的恢复和补齐。同名 Role 池的其他实例仍按原规则处理 |
-| 组和 Role 仍在，隔离单 Pod | 只过滤该成员对应的恢复和补齐，不扣 Role 或组的净缺口 |
-| 组仍在，目标 Role 因脱管清空 | 只把该组同名 Role 池的新增上限降为 `max(0, H − 1)`。包括隔离唯一 Pod 的场景 |
-| 目标所在组因脱管清空 | 不再生成旧组内子动作。只把 MS 组池的新增上限降为 `max(0, H − 1)`，包括隔离最后一个 Role 或 Pod 的场景 |
+| 组和 Role 仍在，隔离一个或多个 Pod | 仅过滤选中的 rank，不扣 Role 或组的净缺口 |
+| 组仍在，同一池有 D 个 Role 实例因脱管清空 | 该组同名 Role 池最多新增 `max(0, H − D)` 份 |
+| 有 D 个 ServingGroup 因脱管清空 | 不再生成这些组的子动作。MS 的组池最多新增 `max(0, H − D)` 份 |
 
-同一笔暂停只走一个适用分支。H 已包含其他预约，不能额外增加虚拟 W、Q 或 G。上限在整个池内共享，不能给每个版本各扣一次。实际派发仍受原版配额、容量、依赖和并发约束限制。所选动作获批后立即更新本轮计数。若目标路径下出现不在原清单中的新受管 UID，上层服务暂停后续 Patch 并核实，不能将其并入原现场。原组清空时仅剩的 PG 或 Service 不证明实例存在，按原规则核实引用后清尾。
+D 是本池内去重后的暂缓份数。例如一个组缺 3 个 Decode，其中 2 个因隔离清空，仍可补 1 个。另一组整体清空只占组池 1 份，不改变前一组的计算。
+
+H 已包含其他预约，不能额外增加虚拟 W、Q 或 G。上限在整个池内共享，不能给每个版本各扣一次。实际派发仍受原版配额、容量、依赖和并发约束限制。所选动作获批后立即更新本轮计数。若目标路径下出现不在原清单中的新受管 UID，上层服务暂停后续 Patch 并核实，不能将其并入原现场。原组清空时仅剩的 PG 或 Service 不证明实例存在，按原规则核实引用后清尾。
 
 #### 用同一组输入复算重启结果
 
@@ -152,7 +161,7 @@
 
 **请求只传时长。** `timeoutSeconds` 省略取 120，填写时使用上层指定的正整数秒数，不做业务截断。解码时检查类型与时长转换溢出。无效请求记录原因并走正常协调。无需 Webhook 填充默认值，计时与 `restartGracePeriodSeconds` 独立。
 
-**入口和缓存。** [updateModelServing](../../pkg/model-serving-controller/controller/model_serving_controller.go#L280) 目前会忽略 Spec 和 rollout-version 均未变化的更新。将暂停键的新增、变化、删除纳入入队条件。启动或成为主控制器时遍历现有 MS 入队。按命名空间和名称串行协调，记录 MS UID、注解原始值和本地到期时间。每个有请求的 MS 至多一条记录，生命周期独立于 Pod、Role 和组缓存。即使目标成员全部消失也不能清掉计时。
+**入口和缓存。** [main 上的 updateModelServing](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/model_serving_controller.go#L340-L353) 在 Spec、删除时间和 Volcano 队列注解均未变化时跳过更新。将暂停键的新增、变化、删除纳入入队条件。启动或成为主控制器时遍历现有 MS 入队。按命名空间和名称串行协调，记录 MS UID、注解原始值和本地到期时间。每个有请求的 MS 至多一条记录，生命周期独立于 Pod、Role 和组缓存。即使目标成员全部消失也不能清掉计时。
 
 ```text
 读最新 MS → 读取失败则保留记录并重试，不根据旧快照执行写操作
@@ -160,21 +169,38 @@
           → 新的有效请求，记 deadline = now.Add(有效时长)
           → 原请求仍在，沿用 deadline
              ├─ now < deadline   注册唤醒，按目标过滤恢复及补建
-             └─ now ≥ deadline   停止过滤，按原值清键，按最新对象协调
+             └─ now ≥ deadline   停止过滤，核实缺口并按 recoveryPolicy 恢复，条件清键
 ```
 
 1. **计时。** 使用进程内单调时钟。先登记延迟入队，再进入可能提前返回的规划分支。合并 028 既有唤醒时间，取最早值。每次提前醒来都重新安排剩余时间。旧定时器只入队，不能直接清键或补建。重复观察相同注解不续期，其他字段引起的资源版本变化也不续期。观察到注解删除时清除该 UID 的计时记录，即使下一轮协调前又写入相同值。
 2. **到期清理。** 每轮最多尝试一次第 6 节的条件删除。成功后使用返回的新对象或重新入队，避免沿用旧资源版本写状态。条件不符则重读并重新规划，不直接替换旧 Patch 的版本号重发。超时或拒绝时保留原 deadline，读回仍是同一请求就按已到期继续 028，并单独退避重试清理，不能因反复清键失败跳过正常恢复。[现有 ClusterRole](../../charts/kthena/charts/workload/templates/kthena-controller-manager/rbac/cluster-role.yaml#L51) 已允许 Patch MS 主资源。
 3. **重启。** 丢失领导权即停止写入并丢弃本地计时。新主只看当前对象，键仍在就重新计时，包括上一任清理失败的情况。日志记录本轮首次观察和有效秒数，无需推测上一任已用时间。指定时长无法约束跨任期总时长。
-4. **上层服务。** 申请时测试 UID 和资源版本，首次发送即计时。已提交或响应未知的申请先重读，禁止在键消失后重放。每次 Pod Patch 前检查最新 MS UID、完整键值和剩余预算，限制调用时长。到期或遗失起点后停止发新请求，核实在途操作和原 UID，按原值清键。MS 和 Pod 之间没有原子提交。
+4. **上层服务。** 申请时测试 UID 和资源版本，首次发送即计时。已提交或响应未知的申请先重读，禁止在键消失后重放。每次 Pod Patch 前检查最新 MS UID、完整键值和剩余预算，限制调用时长。到期或遗失起点后停止发新请求，核实在途操作和原 UID。部分脱管超时由 Kthena 处理并清键，上层不抢先清键。MS 和 Pod 之间没有原子提交。
 5. **权限边界。** 脱管准入可以检查调用者、请求格式、目标与原归属，无法读取主控制器的内存计时。残留键不能证明仍有时间。该方案依赖可信上层服务遵守本地时限，不提供服务端跨重启强制截止。
 
 
-### 3.3 解除暂停后决定补哪一层
+**部分脱管超时。** 到期即停止过滤。清键前核对原目标和当前受管成员，对已证实由部分脱管造成的缺口，按当前 `spec.recoveryPolicy` 生成恢复动作。不能只撤销过滤并期待 `losses` 触发恢复，因为已核实脱管的 UID 原本就不会计入意外丢失。计时到期不等同于整批隔离成功，也不授权删除已脱管对象。
+
+- `None` 保留仍受管的成员，按实际缺口补齐。普通 Hash 的固定名称若被现场占用，报告冲突并退避，不调用冲突删除，不提升恢复粒度。
+- `RoleRecreate` 对仍存在且受影响的 Role 实例发起正常退出与重建。`ServingGroupRecreate` 对仍存在且受影响的 ServingGroup 执行同一流程。复用既有退出标记与写前校验，已提交的退出不重复发起。已消失的实例通过副本池补齐。
+- 未发生脱管时恢复普通调谐，不因超时单独触发删除。全部脱管时按第 3.3 节补齐。清键失败不延长本任暂停，清键后也不得仅凭旧超时记录重放删除。
+
+### 3.3 正常解除或全部脱管后决定补哪一层
 
 ![Pod、Role 和整组隔离后的身份变化](images/pod-isolation/compare-targets.png)
 
-[028 的意外丢失分支](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/lifecycle.md#L60-L73)允许同进程根据之前见过的 UID 识别 Lost，某些情况下沿用原身份。**已核实脱管要在意外丢失之前处理。** 即使两个暂停事件被合并，也要核实旧 UID 的当前 owner。不能把 owner 消失转成普通 Delete，再用旧缓存复活空 Role。
+#### 在写入丢失记录前核实脱管
+
+以 main 上的 [Hash 源码 1e8a1a24](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_snapshot.go#L322-L400) 为基线。连续两轮观察到 UID 消失时，`observe()` 可通过 `losses` 保留空 Role，通过 `anchors` 保留空 ServingGroup。`None` 下原 Role ID 可能被重新加入快照，见 [TestHashLastMemberLoss](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_reconcile_test.go#L74-L103)。隔离在这两种记录生成之前分流，普通删除保留原有语义。
+
+1. **保留上轮证据。** 在 `hashMember` 中增加实际 Pod 名，沿用 `state.members` 的 UID 键和完整实例身份。注解变化纳入 MS 更新事件和 `stillCurrent()` 的写前检查。即使本轮读不到注解，也执行成员差分。Pod 删除回调只唤醒协调。
+2. **核对旧 UID。** 排除已计划退出的成员。对意外消失的 UID，按原命名空间和名称核实存活对象，结果按第 5.3 节处理。启用 Headless Service 时旧 Pod 可能已移除 name 标签，不能把带该选择器的列表当作删除证据。批量核实可按保留的完整实例 ID 合并查询，再逐个匹配 UID、控制引用及身份。遵守每轮读预算，核实未完成时保留上轮证据，分轮继续。
+3. **防止使用半更新的缓存补员。** 首次从缓存发现脱管时，暂缓相关决策，复用 [observePods 的 refreshPods 与 stalePods](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_receipts.go#L405-L467) 读取最新受管列表。若已使用实时列表则直接重算。核实完成前不覆盖 `state.members`，不提交本轮丢失记录。实时结果与核查矛盾或读取失败时重新观察。
+4. **分类后提交。** 确认脱管的 UID 不产生 `losses` 或 `anchors`。确认因脱管清空时，在恢复空实例之前移除对应的旧身份保留记录，仍有受管成员的父级不受影响。若同一范围还有真实丢失或在途操作，分别核实，不能因一个 UID 脱管就清掉整组的故障证据。部分脱管超时仍按第 3.2 节处理。
+
+换主后若注解已清除且历史快照为空，直接按受管成员计算缺口。只有旧现场的标签无法证明先前的控制关系，不能据此接管、删除或恢复旧身份。整个方案不新增持久化记录，也不要求上层等待控制器确认。
+
+#### 根据剩余受管成员确定补建层级
 
 先核清终止成员、可信操作承诺和未决创建。按最新期望及父级去留过滤无需保留的实例，再按下表从上往下判断。受管的 Failed、Pending 和暂时未就绪仍是存在证据。
 
@@ -187,72 +213,49 @@
 
 整实例脱管不走同进程受控换员特例。控制器重启后不会从旧现场、残余 PG 或 Service 推导出一个应当复活的空实例。若原 Pod 已被外部删除且没有脱管证据，不能再推断用户意图，按普通故障处理并由上层报告现场缺失。
 
-## 4. 可重算的 Pod 名称
+## 4. Pod Hash 随机命名与重复成员收敛
 
 ### 4.1 两种身份
 
 - 逻辑成员键 `K = (MS UID, group-instance-id, roleName, role-instance-id, rank)`。命名空间由 MS 确定。使用完整受保护标签，Entry 为 0，Worker 从 1 开始。
 - 物理对象由 namespace、实际 name 和 UID 确定。禁止把旧 UID 的删除、摘流或更新意图套用到新 UID。版本和模板用于校验当前操作，不进入 K。升级不能绕过原有成员另造一个同 rank 的名字。
 
-**待优化 · Pod 后缀扩展的探测上限。** 下文与验证脚本暂用 16 个候选，属于原型参数，尚未定为产品上限。028 原始命名没有 Pod 后缀。每个字段按 UTF-8 编码，前置四字节大端无符号长度。rank 使用无前导零十进制。摘要用小写 Base32，无填充。
+### 4.2 创建和重试
 
-```text
-key       = encodeFields("pod-name-v1", msUID, g, roleName, r, rank)
-suffix(i) = base32(SHA256(key || uint32be(i))[0:10])     i = 0..15
-normal    = <group-name>-<role-id>-<rank>-<suffix(i)>
-short    = m-<base32(SHA256(key)[0:16])>-<rank>-<suffix(i)>
-```
+[ensureMembers](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_write.go#L449-L516) 先按应用中的历史版本构造缺失成员，设置身份标签，再执行插件链。拟在这个位置接入以下逻辑。
 
-正常名多 17 个字符。若不满足 hostname 的单标签长度或语法，统一回退到 short，十位 rank 下最多 56 字符。每个名称单独校验。组名和 role-id 必须沿用原有分配，不能因重启重新缩写。版本、时间、随机数、暂停 ID、旧 Pod UID、资源版本均不参与选名。不同版本控制器须共享固定测试向量。
+1. 每次遍历 rank 都清空 `HookRequest.RetryPodName`。若当前是待重试的 Create，核对完整 K、Revision 和模板摘要，只处理匹配的 rank，并传入回执原名。
+2. `pod-hash` 在 Headless Service 插件之前运行。有重试名时原样使用，否则随机生成后缀，超长时缩短基础名。Service 名沿用 Role 实例的 Entry 基名。插件执行后验证最终名称与身份，快照和驱逐校验复用相同规则。
+3. [beginPodWrite / endPodWrite](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_receipts.go#L115-L170) 记录最终名称。明确拒绝首次请求后刷新观察结果。同名冲突需核实实际对象，不能接管或删除未知对象。结果未知时保留 `writeDoubt`，仅在原操作仍获准时重试原名。重试收到 409 不能证明首次请求失败。
+4. 如果实时快照已证实另一个有效 UID 满足同一 K，停止重发旧 Create。解除该请求对补建的占位，保留尚需核实的历史引用，避免 `reconcileDoubts` 长期阻塞该 ServingGroup。旧请求若迟到，按下节重新处理。重启后仅从实际对象恢复，不另建持久化名称表。
 
-示例输入 `ms-81 / G7 / decode / D2 / 1` 仅用于编码测试。前三个后缀为 `sditev3x4ff2mn7p`、`d2rbcnjr6wgrikyv`、`jkmk4ltis6ak7pjg`。候选下标没有持久化，也不表示代数。
+### 4.3 快照和清理决策
 
-### 4.2 先按 K 查齐成员，再按名字创建
+当前 [observe](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_snapshot.go#L266-L353) 遇到相同 rank 会返回 `conflicting member`。仅为启用命名插件的 Hash 负载新增以下处理。原有的 Role 身份冲突和非法标签校验继续生效。
 
-```text
-plan(K):
-    snapshot = liveListIncludingRetainedAndTerminating()
-    if incomplete or incompatible: return Guard
-    managed = allControlledMembers(snapshot, K)
-    if count(managed) > 1: return DuplicateRank
-    if count(managed) == 1: return verifyOrWait(managed[0])
-    if pending(K): return checkSameNameOrWait(K)
-    for i in 0..15:
-        name = candidate(K, i)
-        if verifiedRetained(snapshot, K, name): continue
-        if occupiedOrUncertain(snapshot, name): return Guard
-        if liveGet(name) != NotFound: return refreshOrGuard
-        return reserveAndCreate(K, name)
-    return CandidateExhausted
-```
-
-1. 使用 [Kubernetes 一致性读取](https://kubernetes.io/docs/reference/using-api/api-concepts/) 获取覆盖当前 Role 的完整快照，含保留现场。不能只用 `modelserving.volcano.sh/name` 过滤。用命名空间、完整组和 Role 实例标签列举，按 K 核实，按候选名直接 GET 补查。脱管现场允许有或没有 name，不能据此跳过身份验证。分页未读完、版本过期或 API 错误均不当空集合。不使用允许陈旧结果的 `resourceVersion=0` 判空。补建前按批次共享快照，候选名另做直查，以覆盖选择器遗漏的异主占名。
-2. 即使第一个名字已空，也要先查所有受管名字。已存在的 Pending 占一个名额。终止中等待原 UID 消失。已存在但版本不符交原更新逻辑处理。任何异主、伪造或未知占名均停止，不接管、不删除、不因 409 顺延。
-3. 只有可核实的保留现场可以跳过。预检时若本次脱管会占满全部候选且仍要补此 rank，拒绝开始。16 个名字最多同时容纳 15 个现场和一个受管 Pod。现场按约定清理后允许复用释放的名字。
-4. 内存中先预约 K 和名称，再以明确的 `metadata.name` 调用 Create。不用 `generateName`。同一 MS 的所有创建入口共享预约。创建前再校验父级、期望和暂停键，失租后停止派发。
-
-### 4.3 请求结果和换主
-
-![旧请求已落库或仍在途时，换主后都指向同一个候选名](images/pod-isolation/restart-names.png)
-
-| 观测 | 控制器动作 |
+| 位置 | 拟议改动 |
 | --- | --- |
-| 成功返回 | 保存返回 UID，等待观察到实物，再把预约并入受管计数 |
-| 超时、断连、结果未知 | 保留原预约。重读同名对象和成员范围。一次 404 不释放预约，仍需创建时只重试相同名称 |
-| AlreadyExists | 读取同名实物，核对控制 owner、完整 K、布局、版本、终止状态和已知 UID。相符则按观察到的成员处理。证据变化重新核实，冲突时停止 |
-| 重启前已落库但响应丢失 | 新进程丢弃旧内存，先同步再直查。按 K 找到已创建 Pod 就不再创建 |
-| 重启前请求未落库 | 父级和占名现场相同则重算相同名称。两次请求竞争同一个名字，任一先成功，另一方核对同名对象 |
-| 发现同 K 两个受管 UID | 暂停该范围新增、自动选主及发布，告警列出两者。核实版本、受管成员及发现状态后人工处理，不按时间戳擅删 |
+| `observe` | 先校验归属并按 K 分桶，再选成员。完整物理集合保留全部受管 UID、版本和终止中的对象，供删除复核、历史引用、Service、PodGroup 和代表标签处理。脱管对象不入桶 |
+| `hashReplica` | `ranks[rank]` 只放保留成员，`duplicates[rank]` 记录额外对象。先排除删除中或已承诺退出的成员，再按创建时间和 UID 升序选择。全部终止时等待消失，不能提前补建 |
+| `evaluateReplica` | 重复期间不计 Ready，不允许版本晋升或把额外成员的 Failed 当作整个 Role 故障。实际 UID 仍占用物理资源。其他实例按原预算继续调谐 |
+| `collectCandidates` | 对身份、版本、模板一致的多余 UID 提出 `cleanupDuplicate`，纳入现有 Resume 批次。先续办已提交的整实例退出。隔离暂停范围内不新发删除。原地更新、驱逐预约或写回执冲突时先核实原操作，不能互相等待 |
+| `recheckPlan / execute` | 复用 [verifyDisruption](https://github.com/VanderChen/kthena/blob/1e8a1a24bc91c7ef2f39859c1ee17b95f4f6cf96/pkg/model-serving-controller/controller/hash_write.go#L196-L229) 对照实时受管 UID、资源版本和驱逐预约。复核保留成员仍存活、目标仍为多余成员。变化则放弃本次计划并重算 |
 
-**为什么能收敛。** 假设同一 K 持续缺员，原现场占 A，B 是第一个空名。旧请求若已可见，按 K 找到 B。若还没可见，重算仍得到 B。[Kubernetes 名称唯一性](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/)保证同一命名空间内同名 Pod 同时只有一个。这个保证依赖名称相同，且期间没有删除再创建。API Server 不检查 rank 唯一性。
+每次删除仅针对一个多余 UID。使用 `writeDelete` 和 UID、resourceVersion 前置条件，不调用会标记整个 Role 或 ServingGroup 的 `retire()`。将新动作接入 `hashReceipt.matches` 和 `reconcileDoubts`，超时后仅在相同目标仍获授权时重试。删除已接受或已显示 Terminating 时等待 UID 消失。不得因为 Ready 顺序反转而改删保留对象。
 
-### 4.4 两个不能用后缀解决的反例
+### 4.4 逐轮验证和并发边界
 
-**占名现场改变。** 旧控制器为 B 发出请求后失联。此时提前删除 A，新控制器读到 A、B 都不存在，补出 A。旧请求随后创建 B。两个名字不同，两次创建都可以成功。因此同一成员历次现场都要保留至补位核实完成，期间禁止下一次同范围替换。即使操作方遵守约定，外部删除和跨多轮迟到写入仍可能突破条件。等待固定秒数不能证明请求已结束。
+| 轮次 | 同一个 rank 的受管对象 | 预期行为 |
+| --- | --- | --- |
+| 1 | 先创建的 A，后创建的 B | 保留 A，复核后删除 B。若另有脱管对象 C，全程忽略 C |
+| 2 | A 存在，B 终止中 | 不再补建，不给滚动升级提供可用容量。此时换主也等待 B 消失 |
+| 3 | 仅 A | 恢复正常判定。原有 `losses` 逻辑看到该 rank 仍有成员，不因 B 的 UID 消失扩大恢复范围 |
+
+**两个对象不能原子删除或保留。** 删除前若 A 消失，取消本轮对 B 的删除并重新选留。若 A 在复核后被外部删除且 B 也已退出，则按真实缺口重新执行恢复策略。版本不一致或无法证明身份时，保护受影响范围并上报事件。多余对象退出之前可能被调度或进入服务发现，尤其要验证重复 Entry 的地址变化。
 
 **父身份消失。** 旧控制器刚分配新 Role ID，首个 Pod 的创建还在途。换主时没有一个受管 Pod 能证明这个 ID，新控制器可能分配另一个 ID。两个 K 已不同。按 [028 未决写规则](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/lifecycle.md#L95-L96)，新旧实例都出现后停止新增，按真实超量、依赖和预算收敛。这与同 K 重复的处理不同，不能把两套完整实例误判为两个同 rank Pod。
 
-若要求以上时序也绝无重复，需持久保存父身份、成员代次和目标名，并在写入生效处拒绝旧代请求。仅增加一次数据库读取、普通 Webhook 检查或控制器选主均不能使跨对象检查和 Pod 创建成为原子操作。本文选择有条件的同名重试与冲突保护，评审应确认可接受的边界。
+**保证范围。** 在创建停止、合法成员版本一致、观察最终同步且删除成功的条件下，每个仍需要的 rank 最终只保留一个受管成员。该机制不提供跨对象的原子互斥。
 
 ## 5. 改名及脱管的影响
 
@@ -270,7 +273,7 @@ plan(K):
 | RankTable 与发现 | 按组、Role、rank 生成唯一记录，写入当前 UID 对应的真实 IP。脱管 UID 不得继续出现在受管成员表。引擎重连及推理结果不纳入 Kthena 验收 |
 | HPA、KEDA、内置伸缩 | [028 的 scale-owner](https://github.com/VanderChen/kthena/blob/505f9a865627424f78a31e3b8eeebad9353c271d/docs/proposal/modelserving-deployment/identity.md#L99-L106) 与 MS 名、entry 共同构成 /scale 选择器。移除 scale-owner 即可排除该代表。外部指标需按数据源验证。[内置 PodSource](../../pkg/autoscaler/util/client.go#L92) 未使用此键，应在[就绪及失败判断](../../pkg/autoscaler/autoscaler/metric_collector.go#L242)前按当前 MS 的控制引用及 UID 过滤 |
 | Volcano | `scheduling.k8s.io/group-name` 关联 PodGroup，`volcano.sh/task-spec` 表明组内任务。仅去掉前者，后者不单独建立原组引用。验证调度器缓存移除旧成员、补位成员使用正确 PG 和 task、资源及 gang 条件满足 |
-| 清理、审计、升级 | 仅按真实控制引用和 UID 清理。告警、日志关联完整 K 与 UID。名称可复用。旧版不认识候选名时禁止直接降级。存量 Index 和未启用后缀的 Hash 均不原地改名 |
+| 清理、审计、升级 | 仅按真实控制引用和 UID 清理。告警、日志关联完整 K 与 UID。名称可复用。旧版不支持随机后缀时禁止直接降级。存量 Index 和未启用后缀的 Hash 均不原地改名 |
 
 上述发现与伸缩约束也适用于整 Role、整组隔离。它们由脱管后仍可被选中引起，换新 Role ID 只能避免按旧 Role 精确寻址，无法修正宽泛的标签选择器。
 
@@ -371,7 +374,7 @@ plan(K):
 沿用[评审稿 4.6](./modelserving-isolation-protocol.zh-CN.md) 的候选查询。原 Pod 只移除关联字段，不写入额外标签或注解。
 
 1. 上层服务取当前任务的原 Pod 清单，用 namespace、Pod 名逐个 GET，校验原 UID。检查无控制型 owner、启用 Headless Service 时无 MS name、无原 PG 关联、无原 scale-owner。允许有不相关的普通引用和独立 PG。若仍受原 MS 管理，仅当原暂停有效且目标一致时续做。
-2. 完整隔离后按原 Pod 名、原 group-name 与 role-id、或原 group-name 分别查询三种现场，无需统一过滤 owner。部分脱管时另查控制引用。异常无主 Pod 和历次保留的同 rank 成员都可能命中。无原清单时只能列举候选，不能可靠区分操作批次、原 MS UID 和无关孤儿。Controller 用第 4 节的受保护身份与候选名验证占名，不依赖上层任务记录。
+2. 完整隔离后按原 Pod 名、原 group-name 与 role-id、或原 group-name 分别查询三种现场，无需统一过滤 owner。部分脱管时另查控制引用。异常无主 Pod 和历次保留的同 rank 成员都可能命中。无原清单时只能列举候选，不能可靠区分操作批次、原 MS UID 和无关孤儿。Controller 按第 4 节的归属和完整身份识别受管成员，不依赖上层任务记录。
 3. 清理前核实补位结果、原 UID 和当前归属，使用 UID 前置条件逐个删除。新 UID、其他 owner、冲突或读取失败时停止操作。404 只证明当前不存在，不能证明隔离曾经成功。
 
 ## 6. 上层服务联调时的条件写入
@@ -389,6 +392,8 @@ plan(K):
   {"op":"add","path":"/metadata/annotations/workload.kthena.io~1fault-isolation","value":"{\"scope\":\"Role\",\"name\":\"model-x7k2p/decode-h4q9m\",\"timeoutSeconds\":180}"}
 ]
 ```
+
+批量 Pod 请求只需将上例的注解值替换为评审稿第 4.3 节的 `scope=Pod` 和 `names` 示例。每次 Pod Patch 前核对同一笔注解原值及整批剩余时间，不能为下一个 Pod 续期。全部成功后只清一次键。若到期仅部分成功，停止发起新 Patch，核实已提交对象的 UID 和控制引用，按实际结果逐个记录并由控制器统一解除。
 
 ### 逐个修改原 Pod
 
@@ -425,11 +430,13 @@ plan(K):
 
 ## 7. 验证范围
 
-本地名称模型使用 6 个候选位置的 64 种现场占用组合，分别模拟旧请求在新控制器读取前、读取后创建前、创建后到达，共 192 种时序。在父身份和占用集合稳定、同名对象未被删除的条件下，最终均为一个受管成员。提前清空占名现场后，成功复现两个不同名称并触发冲突保护。模型以按名称唯一的字典模拟存储，未覆盖真实集群。
+批量场景在同一笔请求中组合三类缺口，分别为同一 Role 的一个目标 rank、同池清空的两个 Role、另一整个 ServingGroup。核对暂停的 rank 集合、两个独立副本池的 D 值分别为 2 和 1。换主前后重复计算，验证不会按 Pod 数重复扣减。再加入同一 Role 的非目标缺员，验证可以独立补齐。覆盖最后一次 Patch 超时、实际已生效但响应丢失和整笔注解被快速清除。
+
+单元测试覆盖随机命名、同进程按原名重试、不同 rank 的重试信息隔离、创建时间相同的 UID 排序、三份重复成员、Ready 翻转、删除前保留对象消失、版本冲突及已脱管对象排除。
 
 集成测试需在 API Server 写入前后分别阻塞请求并切换 Leader。核对真实创建请求名、Pod UID、暂停期间的写入记录、EndpointSlice、伸缩样本和受管成员表。再分别注入错过整个暂停、旧现场被移除、整 Role 首次创建迟到及启动后重放旧事件，验证两类超量采用第 4.4 节的不同处理方式。
 
-对三种枚举值及缺省值分别验证准入、控制器分流、命名、恢复、升级及状态发布。验证普通 Hash 拒绝单 Pod 隔离，PodHash 的 Role 和组级行为与 Hash 一致。
+对缺省、Index、普通 Hash、启用插件的 Hash分别验证准入、控制器分流、命名、恢复、升级及状态发布。验证普通 Hash 拒绝单个和批量 Pod 隔离，启用插件后的 Role 和组级行为与 Hash 一致。
 
 用可控时钟测试 179 秒、恰好 180 秒、延迟观察、提前唤醒和换主重新计时。注解单独增删也要入队。模拟清理返回 403、超时已成功、读失败、同名 MS 重建和新请求抢先写入，检查恢复不依赖清键成功，旧快照的清理被拒绝，同值重发且漏掉删除事件时验证第 6 节的限制，正常完成无需 Kthena 写暂停键。
 
