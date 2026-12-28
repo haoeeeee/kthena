@@ -17,18 +17,71 @@ limitations under the License.
 package controller_manager
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workload "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/test/e2e/utils"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
+
+const expectedModelBoosterDeprecationWarning = "ModelBooster is deprecated in v1.1; Use ModelServing, ModelServer, and ModelRoute. " +
+	"Removal is no earlier than v1.5."
+
+func createModelServingWithMaxUnavailable(name string, replicas int32, maxUnavailable int32) *workload.ModelServing {
+	ms := createBasicModelServing(name, replicas, 1)
+	ms.Spec.RolloutStrategy = &workload.RolloutStrategy{
+		Type: workload.ServingGroupRollingUpdate,
+		RollingUpdateConfiguration: &workload.RollingUpdateConfiguration{
+			MaxUnavailable: ptr.To(intstr.FromInt32(maxUnavailable)),
+		},
+	}
+	return ms
+}
+
+type recordingWarningHandler struct {
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (h *recordingWarningHandler) HandleWarningHeader(_ int, _ string, message string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.warnings = append(h.warnings, message)
+}
+
+func (h *recordingWarningHandler) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.warnings = nil
+}
+
+func (h *recordingWarningHandler) contains(message string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, warning := range h.warnings {
+		if warning == message {
+			return true
+		}
+	}
+	return false
+}
 
 // TestWebhook tests that the webhooks (validation and mutation) work as expected.
 func TestWebhook(t *testing.T) {
-	ctx, kthenaClient, _ := setupControllerManagerE2ETest(t)
+	ctx, _, _ := setupControllerManagerE2ETest(t)
+	warningHandler := &recordingWarningHandler{}
+	config, err := utils.GetKubeConfig()
+	require.NoError(t, err, "Failed to get kubeconfig")
+	config.WarningHandler = warningHandler
+	kthenaClient, err := clientset.NewForConfig(config)
+	require.NoError(t, err, "Failed to create Kthena client")
 
 	// waiting for webhook to be ready before running tests
 	waitForWebhookReady(t, ctx, kthenaClient, testNamespace)
@@ -39,6 +92,7 @@ func TestWebhook(t *testing.T) {
 		expectError   bool
 		errorMsg      string
 		checkMutation func(t *testing.T, obj interface{})
+		expectWarning bool
 	}{
 		{
 			name:        "Invalid ModelBooster (replicas too large)",
@@ -47,9 +101,10 @@ func TestWebhook(t *testing.T) {
 			errorMsg:    "replicas",
 		},
 		{
-			name:        "Valid ModelBooster (DryRun)",
-			resource:    createValidModelBoosterForWebhookTest(),
-			expectError: false,
+			name:          "Valid ModelBooster (DryRun)",
+			resource:      createValidModelBoosterForWebhookTest(),
+			expectError:   false,
+			expectWarning: true,
 		},
 		{
 			name:        "Invalid AutoscalingPolicy (duplicate metric names)",
@@ -82,10 +137,56 @@ func TestWebhook(t *testing.T) {
 			expectError: true,
 			errorMsg:    "should be a non-negative integer",
 		},
+		{
+			name:        "Invalid ModelServing (maxUnavailable above replicas)",
+			resource:    createModelServingWithMaxUnavailable("webhook-max-unavailable", 2, 3),
+			expectError: true,
+			errorMsg:    "maxUnavailable cannot be greater than replicas",
+		},
+		{
+			name:     "Valid ModelServing (zero replicas skip replica-bound budget checks)",
+			resource: createModelServingWithMaxUnavailable("webhook-zero-replicas", 0, 3),
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy unknown role)",
+			resource:    createInvalidBootstrapModelServingUnknownRole(),
+			expectError: true,
+			errorMsg:    "does not exist in spec.template.roles",
+		},
+		{
+			name:        "Invalid ModelServing (managed modelexpress plugin in spec.plugins)",
+			resource:    createInvalidBootstrapModelServingManagedPlugin(),
+			expectError: true,
+			errorMsg:    "plugin modelexpress is managed by spec.bootstrapAccelerateStrategy",
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy missing engine container)",
+			resource:    createInvalidBootstrapModelServingMissingEngineContainer(),
+			expectError: true,
+			errorMsg:    "must contain one of the ModelExpress engine containers",
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy zero initialSeedReplicas)",
+			resource:    createInvalidBootstrapModelServingInvalidSeed(),
+			expectError: true,
+			errorMsg:    "must be a positive integer",
+		},
+		{
+			name:        "Invalid ModelServing (bootstrapAccelerateStrategy invalid readyURL)",
+			resource:    createInvalidBootstrapModelServingInvalidReadyURL(),
+			expectError: true,
+			errorMsg:    "must be an absolute http or https URL",
+		},
+		{
+			name:        "Valid ModelServing with BootstrapAccelerateStrategy (DryRun)",
+			resource:    createValidBootstrapModelServingForWebhookTest(),
+			expectError: false,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			warningHandler.reset()
 			var err error
 			var created interface{}
 
@@ -108,6 +209,10 @@ func TestWebhook(t *testing.T) {
 				if tc.checkMutation != nil {
 					tc.checkMutation(t, created)
 				}
+			}
+			if tc.expectWarning {
+				assert.True(t, warningHandler.contains(expectedModelBoosterDeprecationWarning),
+					"Expected ModelBooster deprecation warning")
 			}
 		})
 	}
