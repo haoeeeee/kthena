@@ -47,7 +47,6 @@ import (
 	"github.com/volcano-sh/kthena/pkg/autoscaler/datastructure"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/histogram"
 	"github.com/volcano-sh/kthena/pkg/autoscaler/util"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
 	inferControllerUtils "github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
@@ -137,7 +136,7 @@ func (collector *MetricCollector) UpdateMetrics(
 			continue
 		}
 		if failed {
-			klog.Warningf("collect pod metrics for target %s skipped because pod failed/restarted", collector.Target.TargetRef.Name)
+			klog.Warningf("collect pod metrics for target %s skipped because a pod failed or is terminating", collector.Target.TargetRef.Name)
 			continue
 		}
 		groupMetrics := make([]algorithm.Metrics, 0, len(values))
@@ -282,14 +281,15 @@ func (collector *MetricCollector) collectPodMetricsGroup(
 }
 
 // evaluatePodsReadiness counts pods that are not ready and reports whether any
-// pod has failed or restarted.
+// pod failed or is terminating. Restart counts persist after recovery, including
+// after in-place updates. Use current readiness to decide which Pods to scrape.
 func evaluatePodsReadiness(pods []*corev1.Pod) (unreadyPods sets.Set[string], failed bool) {
 	unreadyPods = sets.New[string]()
 	for _, pod := range pods {
 		if !inferControllerUtils.IsPodRunningAndReady(pod) {
 			unreadyPods.Insert(metricPodKey(pod))
 		}
-		if util.IsPodFailed(pod) || inplace.UnexpectedRestart(pod) {
+		if util.IsPodFailed(pod) {
 			failed = true
 		}
 	}

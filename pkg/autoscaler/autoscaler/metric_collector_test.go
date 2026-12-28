@@ -476,6 +476,16 @@ func TestUpdateMetricsReturnsOneEntryPerReadyPod(t *testing.T) {
 	// The recommendation algorithm averages over entries, so each ready pod must
 	// keep its own value instead of being summed into a single entry.
 	require.Equal(t, map[string][]algorithm.Metrics{"queue_depth": {{"queue_depth": 40}, {"queue_depth": 40}}}, readyMetrics)
+
+	// A recovered member must not suppress the whole metric group.
+	recovered := podB.DeepCopy()
+	recovered.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "runtime", Ready: true, RestartCount: 1}}
+	require.NoError(t, indexer.Update(recovered))
+	_, afterRestart, _, err := collector.UpdateMetrics(context.Background(), podLister, map[string]workload.MetricSource{
+		"queue_depth": {Pod: &workload.PodMetricSource{Name: "queue_depth", Port: int32(port)}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, readyMetrics, afterRestart)
 }
 
 func TestUpdateMetricsKeepsReadyPodWithFailedScrapeAsMissing(t *testing.T) {
@@ -682,4 +692,27 @@ func TestUpdateMetricsWithDisjointSelectors(t *testing.T) {
 	recommended, skip = alg.GetRecommendedInstances()
 	require.False(t, skip)
 	require.Equal(t, int32(4), recommended)
+}
+
+func TestEvaluatePodsReadinessAllowsRecoveredRestartedPod(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "restarted", Namespace: "default"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:         "runtime",
+				Ready:        true,
+				RestartCount: 1,
+			}},
+		},
+	}
+
+	unready, failed := evaluatePodsReadiness([]*corev1.Pod{pod})
+	assert.Empty(t, unready)
+	assert.False(t, failed)
+
+	pod.Status.Phase = corev1.PodFailed
+	_, failed = evaluatePodsReadiness([]*corev1.Pod{pod})
+	assert.True(t, failed)
 }
