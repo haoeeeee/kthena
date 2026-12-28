@@ -30,13 +30,15 @@ type RecommendedInstancesAlgorithm struct {
 	CurrentInstancesCount int32
 	Tolerance             float64
 	MetricTargets         Metrics
-	UnreadyInstancesCount int32
-	ReadyInstancesMetrics []Metrics
-	ExternalMetrics       Metrics
+	// UnreadyInstancesCountByMetric and ReadyInstancesMetrics are keyed by metric
+	// name and cover only the pods selected for that metric.
+	UnreadyInstancesCountByMetric map[string]int32
+	ReadyInstancesMetrics         map[string][]Metrics
+	ExternalMetrics               Metrics
 }
 
 func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommendedInstances int32, skip bool) {
-	klog.InfoS("start to getRecommendedInstances", "args", alg)
+	klog.V(4).InfoS("start to getRecommendedInstances", "args", alg)
 	if alg.CurrentInstancesCount < alg.MinInstances {
 		return alg.MinInstances, false
 	}
@@ -45,6 +47,7 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 	}
 	recommendedInstances = 0
 	skip = true
+	missingMetric := false
 	for name, target := range alg.MetricTargets {
 		externalMetric, ok := alg.ExternalMetrics[name]
 		if ok {
@@ -61,15 +64,24 @@ func (alg *RecommendedInstancesAlgorithm) GetRecommendedInstances() (recommended
 				alg.Tolerance,
 				name,
 				target,
-				alg.UnreadyInstancesCount,
-				alg.ReadyInstancesMetrics,
+				alg.UnreadyInstancesCountByMetric[name],
+				alg.ReadyInstancesMetrics[name],
 			); ok {
 				updateRecommendation(&recommendedInstances, &skip, desired)
+			} else {
+				missingMetric = true
 			}
 		}
 	}
 	if !skip {
 		recommendedInstances = min(max(recommendedInstances, alg.MinInstances), alg.MaxInstances)
+		// An unavailable metric may call for more capacity. Keep scale-up
+		// recommendations, but wait for all metrics before scaling down.
+		if missingMetric && recommendedInstances < alg.CurrentInstancesCount {
+			klog.InfoS("Holding scale-down because a configured metric is unavailable",
+				"currentReplicas", alg.CurrentInstancesCount, "recommendedReplicas", recommendedInstances)
+			recommendedInstances = alg.CurrentInstancesCount
+		}
 	}
 	return recommendedInstances, skip
 }
