@@ -118,7 +118,7 @@ func main() {
 	if enableWebhook {
 		go func() {
 			defer close(webhookDone)
-			if err := setupWebhook(ctx, wc, health.Check); err != nil {
+			if err := setupWebhook(ctx, wc, health.Check); err != nil && ctx.Err() == nil {
 				os.Exit(1)
 			}
 		}()
@@ -203,12 +203,14 @@ func setupWebhook(ctx context.Context, wc webhookConfig, checkHealth func() erro
 	}
 
 	if caBundle != nil {
-		// Always update both webhook configurations with the chosen CA bundle
+		// Always update both webhook configurations with the chosen CA bundle.
 		if err := webhookcert.UpdateValidatingWebhookCABundle(ctx, kubeClient, validatingWebhookName, caBundle); err != nil {
-			klog.Warningf("Failed to update ValidatingWebhookConfiguration CA bundle: %v", err)
+			klog.Errorf("Failed to update ValidatingWebhookConfiguration CA bundle: %v", err)
+			return err
 		}
 		if err := webhookcert.UpdateMutatingWebhookCABundle(ctx, kubeClient, mutatingWebhookName, caBundle); err != nil {
-			klog.Warningf("Failed to update MutatingWebhookConfiguration CA bundle: %v", err)
+			klog.Errorf("Failed to update MutatingWebhookConfiguration CA bundle: %v", err)
+			return err
 		}
 	}
 
