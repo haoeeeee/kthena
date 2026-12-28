@@ -65,6 +65,14 @@ spec:
               mountPath: /etc/tls
               readOnly: true
           {{- if .Values.controllerManager.webhook.enabled }}
+          # Validating and mutating CA backfills can each wait up to five minutes.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            periodSeconds: 5
+            failureThreshold: 126
           livenessProbe:
             httpGet:
               path: /healthz

@@ -37,6 +37,8 @@ workload:
         certSecretName: kthena-controller-manager-webhook-certs
         # -- Service name for the webhook.
         serviceName: kthena-controller-manager-webhook
+    # -- Tolerations for Controller Manager pods.
+    tolerations: []
     evictionWebhook:
       # -- Enable pods/eviction protection webhook for ModelServing.
       enabled: false
