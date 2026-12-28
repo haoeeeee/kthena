@@ -431,7 +431,7 @@ Example (scrape the metric directly from each pod's /metrics endpoint):
 	metricSources:
 	  gpu_cache_usage:
 	    pod:
-	      name: vllm:gpu_cache_usage_perc
+	      name: vllm:kv_cache_usage_perc
 	      uri: /metrics
 	      port: 8000
 
@@ -461,6 +461,10 @@ _Appears in:_
 
 ModelBackend defines the configuration for a model backend.
 
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
+
 
 
 _Appears in:_
@@ -486,6 +490,10 @@ _Underlying type:_ _string_
 
 ModelBackendType defines the type of model backend.
 
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
+
 _Validation:_
 - Enum: [vLLM vLLMDisaggregated]
 
@@ -507,6 +515,10 @@ _Appears in:_
 
 ModelBooster is the Schema for the models API.
 
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
+
 
 
 _Appears in:_
@@ -526,6 +538,10 @@ _Appears in:_
 
 ModelBoosterList contains a list of ModelBooster.
 
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
+
 
 
 
@@ -542,6 +558,10 @@ ModelBoosterList contains a list of ModelBooster.
 
 
 ModelBoosterSpec defines the desired state of ModelBooster.
+
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
 
 
 
@@ -665,6 +685,10 @@ _Appears in:_
 
 ModelStatus defines the observed state of ModelBooster.
 
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
+
 
 
 _Appears in:_
@@ -682,6 +706,10 @@ _Appears in:_
 
 
 ModelWorker defines the model worker configuration.
+
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
 
 
 
@@ -705,6 +733,10 @@ _Appears in:_
 _Underlying type:_ _string_
 
 ModelWorkerType defines the type of model worker.
+
+Deprecated: ModelBooster is deprecated as of Kthena v1.1.
+Use ModelServing, ModelServer, and ModelRoute instead.
+ModelBooster will be removed no earlier than Kthena v1.5.
 
 _Validation:_
 - Enum: [server prefill decode controller coordinator]
@@ -844,7 +876,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ | Name is the Prometheus metric name matched against labels in the pod's scraped output.<br />Defaults to the policy metric key when omitted.<br />For example, set it to "vllm:gpu_cache_usage_perc" to read that exact series. |  |  |
+| `name` _string_ | Name is the Prometheus metric name matched against labels in the pod's scraped output.<br />Defaults to the policy metric key when omitted.<br />For example, set it to "vllm:kv_cache_usage_perc" to read that exact series. |  |  |
 | `uri` _string_ | Uri defines the HTTP path where metrics are exposed (e.g., "/metrics"). | /metrics | Pattern: `^/` <br /> |
 | `port` _integer_ | Port defines the network port where metrics are exposed by the pods (e.g., 8000). | 8100 | Maximum: 65535 <br />Minimum: 1 <br /> |
 
