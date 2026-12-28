@@ -187,6 +187,42 @@ _Appears in:_
 | `heterogeneousStatus` _[TargetScalingStatus](#targetscalingstatus) array_ | HeterogeneousStatus reports the per-target observed state when<br />HeterogeneousTarget is used. |  |  |
 
 
+#### BootstrapAccelerateStrategy
+
+
+
+BootstrapAccelerateStrategy configures source-aware creation of ServingGroups.
+
+
+
+_Appears in:_
+- [ModelServingSpec](#modelservingspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `provider` _[BootstrapAccelerateStrategyProvider](#bootstrapacceleratestrategyprovider)_ | Provider is the weight transfer system used by the inference engines. | ModelExpress | Enum: [ModelExpress] <br /> |
+| `initialSeedReplicas` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | InitialSeedReplicas is the number of seed ServingGroups that may be created<br />while any in-scope role pool of the group has no ready source. It is a<br />positive integer or a percentage from 1% to 100% of spec.replicas, rounded<br />up (10% of 3 is 1). A desired count of zero creates nothing. | 1 | XIntOrString: \{\} <br /> |
+| `roles` _string array_ | Roles optionally restricts weight-transfer source tracking and provider<br />environment injection to the named roles in spec.template.roles (for example,<br />excluding a non-engine router or tokenizer role). When empty, all roles in<br />spec.template.roles are in scope. Seed admission is always whole-ServingGroup. |  | items:MinLength: 1 <br /> |
+| `modelExpress` _[ModelExpressConfig](#modelexpressconfig)_ | ModelExpress configures environment injection for inference engines.<br />If unset, users configure the engine environment themselves. |  |  |
+
+
+#### BootstrapAccelerateStrategyProvider
+
+_Underlying type:_ _string_
+
+BootstrapAccelerateStrategyProvider identifies the weight transfer provider.
+
+_Validation:_
+- Enum: [ModelExpress]
+
+_Appears in:_
+- [BootstrapAccelerateStrategy](#bootstrapacceleratestrategy)
+
+| Field | Description |
+| --- | --- |
+| `ModelExpress` |  |
+
+
 #### DisaggregatedScalingStatus
 
 
@@ -520,6 +556,23 @@ _Appears in:_
 | `modelMatch` _[ModelMatch](#modelmatch)_ | ModelMatch defines the predicate used to match LLM inference requests to a given<br />TargetModels. Multiple match conditions are ANDed together, i.e. the match will<br />evaluate to true only if all conditions are satisfied. |  |  |
 
 
+#### ModelExpressConfig
+
+
+
+ModelExpressConfig configures the ModelExpress inference-engine containers.
+
+
+
+_Appears in:_
+- [BootstrapAccelerateStrategy](#bootstrapacceleratestrategy)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `engineContainers` _string array_ | EngineContainers names regular inference-engine containers in entry and<br />worker Pods of in-scope roles. Sidecars and init containers are not selected. |  | MinItems: 1 <br />items:MinLength: 1 <br /> |
+| `readyURL` _string_ | ReadyURL is the engine endpoint that ModelExpress polls before a source<br />publishes its metadata; it may differ from the Pod readiness probe.<br />It is injected as MX_ARTIFACT_READY_URL only if that variable is not already<br />set in the selected container. If empty, ModelExpress uses the engine default. |  |  |
+
+
 #### ModelServing
 
 
@@ -574,10 +627,11 @@ _Appears in:_
 | `replicas` _integer_ | Number of ServingGroups. That is the number of instances that run serving tasks<br />Default to 1. | 1 |  |
 | `schedulerName` _string_ | SchedulerName defines the name of the scheduler used by ModelServing | volcano |  |
 | `plugins` _[PluginSpec](#pluginspec) array_ | Plugins defines optional plugins that customize serving pods or manage<br />auxiliary resources through controller lifecycle hooks. |  |  |
+| `bootstrapAccelerateStrategy` _[BootstrapAccelerateStrategy](#bootstrapacceleratestrategy)_ | BootstrapAccelerateStrategy creates ServingGroups in source-aware batches<br />for peer-to-peer model weight loading. If unset, creation is unchanged. |  |  |
 | `template` _[ServingGroup](#servinggroup)_ | Template defines the template for ServingGroup |  |  |
 | `rolloutStrategy` _[RolloutStrategy](#rolloutstrategy)_ | RolloutStrategy defines the strategy that will be applied to update replicas |  |  |
-| `recoveryPolicy` _[RecoveryPolicy](#recoverypolicy)_ | RecoveryPolicy defines the scope of recovery after a Pod is deleted or fails<br />to recover within restartGracePeriodSeconds. None leaves restarted non-failed<br />Pods to kubelet and replaces only missing Pods. | RoleRecreate | Enum: [ServingGroupRecreate RoleRecreate None] <br /> |
-| `revisionHistoryLimit` _integer_ | RevisionHistoryLimit is the maximum number of non-live revisions to retain.<br />Revisions still referenced by the ModelServing or its workloads do not count<br />toward this limit. Must be non-negative. | 10 | Minimum: 0 <br /> |
+| `recoveryPolicy` _[RecoveryPolicy](#recoverypolicy)_ | RecoveryPolicy defines the recovery policy for the failed Pod to be rebuilt | RoleRecreate | Enum: [ServingGroupRecreate RoleRecreate None] <br /> |
+| `revisionHistoryLimit` _integer_ | RevisionHistoryLimit is the maximum number of non-live revisions to retain.<br />Revisions still referenced by the ModelServing or its workloads do not count<br />toward this limit. | 10 | Minimum: 0 <br /> |
 
 
 #### ModelServingStatus
@@ -598,6 +652,7 @@ _Appears in:_
 | `currentReplicas` _integer_ | CurrentReplicas is the number of ServingGroup created by the ModelServing controller from the ModelServing version |  |  |
 | `updatedReplicas` _integer_ | UpdatedReplicas track the number of ServingGroup that have been updated (ready or not). |  |  |
 | `availableReplicas` _integer_ | AvailableReplicas track the number of ServingGroup that are in ready state (updated or not). |  |  |
+| `unschedulableReplicas` _integer_ | UnschedulableReplicas is the number of ServingGroups that wait for a node: the scheduler reported<br />at least one of their Pods as unschedulable. They are never counted in AvailableReplicas. |  |  |
 | `currentRevision` _string_ | CurrentRevision, if not empty, indicates the ControllerRevision version preserved by<br />ServingGroups that have not been updated. |  |  |
 | `updateRevision` _string_ | UpdateRevision, if not empty, indicates the ControllerRevision version targeted by<br />the current ModelServing spec. |  |  |
 | `collisionCount` _integer_ | CollisionCount tracks hash collisions for ControllerRevision names. |  |  |
@@ -885,9 +940,9 @@ _Appears in:_
 
 | Field | Description |
 | --- | --- |
-| `ServingGroupRecreate` | ServingGroupRecreate recreates all Pods in the affected ServingGroup after<br />a Pod is deleted, or remains unhealthy after a container/init-container<br />restart or Pod failure for restartGracePeriodSeconds. A grace period of -1<br />triggers recovery only after Pod deletion.<br /> |
-| `RoleRecreate` | RoleRecreate applies the same triggers as ServingGroupRecreate, but recreates<br />only the affected Role instance, including its entry and worker Pods.<br /> |
-| `None` | NoneRestartPolicy leaves restarted non-failed Pods to kubelet's restartPolicy.<br />Failed Pods are deleted after restartGracePeriodSeconds unless it is -1.<br />Missing Pods are still replaced without restarting other Pods.<br /> |
+| `ServingGroupRecreate` | ServingGroupRecreate will recreate all the pods in the ServingGroup if<br />1. Any individual pod in the group is recreated; 2. Any containers/init-containers<br />in a pod is restarted. This is to ensure all pods/containers in the group will be<br />started in the same time.<br /> |
+| `RoleRecreate` | RoleRecreate will recreate all pods in one Role if<br />1. Any individual pod in the group is recreated; 2. Any containers/init-containers<br />in a pod is restarted.<br /> |
+| `None` | NoneRestartPolicy never deletes a failed or restarted Pod; the kubelet handles it<br />according to the Pod's restartPolicy. A Pod deleted by others is recreated on its own.<br /> |
 
 
 #### Role
@@ -908,9 +963,9 @@ _Appears in:_
 | `entryTemplate` _[PodTemplateSpec](#podtemplatespec)_ | EntryTemplate defines the template for the entry pod of a role.<br />Required: Currently, a role must have only one entry-pod. |  |  |
 | `workerReplicas` _integer_ | WorkerReplicas defines the number for the worker pod of a role.<br />Required: Need to set the number of worker-pod replicas. |  |  |
 | `workerTemplate` _[PodTemplateSpec](#podtemplatespec)_ | WorkerTemplate defines the template for the worker pod of a role. |  |  |
-| `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxUnavailable is the maximum number of resources that may be<br />unavailable during an update. It can be an absolute number (for example,<br />5) or a percentage (for example, 10%). A percentage is calculated from<br />ModelServing replicas for ServingGroupRollingUpdate and from the<br />corresponding Role's replicas for RoleRollingUpdate, then rounded down.<br />Percentages must be within 0-100%. At the active rollout granularity,<br />integers must not exceed replicas, except that the default 1 is valid at<br />zero replicas. Admission rejects budgets that both resolve to zero, even<br />at zero replicas or when partition protects all replicas. Omitted MaxSurge<br />resolves to zero.<br />Defaults to 1. | 1 | XIntOrString: \{\} <br /> |
-| `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSurge is the maximum number of resources that may be created above<br />the desired replica count during an update. It can be an absolute number<br />(for example, 1) or a percentage (for example, 25%). Percentages may exceed<br />100%, but replicas plus resolved surge must fit in a non-negative int32. A percentage is<br />calculated from ModelServing replicas for ServingGroupRollingUpdate and<br />from the corresponding Role's replicas for RoleRollingUpdate, then rounded<br />up. It defaults to 0. |  | XIntOrString: \{\} <br /> |
-| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | Partition protects the first N existing replicas in ascending ordinal order<br />from updates. The remaining replicas are eligible for rolling update.<br />For a contiguous ordinal set, this is equivalent to protecting [0, Partition).<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />An absolute partition may exceed replicas, including at zero replicas.<br />It preserves the ordinal boundary across scaling and does not prevent scale-down.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
+| `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxUnavailable is the maximum number of resources that may be<br />unavailable during an update. It can be an absolute number (for example,<br />5) or a percentage (for example, 10%). A percentage is calculated from<br />ModelServing replicas for ServingGroupRollingUpdate and from the<br />corresponding Role's replicas for RoleRollingUpdate, then rounded down.<br />It may resolve to 0 only when MaxSurge resolves above 0, including when all<br />replicas are partition-protected. It cannot exceed replicas. Limits that<br />depend on replicas are not checked when replicas is 0. Defaults to 1. | 1 | XIntOrString: \{\} <br /> |
+| `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSurge is the maximum number of resources that may be created above<br />the desired replica count during an update. It can be an absolute number<br />(for example, 1) or a percentage (for example, 25%). A percentage is<br />calculated from ModelServing replicas for ServingGroupRollingUpdate and<br />from the corresponding Role's replicas for RoleRollingUpdate, then rounded<br />up. Percentages above 100% are allowed, but replicas plus the resolved<br />MaxSurge cannot exceed 2147483647. It defaults to 0. |  | XIntOrString: \{\} <br /> |
+| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | Partition protects replicas whose absolute ordinal is in [0, Partition)<br />from template updates, including when the existing ordinal set is sparse.<br />It does not change the selection priority of explicit replica-count decreases.<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
 
 
 #### RoleAffinity
@@ -975,7 +1030,7 @@ _Appears in:_
 
 
 RoleCoordination enables proportional rolling updates across selected Roles
-in each ServingGroup.
+in each ServingGroup. Its presence and policy are immutable after creation.
 
 
 
@@ -985,8 +1040,8 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `roles` _string array_ | Roles selects the Roles participating in coordinated rolling update. An<br />empty list selects every Role in spec.template.roles. |  |  |
-| `maxSkew` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSkew is the maximum percentage-point difference allowed between the<br />normalized rolling progress of participating Roles. Only percentage values,<br />for example "10%", are accepted. |  | XIntOrString: \{\} <br /> |
-| `dependencies` _[RoleRolloutDependency](#rolerolloutdependency) array_ | Dependencies defines rollout startup dependencies. If Role A depends on B,<br />compatible target-version dependencies must be Ready before A first starts. |  |  |
+| `maxSkew` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSkew is the maximum percentage-point difference allowed between the<br />target-version Ready ratios of participating Roles, using their entire formal<br />replica count, including partition-protected capacity. Only percentage values,<br />for example "10%", are accepted. |  | XIntOrString: \{\} <br /> |
+| `dependencies` _[RoleRolloutDependency](#rolerolloutdependency) array_ | Dependencies defines rollout startup dependencies. A graph root waits for<br />target-version Ready capacity throughout its dependency closure before its<br />first target start. Internal Roles may start together; old dependency<br />capacity is retained while old callers remain. |  |  |
 
 
 #### RoleRatioConstraint
@@ -1077,9 +1132,9 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxUnavailable is the maximum number of resources that may be<br />unavailable during an update. It can be an absolute number (for example,<br />5) or a percentage (for example, 10%). A percentage is calculated from<br />ModelServing replicas for ServingGroupRollingUpdate and from the<br />corresponding Role's replicas for RoleRollingUpdate, then rounded down.<br />Percentages must be within 0-100%. At the active rollout granularity,<br />integers must not exceed replicas, except that the default 1 is valid at<br />zero replicas. Admission rejects budgets that both resolve to zero, even<br />at zero replicas or when partition protects all replicas. Omitted MaxSurge<br />resolves to zero.<br />Defaults to 1. | 1 | XIntOrString: \{\} <br /> |
-| `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSurge is the maximum number of resources that may be created above<br />the desired replica count during an update. It can be an absolute number<br />(for example, 1) or a percentage (for example, 25%). Percentages may exceed<br />100%, but replicas plus resolved surge must fit in a non-negative int32. A percentage is<br />calculated from ModelServing replicas for ServingGroupRollingUpdate and<br />from the corresponding Role's replicas for RoleRollingUpdate, then rounded<br />up. It defaults to 0. |  | XIntOrString: \{\} <br /> |
-| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | Partition protects the first N existing replicas in ascending ordinal order<br />from updates. The remaining replicas are eligible for rolling update.<br />For a contiguous ordinal set, this is equivalent to protecting [0, Partition).<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />An absolute partition may exceed replicas, including at zero replicas.<br />It preserves the ordinal boundary across scaling and does not prevent scale-down.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
+| `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxUnavailable is the maximum number of resources that may be<br />unavailable during an update. It can be an absolute number (for example,<br />5) or a percentage (for example, 10%). A percentage is calculated from<br />ModelServing replicas for ServingGroupRollingUpdate and from the<br />corresponding Role's replicas for RoleRollingUpdate, then rounded down.<br />It may resolve to 0 only when MaxSurge resolves above 0, including when all<br />replicas are partition-protected. It cannot exceed replicas. Limits that<br />depend on replicas are not checked when replicas is 0. Defaults to 1. | 1 | XIntOrString: \{\} <br /> |
+| `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | MaxSurge is the maximum number of resources that may be created above<br />the desired replica count during an update. It can be an absolute number<br />(for example, 1) or a percentage (for example, 25%). A percentage is<br />calculated from ModelServing replicas for ServingGroupRollingUpdate and<br />from the corresponding Role's replicas for RoleRollingUpdate, then rounded<br />up. Percentages above 100% are allowed, but replicas plus the resolved<br />MaxSurge cannot exceed 2147483647. It defaults to 0. |  | XIntOrString: \{\} <br /> |
+| `partition` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#intorstring-intstr-util)_ | Partition protects replicas whose absolute ordinal is in [0, Partition)<br />from template updates, including when the existing ordinal set is sparse.<br />It does not change the selection priority of explicit replica-count decreases.<br />Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).<br />Absolute number is calculated from percentage by rounding up.<br />The default value is 0. |  | XIntOrString: \{\} <br /> |
 
 
 #### RolloutStrategy
@@ -1096,8 +1151,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `type` _[RolloutStrategyType](#rolloutstrategytype)_ | Type selects the granularity of rolling updates. Supported values are<br />ServingGroupRollingUpdate and RoleRollingUpdate. It defaults to<br />ServingGroupRollingUpdate.<br />ServingGroupRollingUpdate uses rolloutStrategy.rollingUpdateConfiguration;<br />rolling update settings on individual Roles do not take effect.<br />RoleRollingUpdate uses the rolling update configuration on each Role;<br />rolloutStrategy.rollingUpdateConfiguration does not take effect.<br />Kthena performs RoleRollingUpdate across all ServingGroups at the same time.<br />Therefore, we recommend using it only in scenarios with a single ServingGroup. | ServingGroupRollingUpdate | Enum: [ServingGroupRollingUpdate RoleRollingUpdate] <br /> |
-| `rollingUpdateConfiguration` _[RollingUpdateConfiguration](#rollingupdateconfiguration)_ | RollingUpdateConfiguration configures ServingGroupRollingUpdate.<br />It does not take effect when type is RoleRollingUpdate; configure maxUnavailable<br />maxSurge, and partition on each Role instead. |  |  |
+| `type` _[RolloutStrategyType](#rolloutstrategytype)_ | Type selects the granularity of rolling updates. Supported values are<br />ServingGroupRollingUpdate and RoleRollingUpdate. It defaults to<br />ServingGroupRollingUpdate.<br />ServingGroupRollingUpdate uses rolloutStrategy.rollingUpdateConfiguration;<br />rolling update settings on individual Roles do not take effect.<br />RoleRollingUpdate uses the rolling update configuration on each Role;<br />rolloutStrategy.rollingUpdateConfiguration is allowed but ignored.<br />Kthena performs RoleRollingUpdate across all ServingGroups at the same time.<br />Therefore, we recommend using it only in scenarios with a single ServingGroup. | ServingGroupRollingUpdate | Enum: [ServingGroupRollingUpdate RoleRollingUpdate] <br /> |
+| `updateMethod` _[UpdateMethod](#updatemethod)_ | UpdateMethod selects how outdated ServingGroups or Roles are moved to the desired revision.<br />Supported values are Recreate (default) and InPlace.<br />InPlace patches container images on existing Pods when only regular-container images change.<br />Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why. | Recreate | Enum: [Recreate InPlace] <br /> |
+| `progressDeadlineSeconds` _integer_ | ProgressDeadlineSeconds is the maximum time for a ServingGroup or Role instance updated in place to become ready on the target image.<br />After it passes, unfinished Pods are handled according to RecoveryPolicy.<br />It only applies to in-place updates, and defaults to 1800 seconds. |  | Minimum: 60 <br /> |
+| `rollingUpdateConfiguration` _[RollingUpdateConfiguration](#rollingupdateconfiguration)_ | RollingUpdateConfiguration configures ServingGroupRollingUpdate.<br />When type is RoleRollingUpdate, these settings are ignored; configure<br />maxUnavailable, maxSurge, and partition on each Role instead. |  |  |
 | `roleCoordination` _[RoleCoordination](#rolecoordination)_ | RoleCoordination defines the cross-Role coordination parameters to be used<br />when type is RoleRollingUpdate. |  |  |
 | `evictionStrategy` _[EvictionStrategySpec](#evictionstrategyspec)_ | EvictionStrategy defines the protection policy during node eviction. |  |  |
 
@@ -1107,8 +1164,9 @@ _Appears in:_
 _Underlying type:_ _string_
 
 RolloutStrategyType defines the strategy to use to update replicas.
-RoleRollingUpdate cannot use recoveryPolicy ServingGroupRecreate because
-deleting an outdated Role would recreate its entire ServingGroup.
+Note that if recoveryPolicy is ServingGroupRecreate and the rollout strategy
+is RoleRollingUpdate, deleting an outdated Role causes its entire ServingGroup
+to be recreated.
 
 
 
@@ -1244,5 +1302,22 @@ _Appears in:_
 | `currentReplicas` _integer_ | CurrentReplicas is the number of replicas currently observed. |  |  |
 | `desiredReplicas` _integer_ | DesiredReplicas is the number of replicas the controller computed from<br />metrics, before ratio enforcement. |  |  |
 | `mode` _string_ | Mode reports whether the unit is currently in "Stable" or "Panic" mode. |  |  |
+
+
+#### UpdateMethod
+
+_Underlying type:_ _string_
+
+UpdateMethod defines how outdated Pods are moved to the desired revision.
+
+
+
+_Appears in:_
+- [RolloutStrategy](#rolloutstrategy)
+
+| Field | Description |
+| --- | --- |
+| `Recreate` | RecreateUpdateMethod deletes outdated Pods and creates new ones.<br /> |
+| `InPlace` | InPlaceUpdateMethod patches container images on existing Pods when possible, and recreates them otherwise.<br /> |
 
 

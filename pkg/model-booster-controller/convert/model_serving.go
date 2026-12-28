@@ -71,17 +71,19 @@ func BuildModelServing(model *workload.ModelBooster) (*workload.ModelServing, er
 	if err != nil {
 		return nil, err
 	}
-	// ModelBooster worker pods use ENTRY_ADDRESS to reach their entry pod, so add
-	// the Headless Service plugin for multi-pod roles.
-	for _, role := range serving.Spec.Template.Roles {
-		if role.WorkerReplicas > 0 {
-			serving.Spec.Plugins = append(serving.Spec.Plugins, workload.PluginSpec{
-				Name: msplugins.HeadlessServicePluginName,
-				Type: workload.PluginTypeBuiltIn,
-			})
-			break
+	// Do not emit unused Pod templates. In particular, an empty worker template
+	// is invalid under native Pod validation even when no workers are requested.
+	for i := range serving.Spec.Template.Roles {
+		if serving.Spec.Template.Roles[i].WorkerReplicas == 0 {
+			serving.Spec.Template.Roles[i].WorkerTemplate = nil
 		}
 	}
+	// Plugins are immutable: declare discovery at creation even when no workers
+	// are requested yet. Roles without a worker template have no plugin effects.
+	serving.Spec.Plugins = append(serving.Spec.Plugins, workload.PluginSpec{
+		Name: msplugins.HeadlessServicePluginName,
+		Type: workload.PluginTypeBuiltIn,
+	})
 	return serving, nil
 }
 

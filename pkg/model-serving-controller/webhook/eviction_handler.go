@@ -37,6 +37,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
 	workloadlisters "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
@@ -79,9 +80,8 @@ type EvictionHandler struct {
 	// disruptionTTL controls how long a recently allowed logical unit remains
 	// in the shared ConfigMap tracker to cover informer cache lag.
 	disruptionTTL time.Duration
-
-	// layout is private to one admission request, never shared by concurrent requests.
-	layout *evictionLayout
+	// clock lets tests control tracker expiry.
+	clock clock.PassiveClock
 }
 
 func NewEvictionHandler(kubeClient kubernetes.Interface, kthenaClient clientset.Interface, podLister corelisters.PodLister, msLister workloadlisters.ModelServingLister, disruptionTTL ...time.Duration) *EvictionHandler {
@@ -95,6 +95,7 @@ func NewEvictionHandler(kubeClient kubernetes.Interface, kthenaClient clientset.
 		podLister:     podLister,
 		msLister:      msLister,
 		disruptionTTL: ttl,
+		clock:         clock.RealClock{},
 	}
 }
 
@@ -210,11 +211,6 @@ func (h *EvictionHandler) Handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *workloadv1alpha1.ModelServing, targetPod *corev1.Pod) (bool, string) {
-	// Keep historical reads consistent within this request without sharing mutable
-	// caches across concurrent admission handlers.
-	request := *h
-	request.layout = newEvictionLayout(ctx, h.kubeClient, ms)
-	h = &request
 	strategy := ms.Spec.RolloutStrategy.EvictionStrategy
 	lockKey := fmt.Sprintf("%s/%s", ms.Namespace, ms.Name)
 	lockValue, _ := evictionTrackerLocks.LoadOrStore(lockKey, &sync.Mutex{})
@@ -247,7 +243,7 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 			return err
 		}
 		entriesBeforeCleanup := len(entries)
-		cleanupDisruptionEntries(entries)
+		h.cleanupDisruptionEntries(entries)
 		allPods = h.cleanupRecoveredDisruptionEntries(ctx, ms, entries, allPods, targetPod)
 		if entriesBeforeCleanup != len(entries) {
 			klog.Infof("Cleaned eviction tracker entries for ModelServing %s/%s tracker=%s entriesBefore=%d entriesAfter=%d",
@@ -272,7 +268,7 @@ func (h *EvictionHandler) checkEvictionWithTracker(ctx context.Context, ms *work
 			return nil
 		}
 
-		expiry := time.Now().Add(h.disruptionTTL)
+		expiry := h.clock.Now().Add(h.disruptionTTL)
 		entries[unitKey] = disruptionEntry{
 			expiresAt:      expiry,
 			triggerPodUID:  string(targetPod.UID),
@@ -315,7 +311,7 @@ func (h *EvictionHandler) checkServingGroupProtection(ms *workloadv1alpha1.Model
 		return true, "", nil
 	}
 	targetUnit := servingGroupUnit(ms, targetGroupName)
-	targetGroupDisrupted := isUnitDisrupted(entries, targetUnit)
+	targetGroupDisrupted := h.isUnitDisrupted(entries, targetUnit)
 
 	groups := make(map[string][]*corev1.Pod)
 	for _, p := range allPods {
@@ -330,7 +326,7 @@ func (h *EvictionHandler) checkServingGroupProtection(ms *workloadv1alpha1.Model
 	targetGroupFound := false
 	groupStates := make([]string, 0, len(groups))
 	for gn, pods := range groups {
-		disrupted := isUnitDisrupted(entries, servingGroupUnit(ms, gn))
+		disrupted := h.isUnitDisrupted(entries, servingGroupUnit(ms, gn))
 		isReady := h.isServingGroupReady(ms, gn, pods, entries)
 		if isReady {
 			readyGroups++
@@ -397,7 +393,7 @@ func (h *EvictionHandler) checkRoleProtection(ms *workloadv1alpha1.ModelServing,
 		return true, "", nil
 	}
 	targetUnit := roleUnit(ms, targetGroupName, targetRole, targetRoleID)
-	targetInstanceDisrupted := isUnitDisrupted(entries, targetUnit)
+	targetInstanceDisrupted := h.isUnitDisrupted(entries, targetUnit)
 
 	type roleInstancePods struct {
 		groupName string
@@ -426,7 +422,7 @@ func (h *EvictionHandler) checkRoleProtection(ms *workloadv1alpha1.ModelServing,
 	targetInstanceKey := roleInstanceKey(targetGroupName, targetRoleID)
 	roleStates := make([]string, 0, len(roleInstances))
 	for key, instance := range roleInstances {
-		disrupted := isUnitDisrupted(entries, roleUnit(ms, instance.groupName, targetRole, instance.roleID))
+		disrupted := h.isUnitDisrupted(entries, roleUnit(ms, instance.groupName, targetRole, instance.roleID))
 		isReady := h.isRoleInstanceReady(ms, instance.groupName, targetRole, instance.roleID, instance.pods, entries)
 		if isReady {
 			readyInstances++
@@ -496,17 +492,17 @@ func logRoleEvictionState(ms *workloadv1alpha1.ModelServing, targetPod *corev1.P
 }
 
 func (h *EvictionHandler) isServingGroupReady(ms *workloadv1alpha1.ModelServing, groupName string, pods []*corev1.Pod, entries disruptionEntries) bool {
-	if isUnitDisrupted(entries, servingGroupUnit(ms, groupName)) {
+	if h.isUnitDisrupted(entries, servingGroupUnit(ms, groupName)) {
 		return false
 	}
-	return h.layoutFor(ms).servingGroupComplete(groupName, pods) && arePodsReady(pods)
+	return arePodsReady(pods)
 }
 
 func (h *EvictionHandler) isRoleInstanceReady(ms *workloadv1alpha1.ModelServing, groupName, role, roleID string, pods []*corev1.Pod, entries disruptionEntries) bool {
-	if isUnitDisrupted(entries, roleUnit(ms, groupName, role, roleID)) {
+	if h.isUnitDisrupted(entries, roleUnit(ms, groupName, role, roleID)) {
 		return false
 	}
-	return h.layoutFor(ms).roleComplete(groupName, role, roleID, pods) && arePodsReady(pods)
+	return arePodsReady(pods)
 }
 
 func arePodsReady(pods []*corev1.Pod) bool {
@@ -605,13 +601,13 @@ func isPodReady(pod *corev1.Pod) bool {
 	return false
 }
 
-func isUnitDisrupted(entries disruptionEntries, unit disruptionUnit) bool {
+func (h *EvictionHandler) isUnitDisrupted(entries disruptionEntries, unit disruptionUnit) bool {
 	entry, ok := entries[unit.key()]
-	return ok && time.Now().Before(entry.expiresAt)
+	return ok && h.clock.Now().Before(entry.expiresAt)
 }
 
-func cleanupDisruptionEntries(entries disruptionEntries) {
-	now := time.Now()
+func (h *EvictionHandler) cleanupDisruptionEntries(entries disruptionEntries) {
+	now := h.clock.Now()
 	for key, entry := range entries {
 		if now.After(entry.expiresAt) {
 			delete(entries, key)
@@ -620,7 +616,7 @@ func cleanupDisruptionEntries(entries disruptionEntries) {
 }
 
 func (h *EvictionHandler) cleanupRecoveredDisruptionEntries(ctx context.Context, ms *workloadv1alpha1.ModelServing, entries disruptionEntries, cachedPods []*corev1.Pod, targetPod *corev1.Pod) []*corev1.Pod {
-	h.cleanupCompleteDisruptionEntries(ms, entries, cachedPods)
+	cleanupRecoveredDisruptionEntries(entries, cachedPods)
 	if !needsLiveRecoveryCheck(entries, cachedPods) {
 		return cachedPods
 	}
@@ -632,7 +628,7 @@ func (h *EvictionHandler) cleanupRecoveredDisruptionEntries(ctx context.Context,
 	}
 	livePods = includeTargetPod(livePods, targetPod)
 	entriesBeforeLiveCleanup := len(entries)
-	h.cleanupCompleteDisruptionEntries(ms, entries, livePods)
+	cleanupRecoveredDisruptionEntries(entries, livePods)
 	if entriesBeforeLiveCleanup != len(entries) {
 		klog.Infof("Cleaned recovered eviction tracker entries with live pod refresh modelServing=%s/%s entriesBefore=%d entriesAfter=%d",
 			ms.Namespace, ms.Name, entriesBeforeLiveCleanup, len(entries))
@@ -641,23 +637,20 @@ func (h *EvictionHandler) cleanupRecoveredDisruptionEntries(ctx context.Context,
 	return cachedPods
 }
 
-func (h *EvictionHandler) cleanupCompleteDisruptionEntries(ms *workloadv1alpha1.ModelServing, entries disruptionEntries, pods []*corev1.Pod) {
+func cleanupRecoveredDisruptionEntries(entries disruptionEntries, pods []*corev1.Pod) {
 	for key, entry := range entries {
+		if entry.triggerPodUID == "" {
+			continue
+		}
 		unit, ok := parseDisruptionUnitKey(key)
-		if !ok || entry.triggerPodUID == "" {
+		if !ok {
 			continue
 		}
 		unitPods := podsForDisruptionUnit(unit, pods)
-		if hasPodUID(unitPods, entry.triggerPodUID) {
+		if len(unitPods) == 0 || !arePodsReady(unitPods) {
 			continue
 		}
-		complete := false
-		if unit.level == workloadv1alpha1.ProtectionLevelRole {
-			complete = h.isRoleInstanceReady(ms, unit.groupName, unit.role, unit.roleID, unitPods, nil)
-		} else {
-			complete = h.isServingGroupReady(ms, unit.groupName, unitPods, nil)
-		}
-		if complete {
+		if !hasPodUID(unitPods, entry.triggerPodUID) {
 			delete(entries, key)
 		}
 	}

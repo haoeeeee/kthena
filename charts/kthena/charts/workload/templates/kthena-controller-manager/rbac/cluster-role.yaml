@@ -72,6 +72,14 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - pods/status
+    verbs:
+      - get
+      - patch
+      - update
+  - apiGroups:
+      - ""
+    resources:
       - events
     verbs:
       - create
@@ -131,6 +139,7 @@ rules:
       - delete
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - scheduling.volcano.sh

@@ -18,6 +18,7 @@ package podgroupmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -55,13 +56,14 @@ const (
 	groupNameKey    = "GroupName"
 )
 
+var errPodGroupInformerNotInitialized = errors.New("PodGroup informer is not initialized")
+
 // Manager manages PodGroups for gang scheduling
 type Manager struct {
 	kubeClient                   kubernetes.Interface
 	volcanoClient                volcanoclient.Interface
 	hasPodGroupCRD               atomic.Bool
 	hasSubGroupPolicy            atomic.Bool
-	hasTopologyAffinity          atomic.Bool
 	podGroupInformerInitCallback func(cache.SharedIndexInformer)
 
 	CrdInformer cache.SharedIndexInformer
@@ -82,7 +84,6 @@ func NewManager(kubeClient kubernetes.Interface, volcanoClient volcanoclient.Int
 
 	newManager.hasPodGroupCRD.Store(false)
 	newManager.hasSubGroupPolicy.Store(false)
-	newManager.hasTopologyAffinity.Store(false)
 
 	crd, err := apiextClient.ApiextensionsV1().CustomResourceDefinitions().Get(
 		context.TODO(),
@@ -96,7 +97,6 @@ func NewManager(kubeClient kubernetes.Interface, volcanoClient volcanoclient.Int
 			// If PodGroup CRD is not found, we can safely assume that
 			// gang scheduling is not supported.
 			newManager.hasSubGroupPolicy.Store(false)
-			newManager.hasTopologyAffinity.Store(false)
 		} else {
 			klog.Errorf("failed to get PodGroup CRD: %v", err)
 		}
@@ -244,16 +244,13 @@ func (m *Manager) stopPodGroupInformer() {
 // or updates it if it does.
 // Returns an error and a requeue duration if there is an error.
 func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, pgName string) (error, time.Duration) {
-	if err := m.validateTopologyAffinityCapabilities(ms); err != nil {
-		return err, 0
-	}
 	if !m.shouldCreatePodGroup(ms) {
 		return nil, 0
 	}
 
 	podGroupLister := m.GetPodGroupLister()
 	if podGroupLister == nil {
-		return fmt.Errorf("PodGroup informer is not initialized"), enqueueAfter
+		return errPodGroupInformerNotInitialized, enqueueAfter
 	}
 	podGroup, err := podGroupLister.PodGroups(ms.Namespace).Get(pgName)
 	if err != nil {
@@ -270,7 +267,7 @@ func (m *Manager) CreateOrUpdatePodGroup(ctx context.Context, ms *workloadv1alph
 	return m.updatePodGroupIfNeeded(ctx, podGroup, ms), 0
 }
 
-// shouldCreatePodGroup checks whether Volcano PodGroup scheduling is enabled for the ModelServing.
+// shouldCreatePodGroup checks if gang scheduling or networkTopology scheduling is enabled for the ModelServing.
 // These advanced scheduling features are only effective when used with the "volcano" scheduler.
 func (m *Manager) shouldCreatePodGroup(ms *workloadv1alpha1.ModelServing) bool {
 	// If PodGroup CRD is not present, gang scheduling is not supported.
@@ -325,7 +322,6 @@ func (m *Manager) createPodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 	}
 
 	syncPodGroupNetworkTopology(ms, &podGroup.Spec)
-	syncPodGroupTopologyAffinity(ms, &podGroup.Spec)
 
 	if m.hasSubGroupPolicy.Load() {
 		podGroup = appendSubGroupPolicy(ms, podGroup, minRoleMember)
@@ -457,7 +453,11 @@ func (m *Manager) getExistingPodGroups(ctx context.Context, ms *workloadv1alpha1
 func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *schedulingv1beta1.PodGroup, ms *workloadv1alpha1.ModelServing) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Get latest podgroup from informer store
-		currentPodGroup, getErr := m.PodGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
+		podGroupLister := m.GetPodGroupLister()
+		if podGroupLister == nil {
+			return errPodGroupInformerNotInitialized
+		}
+		currentPodGroup, getErr := podGroupLister.PodGroups(existing.GetNamespace()).Get(existing.GetName())
 		if getErr != nil {
 			return getErr
 		}
@@ -469,12 +469,12 @@ func (m *Manager) updatePodGroupIfNeeded(ctx context.Context, existing *scheduli
 		updated.Spec.MinMember = int32(minMember)
 		updated.Spec.MinResources = &minResources
 
-		// Sync queue name from ModelServing annotations if configured.
-		// When the queue annotation is removed (or set to empty) queue field is set to empty string.
-		updated.Spec.Queue = extractQueueName(ms)
+		// Preserve the server-assigned queue unless ModelServing explicitly overrides it.
+		if queue := extractQueueName(ms); queue != "" {
+			updated.Spec.Queue = queue
+		}
 
 		syncPodGroupNetworkTopology(ms, &updated.Spec)
-		syncPodGroupTopologyAffinity(ms, &updated.Spec)
 
 		// Apply network topology policy
 		if m.hasSubGroupPolicy.Load() {
@@ -498,17 +498,7 @@ func (m *Manager) DeletePodGroup(ctx context.Context, ms *workloadv1alpha1.Model
 		return nil
 	}
 
-	pg, err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Get(ctx, servingGroupName, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !metav1.IsControlledBy(pg, ms) {
-		return nil
-	}
-	if err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Delete(ctx, servingGroupName, *metav1.NewPreconditionDeleteOptions(string(pg.UID))); err != nil {
+	if err := m.volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Delete(ctx, servingGroupName, metav1.DeleteOptions{}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
@@ -580,7 +570,6 @@ func (m *Manager) handlePodGroupCRDChange(crd *apiextv1.CustomResourceDefinition
 		klog.Info("[CRD Deleted] PodGroup CRD removed")
 		m.hasPodGroupCRD.Store(false)
 		m.hasSubGroupPolicy.Store(false)
-		m.hasTopologyAffinity.Store(false)
 		m.stopPodGroupInformer()
 		return
 	}
@@ -589,7 +578,6 @@ func (m *Manager) handlePodGroupCRDChange(crd *apiextv1.CustomResourceDefinition
 		klog.Warning("PodGroup CRD detected but volcano client is not initialized; disabling PodGroup support")
 		m.hasPodGroupCRD.Store(false)
 		m.hasSubGroupPolicy.Store(false)
-		m.hasTopologyAffinity.Store(false)
 		return
 	}
 
@@ -602,13 +590,6 @@ func (m *Manager) handlePodGroupCRDChange(crd *apiextv1.CustomResourceDefinition
 		klog.Info("PodGroup CRD does not have subGroupPolicy feature")
 		m.hasSubGroupPolicy.Store(false)
 	}
-	if podGroupCRDHasTopologyAffinity(crd) {
-		klog.Info("PodGroup CRD has topologyAffinity feature")
-		m.hasTopologyAffinity.Store(true)
-	} else {
-		klog.Info("PodGroup CRD does not have topologyAffinity feature")
-		m.hasTopologyAffinity.Store(false)
-	}
 
 	if initErr := m.initPodGroupInformer(); initErr != nil {
 		klog.Errorf("failed to initialize PodGroup informer: %v", initErr)
@@ -617,14 +598,6 @@ func (m *Manager) handlePodGroupCRDChange(crd *apiextv1.CustomResourceDefinition
 }
 
 func podGroupCRDHasSubGroup(crd *apiextv1.CustomResourceDefinition) bool {
-	return podGroupCRDHasSpecProperty(crd, "subGroupPolicy")
-}
-
-func podGroupCRDHasTopologyAffinity(crd *apiextv1.CustomResourceDefinition) bool {
-	return podGroupCRDHasSpecProperty(crd, "topologyAffinity")
-}
-
-func podGroupCRDHasSpecProperty(crd *apiextv1.CustomResourceDefinition, property string) bool {
 	if crd == nil {
 		return false
 	}
@@ -640,34 +613,11 @@ func podGroupCRDHasSpecProperty(crd *apiextv1.CustomResourceDefinition, property
 			continue
 		}
 
-		if _, ok := specProps.Properties[property]; ok {
+		if _, ok := specProps.Properties["subGroupPolicy"]; ok {
 			return true
 		}
 	}
 	return false
-}
-
-func (m *Manager) validateTopologyAffinityCapabilities(ms *workloadv1alpha1.ModelServing) error {
-	if ms == nil || !hasTopologyAffinityRules(ms.Spec.Template.NetworkTopology) {
-		return nil
-	}
-	if !m.hasPodGroupCRD.Load() {
-		return fmt.Errorf("ModelServing networkTopology affinity rules require the Volcano PodGroup CRD")
-	}
-	if !m.hasTopologyAffinity.Load() {
-		return fmt.Errorf("ModelServing networkTopology affinity rules require spec.topologyAffinity in the installed Volcano PodGroup CRD")
-	}
-
-	networkTopology := ms.Spec.Template.NetworkTopology
-	if (networkTopology.RoleAffinity != nil || networkTopology.RoleAntiAffinity != nil) && !m.hasSubGroupPolicy.Load() {
-		return fmt.Errorf("ModelServing role topology affinity requires spec.subGroupPolicy in the installed Volcano PodGroup CRD")
-	}
-	return nil
-}
-
-func hasTopologyAffinityRules(networkTopology *workloadv1alpha1.NetworkTopology) bool {
-	return networkTopology != nil &&
-		(networkTopology.ServingGroupAntiAffinity != nil || networkTopology.RoleAffinity != nil || networkTopology.RoleAntiAffinity != nil)
 }
 
 // syncPodGroupNetworkTopology sets or clears PodGroup group-level NetworkTopology
@@ -680,105 +630,8 @@ func syncPodGroupNetworkTopology(ms *workloadv1alpha1.ModelServing, spec *schedu
 	spec.NetworkTopology = nil
 }
 
-// syncPodGroupTopologyAffinity converts the ModelServing-native topology rules
-// to Volcano PodGroup topology-affinity terms and clears removed rules.
-func syncPodGroupTopologyAffinity(ms *workloadv1alpha1.ModelServing, spec *schedulingv1beta1.PodGroupSpec) {
-	networkTopology := ms.Spec.Template.NetworkTopology
-	if !hasTopologyAffinityRules(networkTopology) {
-		spec.TopologyAffinity = nil
-		return
-	}
-
-	converted := &schedulingv1beta1.TopologyAffinitySpec{}
-	if networkTopology.ServingGroupAntiAffinity != nil {
-		converted.PodGroupAntiAffinity = &schedulingv1beta1.PodGroupAntiAffinity{
-			Required:  convertServingGroupAffinityTerms(ms, networkTopology.ServingGroupAntiAffinity.Required),
-			Preferred: convertServingGroupAffinityTerms(ms, networkTopology.ServingGroupAntiAffinity.Preferred),
-		}
-	}
-	if networkTopology.RoleAffinity != nil {
-		converted.SubGroupAffinity = &schedulingv1beta1.SubGroupAffinity{
-			Required:  convertRoleAffinityTerms(networkTopology.RoleAffinity.Required),
-			Preferred: convertRoleAffinityTerms(networkTopology.RoleAffinity.Preferred),
-		}
-	}
-	if networkTopology.RoleAntiAffinity != nil {
-		converted.SubGroupAntiAffinity = &schedulingv1beta1.SubGroupAntiAffinity{
-			Required:  convertRoleAffinityTerms(networkTopology.RoleAntiAffinity.Required),
-			Preferred: convertRoleAffinityTerms(networkTopology.RoleAntiAffinity.Preferred),
-		}
-	}
-	spec.TopologyAffinity = converted
-}
-
-func convertServingGroupAffinityTerms(ms *workloadv1alpha1.ModelServing, terms []workloadv1alpha1.ServingGroupAffinityTerm) []schedulingv1beta1.PodGroupAffinityTerm {
-	if len(terms) == 0 {
-		return nil
-	}
-
-	converted := make([]schedulingv1beta1.PodGroupAffinityTerm, 0, len(terms))
-	for _, term := range terms {
-		converted = append(converted, schedulingv1beta1.PodGroupAffinityTerm{
-			Weight: topologyAffinityWeight(term.Weight),
-			PodGroupSelector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-				},
-			},
-			TopologyTierName: term.TopologyTierName,
-			TopologyTier:     copyInt32Pointer(term.TopologyTier),
-		})
-	}
-	return converted
-}
-
-func convertRoleAffinityTerms(terms []workloadv1alpha1.RoleAffinityTerm) []schedulingv1beta1.SubGroupAffinityTerm {
-	if len(terms) == 0 {
-		return nil
-	}
-
-	converted := make([]schedulingv1beta1.SubGroupAffinityTerm, 0, len(terms))
-	for _, term := range terms {
-		converted = append(converted, schedulingv1beta1.SubGroupAffinityTerm{
-			SubGroups:        append([]string(nil), term.Roles...),
-			Weight:           topologyAffinityWeight(term.Weight),
-			TopologyTierName: term.TopologyTierName,
-			TopologyTier:     copyInt32Pointer(term.TopologyTier),
-		})
-	}
-	return converted
-}
-
-func topologyAffinityWeight(weight *int32) int32 {
-	if weight == nil {
-		return 0
-	}
-	return *weight
-}
-
-func copyInt32Pointer(value *int32) *int32 {
-	if value == nil {
-		return nil
-	}
-	return ptr.To(*value)
-}
-
 func hasPodGroupChanged(current, updated *schedulingv1beta1.PodGroup) bool {
-	// Compare the complete desired spec, including scheduling policies. The
-	// update starts from a copy of current, so fields we do not manage remain
-	// intact. Semantic equality ignores Quantity representation and empty
-	// collection differences without dropping policy changes or list ordering.
-	currentSpec, updatedSpec := current.Spec, updated.Spec
-	currentSpec.Queue = effectiveQueue(currentSpec.Queue)
-	updatedSpec.Queue = effectiveQueue(updatedSpec.Queue)
-	return !apiequality.Semantic.DeepEqual(currentSpec, updatedSpec)
-}
-
-func effectiveQueue(queue string) string {
-	if queue == "" {
-		return schedulingv1beta1.DefaultQueue
-	}
-	return queue
+	return !apiequality.Semantic.DeepEqual(current.Spec, updated.Spec)
 }
 
 func appendSubGroupPolicy(ms *workloadv1alpha1.ModelServing, podGroup *schedulingv1beta1.PodGroup, minRoleMember map[string]int32) *schedulingv1beta1.PodGroup {

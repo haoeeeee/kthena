@@ -10,8 +10,8 @@ You may obtain a copy of the License at
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permsssions and
-limstations under the License.
+See the License for the specific language governing permissions and
+limitations under the License.
 */
 
 package controller
@@ -40,7 +40,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/kubernetes/scheme"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	listerv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -52,13 +51,14 @@ import (
 	volcano "volcano.sh/apis/pkg/client/clientset/versioned"
 
 	clientset "github.com/volcano-sh/kthena/client-go/clientset/versioned"
+	kthenascheme "github.com/volcano-sh/kthena/client-go/clientset/versioned/scheme"
 	informersv1alpha1 "github.com/volcano-sh/kthena/client-go/informers/externalversions"
 	listerv1alpha1 "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/bootstrap"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/inplace"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
-	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/pod-ranktable"
-	_ "github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktable"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/podgroupmanager"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
@@ -66,12 +66,9 @@ import (
 const (
 	// enqueueAfter is the time duration to wait to re-enqueue:
 	enqueueAfter = 1 * time.Second
-	// Role deletion is normally cache-driven. Recheck it explicitly and use a
-	// narrowly scoped live lookup after repeated stale cache observations.
-	roleDeletionRecheckDelay       = 1 * time.Second
-	roleDeletionLiveCheckThreshold = 2
-	GroupNameKey                   = "GroupName"
-	RoleIDKey                      = "RoleID"
+
+	GroupNameKey = "GroupName"
+	RoleIDKey    = "RoleID"
 )
 
 // PodGroupManager is the interface for managing PodGroups.
@@ -100,12 +97,6 @@ func getPodGracePeriodKey(pod *corev1.Pod) podGracePeriodKey {
 }
 
 type ModelServingController struct {
-	lifecycle          lifecycleLocks
-	inputs             podInputs
-	members            memberObservations
-	episodes           podEpisodes
-	discovery          discoveryObservations
-	recoveryCtx        context.Context
 	kubeClientSet      kubernetes.Interface
 	modelServingClient clientset.Interface
 
@@ -115,8 +106,6 @@ type ModelServingController struct {
 	podsInformer          cache.SharedIndexInformer
 	servicesLister        listerv1.ServiceLister
 	servicesInformer      cache.SharedIndexInformer
-	configMapsLister      listerv1.ConfigMapLister
-	configMapsInformer    cache.SharedIndexInformer
 	modelServingLister    listerv1alpha1.ModelServingLister
 	modelServingsInformer cache.SharedIndexInformer
 
@@ -124,22 +113,36 @@ type ModelServingController struct {
 	workqueue       workqueue.RateLimitingInterface
 	store           datastore.Store
 	graceMap        sync.Map    // key: podGracePeriodKey, value:time
-	deletionPlans   sync.Map    // key: podDeletionPlanKey, value: *podDeletionPlan
-	roleDeleteMap   sync.Map    // key: namespace/name/group/role/roleID, value:int
 	initialSync     atomic.Bool // indicates whether the initial sync has been completed
 	pluginsRegistry *plugins.Registry
 	recorder        record.EventRecorder
+	podDeletions    sync.Map // key: auxiliaryCleanupKey; value: *podDeletionTargets
+	roleCleanups    sync.Map // key: auxiliaryCleanupKey; value: *plugins.RoleCleanup
+	// modelExpressServerAddress is injected as MX_SERVER_ADDRESS into engine
+	// containers of ModelServings that enable bootstrapAccelerateStrategy.
+	modelExpressServerAddress string
+
+	// readinessGateQueue holds the keys of entry Pods whose role-ready condition needs to be
+	// synced. An event of the entry Pod, or of a worker Pod, adds the key of the entry Pod in
+	// the same Role instance.
+	readinessGateQueue workqueue.TypedRateLimitingInterface[string]
 }
 
-func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingClient clientset.Interface, volcanoClient volcano.Interface, apiextClient apiextClientSet.Interface) (*ModelServingController, error) {
-	selector, err := labels.NewRequirement(workloadv1alpha1.GroupNameLabelKey, selection.Exists, nil)
+// Option customizes a ModelServingController.
+type Option func(*ModelServingController)
+
+// WithModelExpressServerAddress sets the ModelExpress server host:port that
+// bootstrap-accelerated engine containers receive as MX_SERVER_ADDRESS.
+func WithModelExpressServerAddress(address string) Option {
+	return func(c *ModelServingController) {
+		c.modelExpressServerAddress = address
+	}
+}
+
+func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingClient clientset.Interface, volcanoClient volcano.Interface, apiextClient apiextClientSet.Interface, options ...Option) (*ModelServingController, error) {
+	selector, err := labels.NewRequirement(workloadv1alpha1.ModelServingNameLabelKey, selection.Exists, nil)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create label selector, err: %v", err)
-	}
-
-	// Register ModelServing types in the global scheme for event recording.
-	if err := workloadv1alpha1.Install(scheme.Scheme); err != nil {
-		return nil, fmt.Errorf("failed to register ModelServing API scheme: %v", err)
 	}
 
 	kubeInformerFactory := informers.NewSharedInformerFactoryWithOptions(
@@ -151,7 +154,6 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 	)
 	podsInformer := kubeInformerFactory.Core().V1().Pods()
 	servicesInformer := kubeInformerFactory.Core().V1().Services()
-	configMapsInformer := kubeInformerFactory.Core().V1().ConfigMaps()
 	modelServingInformerFactory := informersv1alpha1.NewSharedInformerFactory(modelServingClient, 0)
 	modelServingInformer := modelServingInformerFactory.Workload().V1alpha1().ModelServings()
 
@@ -163,16 +165,29 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		return nil, fmt.Errorf("cannot create pod Informer Index, err: %v", err)
 	}
 
+	err = servicesInformer.Informer().AddIndexers(cache.Indexers{
+		GroupNameKey: utils.GroupNameIndexFunc,
+		RoleIDKey:    utils.RoleIDIndexFunc,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("cannot create service Informer Index, err: %v", err)
+	}
+
 	store := datastore.New()
 
-	// setup event broadcaster & recorder
+	// setup event broadcaster & recorder.
+	// The recorder currently only records ModelServing events. kthenascheme.Scheme
+	// registers the ModelServing types during init and is never mutated afterwards,
+	// so reading it concurrently here is safe. If the recorder is later used with
+	// any other object types, this scheme must be updated to one that registers
+	// those types as well.
 	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartStructuredLogging(0)
 	eventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{
 		Interface: kubeClientSet.CoreV1().Events(""),
 	})
 	recorder := eventBroadcaster.NewRecorder(
-		scheme.Scheme,
+		kthenascheme.Scheme,
 		corev1.EventSource{Component: "modelserving-controller"},
 	)
 
@@ -184,8 +199,6 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		podsInformer:          podsInformer.Informer(),
 		servicesLister:        servicesInformer.Lister(),
 		servicesInformer:      servicesInformer.Informer(),
-		configMapsLister:      configMapsInformer.Lister(),
-		configMapsInformer:    configMapsInformer.Informer(),
 		modelServingLister:    modelServingInformer.Lister(),
 		modelServingsInformer: modelServingInformer.Informer(),
 		// nolint
@@ -193,6 +206,13 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		store:           store,
 		pluginsRegistry: plugins.DefaultRegistry,
 		recorder:        recorder,
+		readinessGateQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "EntryReadinessGates"},
+		),
+	}
+	for _, option := range options {
+		option(c)
 	}
 
 	registerPodGroupHandler := func(pgInformer cache.SharedIndexInformer) {
@@ -236,7 +256,10 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 			if metaObj == nil {
 				return false
 			}
-			return isOwnedByModelServing(metaObj) || isLabeledForModelServing(metaObj)
+			if _, ok := metaObj.GetLabels()[workloadv1alpha1.GroupNameLabelKey]; !ok {
+				return false
+			}
+			return isOwnedByModelServing(metaObj)
 		},
 		Handler: cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
@@ -255,6 +278,9 @@ func NewModelServingController(kubeClientSet kubernetes.Interface, modelServingC
 		FilterFunc: func(obj interface{}) bool {
 			metaObj := getMetaObject(obj)
 			if metaObj == nil {
+				return false
+			}
+			if _, ok := metaObj.GetLabels()[workloadv1alpha1.GroupNameLabelKey]; !ok {
 				return false
 			}
 			return isOwnedByModelServing(metaObj)
@@ -292,13 +318,12 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 		klog.Errorf("failed to parse old ModelServing type when update %#v", old)
 		return
 	}
-	if allPodRecoveryDisabled(curms) || curms.Spec.RecoveryPolicy == workloadv1alpha1.NoneRestartPolicy {
-		c.forgetModelServingEpisodes(curms)
-	}
 
-	if reflect.DeepEqual(oldms.Spec, curms.Spec) && !rolloutVersionChanged(oldms, curms) {
-		// Skip updates when neither the spec nor rollout protection changed.
-		klog.V(4).InfoS("Spec and rollout-version have not changed, skipping update", "modelServing", klog.KObj(curms))
+	// The Volcano queue comes from an annotation, not the spec, but it is
+	// still copied to the PodGroups, so a queue change needs a reconcile too.
+	if reflect.DeepEqual(oldms.Spec, curms.Spec) &&
+		oldms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] == curms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] {
+		klog.V(4).InfoS("Spec and queue have not changed, skipping update", "modelServing", klog.KObj(curms))
 		return
 	}
 
@@ -331,24 +356,18 @@ func (c *ModelServingController) deleteModelServing(obj interface{}) {
 		}
 	}
 
-	defer c.lifecycle.lock(ms.Namespace + "/" + ms.Name)()
-	c.retireModelServingEpisodes(ms)
-	c.retirePodDiscovery(ms)
-	// Release the deleted owner's plans even when its callback arrives after a
-	// same-name replacement. Never remove the replacement's plans or store.
-	c.deletionPlans.Range(func(key, _ interface{}) bool {
-		planKey := key.(podDeletionPlanKey)
-		if planKey.Owner == utils.GetNamespaceName(ms) && planKey.UID == ms.UID {
-			c.deletionPlans.Delete(key)
+	c.roleCleanups.Range(func(key, _ any) bool {
+		if key.(auxiliaryCleanupKey).uid == ms.UID {
+			c.roleCleanups.Delete(key)
 		}
 		return true
 	})
-	if latest, err := c.modelServingLister.ModelServings(ms.Namespace).Get(ms.Name); err == nil && latest.UID != ms.UID {
-		c.retirePodInputs(utils.GetNamespaceName(ms), latest.UID)
-		return
-	}
-	c.retirePodInputs(utils.GetNamespaceName(ms), "")
-
+	c.podDeletions.Range(func(key, _ any) bool {
+		if key.(auxiliaryCleanupKey).uid == ms.UID {
+			c.podDeletions.Delete(key)
+		}
+		return true
+	})
 	c.store.DeleteModelServing(types.NamespacedName{
 		Namespace: ms.Namespace,
 		Name:      ms.Name,
@@ -360,41 +379,42 @@ func (c *ModelServingController) addPod(obj interface{}) {
 	c.updatePod(nil, obj)
 }
 
-func (c *ModelServingController) updatePod(_, newObj interface{}) {
-	pod, ok := newObj.(*corev1.Pod)
+func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
+	newPod, ok := newObj.(*corev1.Pod)
 	if !ok {
+		klog.Error("failed to parse newPod type when updatePod")
 		return
 	}
-	c.observeCreatedPodReceipt(pod)
-	c.observePodEpisode(pod)
-	c.publishPodChange(pod)
-	c.enqueueModelServingByChildResourceAfter(pod, 0)
-}
-
-// syncPodObservation is the synchronous bootstrap/business entry. Informer
-// callbacks publish inputs instead of waiting for this lifecycle lock.
-func (c *ModelServingController) syncPodObservation(newObj interface{}) {
-	pod, ok := newObj.(*corev1.Pod)
-	if !ok {
-		return
-	}
-	if key, ok := modelServingKeyFromChildResource(pod); ok {
-		defer c.lifecycle.lock(key)()
-	}
-	pod = c.currentPodEvent(pod)
-	if pod == nil {
-		return
-	}
-	if err := c.applyPodObservationLocked(pod, true); err != nil {
-		klog.ErrorS(err, "Observe Pod", "pod", klog.KObj(pod))
-		c.enqueueModelServingByChildResourceAfter(pod, enqueueAfter)
-	}
-}
-
-// The caller holds lifecycle; a worker prepass need not enqueue itself again
-// when its later reconcile phases will already see these state changes.
-func (c *ModelServingController) applyPodObservationLocked(newPod *corev1.Pod, requeue bool) error {
 	klog.V(4).Infof("updatePod: %s/%s, %v", newPod.Namespace, newPod.Name, newPod.Status.Phase)
+
+	if oldPod, _ := oldObj.(*corev1.Pod); shouldSyncReadinessGateOnPodUpdate(oldPod, newPod) {
+		c.enqueueEntryReadinessGate(newPod)
+	}
+
+	if newPod.DeletionTimestamp != nil {
+		// If the pod is being deleted, we do not need to handle it.
+		// After deleted, following work will be done in deletePod.
+		// However, an unschedulable Pod stops counting toward UnschedulableReplicas
+		// as soon as it starts terminating, so enqueue a status refresh on that transition.
+		oldPod, _ := oldObj.(*corev1.Pod)
+		if oldPod != nil && !utils.IsPodTerminating(oldPod) {
+			if _, wasUnschedulable := utils.PodUnschedulableSince(oldPod); wasUnschedulable {
+				if ms, servingGroupName, err := c.getModelServingByChildResource(newPod); err == nil && !c.shouldSkipHandling(ms, servingGroupName, newPod) {
+					c.enqueueModelServing(ms)
+				}
+			}
+		}
+		return
+	}
+	// Event handlers can lag behind the informer cache. An event about a Pod
+	// that is gone, replaced or terminating by now must not be recorded in the
+	// store: it would bring back a ServingGroup that was already deleted, with
+	// the revision of its former Pod. The check narrows that window but does
+	// not close it, because the handling below makes API calls.
+	if current, err := c.podsLister.Pods(newPod.Namespace).Get(newPod.Name); err != nil || current.UID != newPod.UID || current.DeletionTimestamp != nil {
+		klog.V(2).Infof("ignoring the event of pod %s/%s (uid %s): it is gone, replaced or terminating", newPod.Namespace, newPod.Name, newPod.UID)
+		return
+	}
 
 	ms, servingGroupName, err := c.getModelServingByChildResource(newPod)
 	if err != nil {
@@ -403,81 +423,174 @@ func (c *ModelServingController) applyPodObservationLocked(newPod *corev1.Pod, r
 		} else {
 			klog.Errorf("get model Serving failed when update pod %s/%s: %v", newPod.Namespace, newPod.Name, err)
 		}
-		return nil
+		return
 	}
 
 	if c.shouldSkipHandling(ms, servingGroupName, newPod) {
-		// Labeled orphan Pods are included in the event handler so reconciliation
-		// can actively remove a stale object occupying a deterministic Pod name.
-		if requeue {
-			c.enqueueModelServing(ms)
-		}
-		return nil
+		return
 	}
 
-	if newPod.DeletionTimestamp != nil {
-		// A terminating Pod no longer supplies availability, even before its
-		// delete event removes the physical slot from the store.
-		if err := c.markPodUnavailable(ms, servingGroupName, newPod); err != nil {
-			klog.ErrorS(err, "mark terminating Pod unavailable", "pod", newPod.Name)
-		}
-		if requeue {
-			c.enqueueModelServing(ms)
-		}
-		return nil
+	// An unschedulable Pod changes nothing in the store, but status reports the
+	// ServingGroups the scheduler cannot place and since when.
+	oldPod, _ := oldObj.(*corev1.Pod)
+	oldSince, oldUnschedulable := utils.PodUnschedulableSince(oldPod)
+	newSince, newUnschedulable := utils.PodUnschedulableSince(newPod)
+	if oldUnschedulable != newUnschedulable || !oldSince.Equal(newSince) {
+		c.enqueueModelServing(ms)
 	}
 
-	if !c.initialSync.Load() {
-		// Rebuild existence independently of health or recovery permission.
-		// Failed/restarting old instances must still participate in rollout.
-		roleName := utils.GetRoleName(newPod)
-		roleTemplateHash := c.resolveRoleTemplateHash(ms, roleName, newPod)
-		c.store.AddServingGroupAndRole(utils.GetNamespaceName(ms), servingGroupName,
-			utils.ObjectRevision(newPod), roleTemplateHash, roleName, utils.GetRoleID(newPod))
-	}
-
-	if newPod.Status.Phase == corev1.PodRunning {
-		if err = c.handleRunningPod(ms, servingGroupName, newPod); err != nil {
-			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
-		}
-	}
-
+	inPlaceState := inplace.StateOf(newPod)
 	switch {
+	case inPlaceState.InProgress() && (utils.IsPodFailed(newPod) || inPlaceState.UnexpectedRestart(newPod)):
+		// A crash during an in-place update is not covered by the expected restarts and must be recovered.
+		klog.V(4).Infof("handleErrorPod: %s/%s", newPod.Namespace, newPod.Name)
+		err = c.handleErrorPod(ms, servingGroupName, newPod)
+		if err != nil {
+			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
+		}
+	case inPlaceState.Updating(newPod):
+		c.handleInPlaceUpdatingPod(ms, servingGroupName, newPod)
 	case utils.IsPodRunningAndReady(newPod):
 		klog.V(4).Infof("handleReadyPod: %s/%s", newPod.Namespace, newPod.Name)
+		if inPlaceState.InProgress() {
+			// Every patched container restarted: let the rollout finish the update.
+			defer c.enqueueModelServing(ms)
+		}
 		// The pod is available, that is, the state is running, and the container is ready
-		err = c.handleObservedReadyPodWithEnqueue(ms, servingGroupName, newPod, requeue)
+		err = c.handleReadyPod(ms, servingGroupName, newPod)
 		if err != nil {
 			klog.Errorf("handle running pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
-	case utils.IsPodFailed(newPod) || utils.ContainerRestarted(newPod):
+	case utils.IsPodFailed(newPod) || inPlaceState.UnexpectedRestart(newPod):
 		klog.V(4).Infof("handleErrorPod: %s/%s", newPod.Namespace, newPod.Name)
-		err = c.handleErrorPodWithEnqueue(ms, servingGroupName, newPod, requeue)
+		err = c.handleErrorPod(ms, servingGroupName, newPod)
 		if err != nil {
 			klog.Errorf("handle error pod %s/%s failed for ModelServing %s/%s: %v", newPod.Namespace, newPod.Name, ms.Namespace, ms.Name, err)
 		}
 	default:
-		klog.V(4).Infof("handleDefault: %s/%s", newPod.Namespace, newPod.Name)
-		// Readiness can fail without a container restart or Pod failure. It
-		// must revoke Ready credit without invoking failure recovery.
-		if err := c.markPodUnavailable(ms, servingGroupName, newPod); err != nil {
-			klog.ErrorS(err, "mark NotReady Pod unavailable", "pod", newPod.Name)
-		}
-		if requeue {
+		if roleCoordination(ms) != nil {
 			c.enqueueModelServing(ms)
 		}
+		klog.V(4).Infof("handleDefault: %s/%s", newPod.Namespace, newPod.Name)
+		c.addServingGroupAndRoleFromPod(ms, servingGroupName, newPod)
 	}
-	return err
+}
+
+func (c *ModelServingController) addServingGroupAndRoleFromPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
+	if c.initialSync.Load() {
+		return
+	}
+	roleName := utils.GetRoleName(pod)
+	roleTemplateHash := c.resolveRoleTemplateHash(ms, roleName, pod)
+	c.store.AddServingGroupAndRole(types.NamespacedName{
+		Namespace: ms.Namespace,
+		Name:      ms.Name,
+	}, servingGroupName, utils.ObjectRevision(pod), roleTemplateHash, roleName, utils.GetRoleID(pod))
+}
+
+// handleInPlaceUpdatingPod keeps a Pod that is being updated in place out of the
+// Running set. Its containers restart on purpose, so it must not be recovered.
+func (c *ModelServingController) handleInPlaceUpdatingPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) {
+	c.addServingGroupAndRoleFromPod(ms, servingGroupName, pod)
+	if err := c.markPodUnavailable(ms, servingGroupName, pod); err != nil {
+		klog.Warningf("mark in-place updating pod %s/%s unavailable: %v", pod.Namespace, pod.Name, err)
+	}
+	c.enqueueModelServing(ms)
 }
 
 func (c *ModelServingController) deletePod(obj interface{}) {
-	pod := deletedPodObject(obj)
-	if pod == nil {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		// If the object is not a Pod, it might be a tombstone object.
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			klog.Error("failed to parse pod type when deletePod")
+			return
+		}
+		pod, ok = tombstone.Obj.(*corev1.Pod)
+		if !ok {
+			klog.Errorf("failed to parse Pod from tombstone %#v", tombstone.Obj)
+			return
+		}
+	}
+
+	if !utils.IsEntryPod(pod) {
+		c.enqueueEntryReadinessGate(pod)
+	}
+
+	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(pod)
+	// ms is nil means the modelserving is deleted
+	// delete the pod
+	if ms == nil {
+		klog.Warningf("ModelServing of deleted pod: %s not found, might be already deleted", pod.Name)
 		return
 	}
-	c.forgetPodEpisode(pod)
-	c.publishPodDeletion(pod)
-	c.enqueueModelServingByChildResourceAfter(pod, 0)
+
+	if c.recreatedSinceDeletion(ms, servingGroupName, pod) {
+		klog.V(2).Infof("ignoring the delete event of pod %s/%s (uid %s): its Role or ServingGroup was recreated since", pod.Namespace, pod.Name, pod.UID)
+		c.enqueueModelServing(ms)
+		return
+	}
+
+	// Remove the pod from running pods in the store
+	c.store.DeleteRunningPodFromServingGroup(utils.GetNamespaceName(ms), servingGroupName, pod.Name)
+
+	// skip handling if pod revision mismatches serving group revision or owner mismatch
+	if c.shouldSkipHandling(ms, servingGroupName, pod) {
+		return
+	}
+
+	if c.handleDeletionInProgress(ms, servingGroupName, roleName, roleID) {
+		return
+	}
+
+	err := c.handleDeletedPod(ms, servingGroupName, pod)
+	if err != nil {
+		klog.Errorf("handle deleted pod %s/%s failed in ServingGroup %s of ModelServing %s/%s: %v", pod.Namespace, pod.Name, servingGroupName, ms.Namespace, ms.Name, err)
+	}
+}
+
+// recreatedSinceDeletion reports whether every Pod of the unit that the
+// recovery policy would recreate for the deleted Pod was created after that
+// Pod was deleted. Event handlers can lag behind the informer cache, so the
+// unit may have been deleted and created again before the delete event of one
+// of its former Pods is handled. Recovering it once more would only restart
+// the new Pods.
+//
+// DeletionTimestamp minus the grace period is never later than the removal of
+// the Pod: the last state of a deleted Pod carries the removal time (the
+// request time before Kubernetes 1.33) with a zero grace period, and a Pod
+// last seen terminating carries the request time plus its grace period.
+// Timestamps have a resolution of one second. A Pod created in the same second
+// counts as created afterwards, because a unit is recreated only once its
+// former Pods are gone. A unit that young which really loses a Pod has the Pod
+// refilled by the next reconcile instead of being recreated.
+//
+// Only Pods in the informer cache are considered. A delete event handled
+// after the unit was created again but before its new Pods reach the cache is
+// still treated as the loss of a Pod.
+func (c *ModelServingController) recreatedSinceDeletion(ms *workloadv1alpha1.ModelServing, servingGroupName string, deleted *corev1.Pod) bool {
+	if deleted.DeletionTimestamp == nil {
+		return false
+	}
+	deletedAt := deleted.DeletionTimestamp.Time
+	if grace := deleted.DeletionGracePeriodSeconds; grace != nil {
+		deletedAt = deletedAt.Add(-time.Duration(*grace) * time.Second)
+	}
+	index, key := RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, servingGroupName, utils.GetRoleName(deleted), utils.GetRoleID(deleted))
+	if ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate {
+		index, key = GroupNameKey, fmt.Sprintf("%s/%s", ms.Namespace, servingGroupName)
+	}
+	pods, err := c.getPodsByIndex(index, key)
+	if err != nil || len(pods) == 0 {
+		return false
+	}
+	for _, pod := range pods {
+		if !utils.IsOwnedByModelServingWithUID(pod, ms.UID) || pod.CreationTimestamp.Time.Before(deletedAt) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *ModelServingController) deleteService(obj interface{}) {
@@ -496,14 +609,10 @@ func (c *ModelServingController) deleteService(obj interface{}) {
 		}
 	}
 
-	if key, ok := modelServingKeyFromChildResource(svc); ok {
-		defer c.lifecycle.lock(key)()
-	}
 	ms, servingGroupName, roleName, roleID := c.getModelServingAndResourceDetails(svc)
 	// ms is nil means the modelserving is deleted
 	if ms == nil {
 		klog.Warningf("ModelServing of deleted service: %s not found, might be already deleted", svc.Name)
-		c.enqueueModelServingByChildResourceAfter(svc, enqueueAfter)
 		return
 	}
 
@@ -536,9 +645,6 @@ func (c *ModelServingController) deletePodGroup(obj interface{}) {
 		}
 	}
 
-	if key, ok := modelServingKeyFromChildResource(pg); ok {
-		defer c.lifecycle.lock(key)()
-	}
 	ms, servingGroupName, _, _ := c.getModelServingAndResourceDetails(pg)
 	// ms is nil means the modelserving is deleted
 	if ms == nil {
@@ -561,9 +667,6 @@ func (c *ModelServingController) deletePodGroup(obj interface{}) {
 }
 
 func (c *ModelServingController) enqueueModelServing(ms *workloadv1alpha1.ModelServing) {
-	if c.workqueue == nil {
-		return
-	}
 	var key string
 	var err error
 	if key, err = cache.MetaNamespaceKeyFunc(ms); err != nil {
@@ -574,9 +677,6 @@ func (c *ModelServingController) enqueueModelServing(ms *workloadv1alpha1.ModelS
 }
 
 func (c *ModelServingController) enqueueModelServingAfter(ms *workloadv1alpha1.ModelServing, duration time.Duration) {
-	if c.workqueue == nil {
-		return
-	}
 	var key string
 	var err error
 	if key, err = cache.MetaNamespaceKeyFunc(ms); err != nil {
@@ -584,21 +684,6 @@ func (c *ModelServingController) enqueueModelServingAfter(ms *workloadv1alpha1.M
 		return
 	}
 	c.workqueue.AddAfter(key, duration)
-}
-
-func (c *ModelServingController) enqueueModelServingKeyAfter(key string, duration time.Duration) {
-	if key == "" || c.workqueue == nil {
-		return
-	}
-	c.workqueue.AddAfter(key, duration)
-}
-
-func (c *ModelServingController) enqueueModelServingByChildResourceAfter(obj metav1.Object, duration time.Duration) {
-	key, ok := modelServingKeyFromChildResource(obj)
-	if !ok {
-		return
-	}
-	c.enqueueModelServingKeyAfter(key, duration)
 }
 
 func (c *ModelServingController) worker(ctx context.Context) {
@@ -626,7 +711,6 @@ func (c *ModelServingController) processNextWorkItem(ctx context.Context) bool {
 }
 
 func (c *ModelServingController) syncModelServing(ctx context.Context, key string) (syncErr error) {
-	defer c.lifecycle.lock(key)()
 	klog.V(4).InfoS("Started syncing ModelServing", "key", key)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
@@ -636,74 +720,61 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 	ms, err := c.modelServingLister.ModelServings(namespace).Get(name)
 	if apierrors.IsNotFound(err) {
 		klog.V(4).Infof("%v has been deleted", key)
-		c.prunePodDeletionPlans(types.NamespacedName{Namespace: namespace, Name: name}, "")
-		c.retirePodInputs(types.NamespacedName{Namespace: namespace, Name: name}, "")
 		return nil
 	}
 	if err != nil {
 		return err
 	}
 
-	ms = ms.DeepCopy()
-	if ms.DeletionTimestamp != nil {
-		c.prunePodDeletionPlans(utils.GetNamespaceName(ms), "")
-		c.retirePodInputs(utils.GetNamespaceName(ms), "")
-		return nil
-	}
-	c.prunePodDeletionPlans(utils.GetNamespaceName(ms), ms.UID)
-	c.retirePodInputs(utils.GetNamespaceName(ms), ms.UID)
-	restoreErr := c.restoreDeletionIntents(ctx, ms)
-	// Failed observations and plugin output remain retryable without stopping
-	// unrelated input consumption. Even a failed old deletion plan must not
-	// starve another scope's DELETE or Ready observation.
-	inputErr := c.processPodInputs(ctx, ms)
-	defer func() { syncErr = errors.Join(syncErr, inputErr) }()
-	if restoreErr != nil {
-		return restoreErr
-	}
-	if err := c.resumePodDeletionPlans(ctx, ms); err != nil {
-		return err
-	}
-	ctx, ms, revision, err := c.guardModelServingRollout(ctx, ms)
-	if err != nil {
+	// Recover orphan cleanup independently of migration errors in surviving Roles.
+	orphanErr := c.cleanupOrphanServices(ctx, ms)
+	defer func() { syncErr = errors.Join(syncErr, orphanErr) }()
+	if err := c.finishPendingDeletions(ctx, ms); err != nil {
 		return err
 	}
 	ctx = c.withRevisionHistory(ctx, ms)
+	ctx = withCoordinatedRound(ctx, ms)
 	history := c.revisionHistory(ctx, ms)
-	history.target = revision
-	if revision == "" {
-		revision, err = history.desiredRevision(ctx)
-	}
+	revision, err := history.desiredRevision(ctx)
 	if err != nil {
+		// Revision persistence is required before creating or replacing Pods. An
+		// explicit replica decrease is safe without a new template, so retain that
+		// path and return the revision error to keep workqueue retries active.
 		return errors.Join(fmt.Errorf("resolve desired revision: %w", err), c.scaleDownOnRevisionError(ctx, ms))
-	}
-	if err := c.saveRolloutProtectionState(ctx, ms, revision); err != nil {
-		return errors.Join(fmt.Errorf("persist rollout protection: %w", err), c.scaleDownOnRevisionError(ctx, ms))
 	}
 	if err := c.persistCoordinatedRoleRevision(ctx, ms, revision); err != nil {
 		return fmt.Errorf("failed to persist coordinated Role revision: %v", err)
 	}
-	ctx, err = c.withRolloutPodSnapshot(ctx, ms)
+
+	// Explicit scale-down does not need the discarded groups' old templates.
+	if roleCoordination(ms) != nil {
+		groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+		if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
+			return err
+		}
+		if len(groups) > modelServingReplicas(ms) {
+			if err := c.scaleDownServingGroups(ctx, ms, groups, modelServingReplicas(ms)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.refreshCoordinatedAvailabilityInRound(ctx, ms); err != nil {
+		return err
+	}
+
+	// Run ModelServing-level sync plugins before ServingGroups and Roles are synced.
+	if err := c.runModelServingSyncPlugins(ctx, ms); err != nil {
+		return err
+	}
+
+	// Optional bootstrap acceleration gates whole ServingGroup creation on Ready
+	// sources observed now; admitted groups are tracked within this sync.
+	admitter, err := c.newBootstrapAdmitter(ctx, ms)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to build bootstrap admitter: %v", err)
 	}
-	if handled, err := c.processKnownMemberLosses(ctx, ms); err != nil {
-		return err
-	} else if handled {
-		c.enqueueModelServingAfter(ms, enqueueAfter)
-		return nil
-	}
-	if err := c.forgetEmptyServingGroups(ctx, ms, revision); err != nil {
-		return err
-	}
-	// Pod informer storage can advance before its queued Ready callback runs.
-	// Rebuild complete Ready classification before scaling, coordination and rollout use it.
-	if err := c.refreshRolloutAvailability(ctx, ms); err != nil {
-		return err
-	}
-	if err := c.revisitPodRecovery(ctx, ms); err != nil {
-		return err
-	}
+	ctx = bootstrap.WithAdmitter(ctx, admitter)
+
 	// 1. Sync the number of ServingGroups to match the expected replicas defined in spec.
 	if err := c.syncServingGroupReplicas(ctx, ms, revision); err != nil {
 		return fmt.Errorf("failed to sync ServingGroup replicas: %v", err)
@@ -715,93 +786,73 @@ func (c *ModelServingController) syncModelServing(ctx context.Context, key strin
 		return fmt.Errorf("failed to resolve Role rollout policy: %v", err)
 	}
 
-	servingGroupRollout := ms.Spec.RolloutStrategy == nil ||
-		ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
-	// For SG rollout, choose and start every currently legal whole-group
-	// replacement before applying member-count changes. Groups actually marked
-	// Deleting are then skipped by syncRoleReplicas; protected groups may still
-	// receive independent member changes without a cross-group Ready barrier.
-	if servingGroupRollout {
-		if err := c.manageRollingUpdate(ctx, ms, revision, rolloutPolicy); err != nil {
-			return fmt.Errorf("failed to handle rollingUpdate: %v", err)
-		}
-	}
-
 	// 2. Sync the roles and their replicas within each ServingGroup, handling partitioned scaling and revisions.
-	if err := c.syncRoleReplicas(ctx, ms, revision, rolloutPolicy); err != nil && !isRevisionResolutionError(err) {
-		return fmt.Errorf("failed to sync role replicas: %v", err)
+	roleSyncErr := c.syncRoleReplicas(ctx, ms, revision, rolloutPolicy)
+	if roleSyncErr != nil && !onlyRevisionErrors(roleSyncErr) {
+		return fmt.Errorf("failed to sync role replicas: %w", roleSyncErr)
 	}
+	c.emitBootstrapEvents(ms, admitter)
 
-	// Role rollout still derives deletion eligibility after member reconciliation.
-	if !servingGroupRollout {
-		if err := c.manageRollingUpdate(ctx, ms, revision, rolloutPolicy); err != nil {
-			return fmt.Errorf("failed to handle rollingUpdate: %v", err)
-		}
-	}
-
-	// Member reconciliation may have completed the last zero-scale deletion.
-	// Retire its identity now, before a subsequent positive spec can reuse it.
-	if err := c.forgetEmptyServingGroups(ctx, ms, revision); err != nil {
-		return err
+	// 3. Handle the rolling update process, deleting outdated ServingGroups/Roles to trigger updates.
+	if err := c.manageRollingUpdateWithPolicy(ctx, ms, revision, rolloutPolicy); err != nil {
+		return fmt.Errorf("failed to handle rollingUpdate: %v", err)
 	}
 
 	// 4. Calculate and update the overall condition and replica status fields of the ModelServing.
-	if err := c.updateModelServingStatus(ctx, ms, revision, rolloutPolicy); err != nil {
+	// Steps 2 and 3 can finish the rollout (a Role turning Running, an in-place
+	// completion, or the last allowed deletion). Report the state after those
+	// actions, not the policy resolved before them, so the coordination
+	// condition does not stay stale while CurrentRevision advances.
+	statusCtx := withCoordinatedRound(ctx, ms)
+	if roleCoordination(ms) != nil {
+		if err := c.refreshCoordinatedAvailabilityInRound(statusCtx, ms); err != nil {
+			return err
+		}
+		if rolloutPolicy, err = c.resolveRoleRolloutPolicy(statusCtx, ms, revision); err != nil {
+			return fmt.Errorf("failed to resolve Role rollout policy: %v", err)
+		}
+	}
+	if err := c.updateModelServingStatusInRound(statusCtx, ms, revision, rolloutPolicy); err != nil {
 		return fmt.Errorf("failed to update status of ms %s/%s: %v", namespace, name, err)
 	}
 
-	// Report unresolved templates after scoped safe work has completed. This
-	// preserves workqueue error handling without blocking unrelated replicas.
-	var revisionErrors []error
-	for _, snapshot := range c.revisionHistory(ctx, ms).snapshots {
-		if snapshot.err != nil {
-			revisionErrors = append(revisionErrors, snapshot.err)
-		}
-	}
-	if len(revisionErrors) > 0 {
-		revisionErrors = append(revisionErrors, c.scaleDownOnRevisionError(ctx, ms))
-	}
-	return errors.Join(revisionErrors...)
+	// Unknown history never authorizes a rollout. Returning the cached errors
+	// after safe reconciliation makes the workqueue retry without blocking an
+	// explicit scale-down that already completed above.
+	return errors.Join(roleSyncErr, history.errors())
 }
 
 func (c *ModelServingController) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
 	defer c.workqueue.ShutDown()
-	if ctx.Err() != nil {
-		return
-	}
-	c.recoveryCtx = ctx
+	defer c.readinessGateQueue.ShutDown()
 
 	// start informers
 	go c.podsInformer.RunWithContext(ctx)
 	go c.servicesInformer.RunWithContext(ctx)
-	go c.configMapsInformer.RunWithContext(ctx)
 	go c.modelServingsInformer.RunWithContext(ctx)
 
 	if err := c.podGroupManager.Run(ctx); err != nil {
 		klog.Errorf("failed to start PodGroup informer: %v", err)
-		return
 	}
 
 	if !cache.WaitForCacheSync(ctx.Done(),
 		c.podsInformer.HasSynced,
 		c.servicesInformer.HasSynced,
-		c.configMapsInformer.HasSynced,
 		c.modelServingsInformer.HasSynced,
-	) || ctx.Err() != nil {
+	) {
+		klog.Error("failed to wait for caches to sync")
 		return
 	}
 
 	// sync pods first
 	c.syncAll()
-	if ctx.Err() != nil {
-		return
-	}
 	klog.Info("initial sync has been done")
 
 	klog.Info("start modelServing controller")
 	for i := 0; i < workers; i++ {
 		go c.worker(ctx)
+		go c.readinessGateWorker(ctx)
 	}
 	<-ctx.Done()
 	klog.Info("shut down modelServing controller")
@@ -814,7 +865,7 @@ func (c *ModelServingController) syncAll() {
 	}
 
 	for _, pod := range pods {
-		c.syncPodObservation(pod)
+		c.addPod(pod)
 	}
 
 	modelServings, err := c.modelServingLister.List(labels.Everything())
@@ -840,34 +891,8 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
 		return fmt.Errorf("cannot get servingGroup of modelServing: %s from map: %v", ms.GetName(), err)
 	}
-	servingGroupList, err = c.pruneDeletedServingGroups(ctx, ms, servingGroupList)
-	if err != nil {
-		return err
-	}
 	replicas := modelServingReplicas(ms)
-	if err := c.adoptSurgeReplicas(ctx, ms, surgeServingGroup, "", "", replicas); err != nil {
-		return err
-	}
-	temporary, err := c.servingGroupSurgeNames(ctx, ms)
-	if err != nil {
-		return err
-	}
-	formal := make([]datastore.ServingGroup, 0, len(servingGroupList))
-	for _, group := range servingGroupList {
-		if !temporary.Has(group.Name) {
-			formal = append(formal, group)
-		}
-	}
-	// Explicit scale-to-zero removes temporary capacity too, even below partition.
-	if replicas == 0 {
-		formal = servingGroupList
-	}
-	if len(formal) > replicas {
-		c.enqueueModelServingAfter(ms, enqueueAfter)
-		return c.scaleDownServingGroups(ctx, ms, formal, replicas)
-	}
 	expectedCount := replicas
-	surgeCleanup := false
 	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
 	if isServingGroupRollingUpdate {
 		maxSurge, err := utils.GetMaxSurge(ms)
@@ -878,25 +903,31 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 		if partitionErr != nil {
 			return fmt.Errorf("failed to calculate partition: %v", partitionErr)
 		}
-		hasOutdated := c.hasUpdateableOutdatedServingGroup(ctx, ms, servingGroupList, newRevision, partition)
-		if hasOutdated {
-			expectedCount += maxSurge
+		if err := c.adoptServingGroupSurge(ctx, ms, servingGroupList); err != nil {
+			return fmt.Errorf("failed to adopt surge ServingGroups: %v", err)
 		}
-		if !hasOutdated || len(servingGroupList) > expectedCount {
-			surgeCleanup, err = c.finishServingGroupSurge(ctx, ms, servingGroupList, newRevision, maxSurge, partition)
-			if err != nil {
-				return err
+		surge, err := c.surgeServingGroups(ms, servingGroupList)
+		if err != nil {
+			return fmt.Errorf("failed to list surge ServingGroups: %v", err)
+		}
+		if maxSurge > 0 || surge.Len() > 0 {
+			if c.hasUpdateableOutdatedServingGroup(ctx, ms, servingGroupList, newRevision, partition) {
+				if !c.updatesInPlace(ms) {
+					expectedCount += maxSurge
+				}
+			} else {
+				expectedCount = expectedWithSurge(replicas, maxSurge, len(servingGroupList), surge.Len())
 			}
 		}
 	}
 
 	curReplicas := len(servingGroupList)
-	if !surgeCleanup && curReplicas < expectedCount {
+	if curReplicas < expectedCount {
 		klog.V(2).Infof("manageServingGroupReplicas: scaling up modelServing=%s (%d -> %d)", utils.GetNamespaceName(ms), curReplicas, expectedCount)
 		if err := c.scaleUpServingGroups(ctx, ms, servingGroupList, expectedCount, newRevision); err != nil {
 			return fmt.Errorf("failed to scale up ServingGroups: %v", err)
 		}
-	} else if !surgeCleanup && curReplicas > expectedCount {
+	} else if curReplicas > expectedCount {
 		klog.V(2).Infof("manageServingGroupReplicas: scaling down modelServing=%s (%d -> %d)", utils.GetNamespaceName(ms), curReplicas, expectedCount)
 		if err := c.scaleDownServingGroups(ctx, ms, servingGroupList, expectedCount); err != nil {
 			return fmt.Errorf("failed to scale down ServingGroups: %v", err)
@@ -912,10 +943,17 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 	}
 	for _, servingGroup := range servingGroupList {
 		if servingGroup.Status != datastore.ServingGroupDeleting {
-			if err := c.createOrUpdatePodGroupByServingGroup(ctx, ms, servingGroup.Name); err != nil {
-				if isRevisionResolutionError(err) {
+			workload := ms
+			if c.podGroupManager.HasPodGroupCRD() && roleCoordination(ms) == nil {
+				workload, err = c.workloadForPodGroup(ctx, ms, servingGroup)
+				if err != nil {
+					// Do not overwrite the applied gang requirements with a target
+					// layout when history is unavailable. Reconcile returns this
+					// cached error after processing independent safe actions.
 					continue
 				}
+			}
+			if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, servingGroup.Name); err != nil {
 				return fmt.Errorf("failed to update PodGroup for ServingGroup %s: %v", servingGroup.Name, err)
 			}
 		}
@@ -923,30 +961,10 @@ func (c *ModelServingController) syncServingGroupReplicas(ctx context.Context, m
 	return nil
 }
 
-func (c *ModelServingController) pruneDeletedServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup) ([]datastore.ServingGroup, error) {
-	if len(servingGroupList) == 0 {
-		return servingGroupList, nil
-	}
-	kept := make([]datastore.ServingGroup, 0, len(servingGroupList))
-	for _, servingGroup := range servingGroupList {
-		if servingGroup.Status != datastore.ServingGroupDeleting || !c.isServingGroupDeleted(ms, servingGroup.Name) {
-			kept = append(kept, servingGroup)
-			continue
-		}
-		if err := c.runServingGroupDeletePlugins(ctx, ms, servingGroup.Name); err != nil {
-			return nil, fmt.Errorf("complete plugin cleanup for deleted ServingGroup %s: %w", servingGroup.Name, err)
-		}
-		klog.V(2).Infof("ServingGroup %s has been deleted, removing it from store before replica accounting", servingGroup.Name)
-		c.clearDeletionPlan(ms, deleteGroupScope, servingGroup.Name, "", "")
-		c.forgetKnownMemberScope(ms, servingGroup.Name, "", "")
-		c.store.DeleteServingGroup(utils.GetNamespaceName(ms), servingGroup.Name)
-	}
-	return kept, nil
-}
-
 // hasUpdateableOutdatedServingGroup derives the temporary capacity requirement
-// from observed ServingGroups. The partition protects ordinal values, not
-// positions in the datastore's sorted slice.
+// from observed ServingGroups. Ordinals identify ServingGroups but do not
+// determine whether a group is surge capacity: binpack scale-down can leave
+// sparse or high ordinals in the normal replica set.
 func (c *ModelServingController) hasUpdateableOutdatedServingGroup(
 	ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
@@ -955,315 +973,324 @@ func (c *ModelServingController) hasUpdateableOutdatedServingGroup(
 	partition int,
 ) bool {
 	for _, group := range groups {
-		_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-		if ordinal >= partition && c.compareServingGroupTemplate(ctx, ms, group, revision) == templateDifferent {
+		if !partitionProtected(group.Name, partition) && c.compareServingGroupTemplate(ctx, ms, group, revision) == templateDifferent {
 			return true
 		}
 	}
 	return false
 }
 
+// scaleDownOnRevisionError performs only replica-count decreases. It never
+// creates Pods or treats a hash mismatch as permission to replace a template.
+// This keeps the safe part of reconciliation available while an immutable
+// ControllerRevision is temporarily missing, invalid, or conflicting.
+func (c *ModelServingController) scaleDownOnRevisionError(ctx context.Context, ms *workloadv1alpha1.ModelServing) error {
+	groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if errors.Is(err, datastore.ErrServingGroupNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+	expectedGroups := modelServingReplicas(ms)
+	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
+	if expectedGroups > 0 && isServingGroupRollingUpdate && !c.updatesInPlace(ms) {
+		// An unresolved target cannot prove that rollout surge is obsolete.
+		// Retain its configured allowance until history is readable again, while
+		// still removing capacity above that bound and allowing scale-to-zero.
+		maxSurge, err := utils.GetMaxSurge(ms)
+		if err == nil && maxSurge < 0 {
+			err = fmt.Errorf("maxSurge must not be negative")
+		}
+		if err != nil {
+			errs = append(errs, err)
+			expectedGroups = len(groups)
+		} else {
+			expectedGroups += maxSurge
+		}
+	}
+	if len(groups) > expectedGroups {
+		if err := c.scaleDownServingGroups(ctx, ms, groups, expectedGroups); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	// An excess coordinated Role may be healthy surge capacity, not an
+	// explicit replica decrease. Without a resolved target, do not bypass the
+	// coordinator's retirement and availability checks. Whole-group shrink
+	// above remains independent of the discarded groups' revision history.
+	if roleCoordination(ms) != nil {
+		return errors.Join(errs...)
+	}
+	partition, _, partitionErr := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
+	if partitionErr != nil {
+		errs = append(errs, partitionErr)
+		partition = 0
+	}
+	for _, group := range groups {
+		status := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), group.Name)
+		if status == datastore.ServingGroupDeleting || status == datastore.ServingGroupNotFound {
+			continue
+		}
+
+		rolesToScale := ms.Spec.Template.Roles
+		if partitionProtected(group.Name, partition) {
+			historical, historyErr := c.revisionHistory(ctx, ms).roles(ctx, group.Revision)
+			if historyErr != nil {
+				errs = append(errs, fmt.Errorf("resolve protected ServingGroup %s: %w", group.Name, historyErr))
+				continue
+			}
+			rolesToScale = historical
+		}
+		for _, role := range rolesToScale {
+			instances, err := c.store.GetRoleList(utils.GetNamespaceName(ms), group.Name, role.Name)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			expected := roleReplicas(role)
+			if expected > 0 && !isServingGroupRollingUpdate && !c.roleUpdatesInPlace(ms, role.Name) {
+				maxSurge, err := utils.GetMaxSurgeForRole(role)
+				if err == nil && maxSurge < 0 {
+					err = fmt.Errorf("maxSurge for Role %s must not be negative", role.Name)
+				}
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				expected += maxSurge
+			}
+			if len(instances) > expected {
+				if err := c.scaleDownRoles(ctx, ms, group.Name, role, instances, expected); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // scaleUpServingGroups fills missing ordinals in [0, expectedCount).
 // Missing ordinals below partition use CurrentRevision; the rest use newRevision.
 func (c *ModelServingController) scaleUpServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup, expectedCount int, newRevision string) error {
-	if allRolesZero(ms) {
-		return nil
+	partition, _, err := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
+	if err != nil {
+		return err
 	}
-	partition, _, _ := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
-	klog.V(4).Infof("scaleUpServingGroups: start for modelServing=%s, existingGroups=%d, expectedCount=%d, partition=%d, newRevision=%s",
-		utils.GetNamespaceName(ms), len(servingGroupList), expectedCount, partition, newRevision)
-
 	existingOrdinals := make([]int, 0, len(servingGroupList))
 	for _, group := range servingGroupList {
 		_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-		if ordinal < 0 {
-			klog.Warningf("scaleUpServingGroups: cannot parse ordinal from ServingGroup %s", group.Name)
-			continue
+		if ordinal >= 0 {
+			existingOrdinals = append(existingOrdinals, ordinal)
 		}
-		existingOrdinals = append(existingOrdinals, ordinal)
 	}
-
-	toCreate := max(0, expectedCount-len(servingGroupList))
-	temporary, err := c.servingGroupSurgeNames(ctx, ms)
-	if err != nil {
-		return err
-	}
-	replicas := modelServingReplicas(ms)
-	retained := 0
-	for _, group := range servingGroupList {
-		_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-		if temporary.Has(group.Name) || (ordinal >= replicas && ordinal >= partition &&
-			c.compareServingGroupTemplate(ctx, ms, group, newRevision) == templateDifferent) {
-			continue
-		}
-		retained++
-	}
-	stableSlots := max(0, replicas-retained)
-	klog.V(4).Infof("scaleUpServingGroups: modelServing=%s, existingOrdinals=%v, groupsToCreate=%d",
-		utils.GetNamespaceName(ms), existingOrdinals, toCreate)
-
-	// Helper function to create a ServingGroup
-	createServingGroup := func(ordinal int, revision string, roles []workloadv1alpha1.Role) error {
-		groupName := utils.GenerateServingGroupName(ms.Name, ordinal)
-		if err := c.checkGroupCreationSlot(ms, groupName); err != nil {
-			return err
-		}
-		klog.V(4).Infof("scaleUpServingGroups: creating/updating PodGroup for ServingGroup=%s", groupName)
-		// Ensure a PodGroup exists for the new ServingGroup when gang scheduling is enabled.
-		podGroupRoles, err := c.podGroupRolesForNewGroup(ctx, ms, roles, revision)
-		if err != nil {
-			return err
-		}
-		if err := c.createOrUpdatePodGroupByServingGroupWithRoles(ctx, ms, groupName, podGroupRoles); err != nil {
-			return err
-		}
-		klog.V(4).Infof("Creating ServingGroup %s at ordinal %d with revision %s", groupName, ordinal, revision)
-		// Create pods for ServingGroup using the provided roles template
-		if err := c.CreatePodsForServingGroup(ctx, ms, ordinal, revision, roles); err != nil {
-			return fmt.Errorf("create Serving group failed: %v", err)
-		}
-		// Insert new ServingGroup to global storage
-		c.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, revision)
-		// A complete empty group has no Pod Ready event. Publish its Ready
-		// state even when no Pod event can report it.
-		if servingGroupRollout(ms) {
-			ready, err := c.checkServingGroupReady(ms, groupName)
-			if err != nil {
-				return err
-			}
-			if ready {
-				if err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupRunning); err != nil {
-					return err
-				}
-			}
-		}
-		klog.V(4).Infof("scaleUpServingGroups: ServingGroup=%s added to store (ordinal=%d, revision=%s)", groupName, ordinal, revision)
-		return nil
-	}
-
-	// Persist the template snapshot before creating a ServingGroup that references
-	// newRevision. ModelServing.Spec.Template is mutable, while ControllerRevision
-	// lets a future partition-protected recovery resolve this revision's template.
-	// Create it lazily because restoring only ordinals below partition uses the
-	// existing CurrentRevision and does not need a new snapshot.
-	newRevisionCreated := false
 	var scaleUpErr error
-	forEachRolloutOrdinal(replicas, stableSlots, existingOrdinals, toCreate, func(ordinal int) bool {
-		if partition > 0 && ordinal < partition {
-			// Use CurrentRevision for partition-protected ordinals
-			revisionToUse := newRevision
-			if ms.Status.CurrentRevision != "" {
-				revisionToUse = ms.Status.CurrentRevision
-			}
-			klog.V(4).Infof("scaleUpServingGroups: ordinal %d missing (partition-protected), revisionToUse=%s, currentRevision=%s",
-				ordinal, revisionToUse, ms.Status.CurrentRevision)
-
-			// For ordinal < partition, we should use the old template from the revision
-			// Two cases:
-			// 1. First startup: use ms.Spec.Template.Roles (which corresponds to CurrentRevision)
-			// 2. During recovery: use template from ControllerRevision retrieved by revision
-			var rolesToUse []workloadv1alpha1.Role
-			cr, err := utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revisionToUse)
-			if err != nil {
-				scaleUpErr = fmt.Errorf("failed to get ControllerRevision %s for protected ordinal %d: %w", revisionToUse, ordinal, err)
-				return false
-			}
-			if cr != nil {
-				// Case 2: Recovery scenario - use template from ControllerRevision
-				if roles, err := utils.GetRolesFromControllerRevision(cr); err != nil {
-					scaleUpErr = fmt.Errorf("failed to get roles from ControllerRevision %s for protected ordinal %d: %w", revisionToUse, ordinal, err)
-					return false
-				} else {
-					rolesToUse = roles
-					klog.V(4).Infof("Recovering ServingGroup at ordinal %d with revision %s using template from ControllerRevision (partition=%d)", ordinal, revisionToUse, partition)
-				}
-			} else if revisionToUse == newRevision {
-				// First startup: persist the current template before creating even a
-				// protected ordinal so later recovery never depends on mutable spec.
-				if _, err := utils.CreateControllerRevision(ctx, c.kubeClientSet, ms, revisionToUse, ms.Spec.Template.Roles); err != nil {
-					scaleUpErr = fmt.Errorf("failed to create ControllerRevision %s for protected ordinal %d: %w", revisionToUse, ordinal, err)
-					return false
-				}
-				rolesToUse = ms.Spec.Template.Roles
-			} else {
-				scaleUpErr = fmt.Errorf("ControllerRevision %s for protected ordinal %d was not found", revisionToUse, ordinal)
-				return false
-			}
-
-			if err := createServingGroup(ordinal, revisionToUse, rolesToUse); err != nil {
-				scaleUpErr = err
-				return false
-			}
+	forEachMissingOrdinal(expectedCount, existingOrdinals, max(0, expectedCount-len(servingGroupList)), func(ordinal int) bool {
+		revision := newRevision
+		if ordinal < partition && ms.Status.CurrentRevision != "" {
+			revision = ms.Status.CurrentRevision
+		}
+		// Persistence happens before reconciliation. Both desired and protected
+		// workloads must resolve their immutable snapshot before creating Pods.
+		workload, err := c.revisionHistory(ctx, ms).workload(ctx, revision)
+		if err != nil {
+			scaleUpErr = fmt.Errorf("resolve revision %s for ServingGroup ordinal %d: %w", revision, ordinal, err)
+			return false
+		}
+		groupName := utils.GenerateServingGroupName(ms.Name, ordinal)
+		if !bootstrap.AdmitterFrom(ctx).AdmitGroup(workload) {
+			klog.V(4).Infof("scaleUpServingGroups: deferring ServingGroup %s until a p2p source is ready", groupName)
 			return true
 		}
-
-		if !newRevisionCreated {
-			// All ServingGroups created with newRevision share this snapshot, so create
-			// it only once during this reconciliation.
-			klog.V(4).Infof("scaleUpServingGroups: creating ControllerRevision for newRevision=%s, modelServing=%s", newRevision, utils.GetNamespaceName(ms))
-			if _, err := utils.CreateControllerRevision(ctx, c.kubeClientSet, ms, newRevision, ms.Spec.Template.Roles); err != nil {
-				scaleUpErr = fmt.Errorf("failed to create ControllerRevision for new revision %s: %w", newRevision, err)
-				return false
-			}
-			newRevisionCreated = true
-		}
-		klog.V(4).Infof("scaleUpServingGroups: creating new ServingGroup at ordinal=%d with newRevision=%s for modelServing=%s", ordinal, newRevision, utils.GetNamespaceName(ms))
-		if err := createServingGroup(ordinal, newRevision, ms.Spec.Template.Roles); err != nil {
+		if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, groupName); err != nil {
 			scaleUpErr = err
 			return false
 		}
+		createCtx := ctx
+		if servingGroupRollout(ms) && ordinal >= modelServingReplicas(ms) {
+			createCtx = withSurgeScope(ctx, surgeServingGroup)
+		}
+		if err := c.CreatePodsForServingGroup(createCtx, workload, ordinal, revision, workload.Spec.Template.Roles); err != nil {
+			scaleUpErr = err
+			return false
+		}
+		c.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, revision)
 		return true
 	})
-	if scaleUpErr != nil {
-		return scaleUpErr
-	}
-
-	klog.V(4).Infof("scaleUpServingGroups: done for modelServing=%s", utils.GetNamespaceName(ms))
-	return nil
+	return scaleUpErr
 }
 
-// syncRoleReplicas coordinates role replicas within each active ServingGroup,
-// using recorded templates for protected groups and recorded Role configuration
-// for outdated groups waiting for replacement. Other groups use the current spec.
-//
-// Main processing steps:
-// 1. Iterate over all existing ServingGroups and skip those already marked as "Deleting".
-// 2. Identify if the current ServingGroup falls under the rollout Partition protection.
-// 3. Load the recorded revision for protected or outdated ServingGroups.
-// 4. Update memory caches and use `manageRoleReplicas` to add/remove out-of-sync Pods and Services for each role.
-func (c *ModelServingController) syncRoleReplicas(
-	ctx context.Context,
-	ms *workloadv1alpha1.ModelServing,
-	newRevision string,
-	rolloutPolicy *roleRolloutPolicy,
-) error {
+// syncRoleReplicas applies current Role counts while preserving the applied
+// template of each existing ServingGroup. A missing Role in SG mode is a local
+// repair, even outside partition; Role mode resolves each instance separately.
+func (c *ModelServingController) syncRoleReplicas(ctx context.Context, ms *workloadv1alpha1.ModelServing, newRevision string, rolloutPolicy *roleRolloutPolicy) error {
+	ctx = c.withRevisionHistory(ctx, ms)
 	chain, err := c.buildPluginChain(ms)
 	if err != nil {
-		return fmt.Errorf("build plugin chain: %w", err)
-	}
-	servingGroupList, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
-	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
-		return fmt.Errorf("cannot get ServingGroup of modelServing: %s from map: %v", ms.GetName(), err)
-	}
-	partition, _, _ := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
-	isServingGroupRollingUpdate := ms.Spec.RolloutStrategy == nil ||
-		ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate
-	var revisionErrors []error
-	for _, servingGroup := range servingGroupList {
-		if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroup.Name) == datastore.ServingGroupDeleting {
-			// Deleting ServingGroup will be recreated after the deletion is complete, so there is no need to scale the roles
-			continue
-		}
-		_, servingGroupOrdinal := utils.GetParentNameAndOrdinal(servingGroup.Name)
-		if servingGroupOrdinal < 0 {
-			return fmt.Errorf("cannot parse ordinal from ServingGroup %s", servingGroup.Name)
-		}
-		isPartitionProtected := partition > 0 && servingGroupOrdinal < partition
-
-		useRecordedRevision := isPartitionProtected ||
-			(isServingGroupRollingUpdate && c.compareServingGroupTemplate(ctx, ms, servingGroup, newRevision) != templateEquivalent)
-
-		rolesToManage := ms.Spec.Template.Roles
-		revisionToUse := newRevision
-		if useRecordedRevision {
-			if servingGroup.Revision != "" {
-				revisionToUse = c.revisionForServingGroup(ctx, ms, servingGroup)
-			} else if ms.Status.CurrentRevision != "" {
-				revisionToUse = ms.Status.CurrentRevision
-			}
-
-			if revisionToUse != "" {
-				oldRoles, err := c.revisionHistory(ctx, ms).roles(ctx, revisionToUse)
-				if err != nil {
-					revisionErrors = append(revisionErrors, err)
-					continue
-				}
-				rolesToManage = mergeLatestRoleReplicas(oldRoles, ms.Spec.Template.Roles)
-			}
-		}
-
-		if isServingGroupRollingUpdate {
-			if err := c.createOrUpdatePodGroupByServingGroupWithRoles(ctx, ms, servingGroup.Name, rolesToManage); err != nil {
-				return err
-			}
-		}
-		for _, targetRole := range rolesToManage {
-			if err := c.manageRoleReplicasPerGroup(
-				ctx, ms, servingGroup.Name, targetRole, servingGroupOrdinal, revisionToUse, chain,
-				rolloutPolicy.allowTargetStart(servingGroup.Name, targetRole.Name),
-			); err != nil {
-				if isRevisionResolutionError(err) {
-					revisionErrors = append(revisionErrors, err)
-					continue
-				}
-				return err
-			}
-		}
-	}
-	return errors.Join(revisionErrors...)
-}
-
-// mergeLatestRoleReplicas keeps rollout-controlled fields from the historical
-// template while applying the latest independently scalable replica count.
-// Inputs are never mutated.
-func mergeLatestRoleReplicas(historicalRoles, latestRoles []workloadv1alpha1.Role) []workloadv1alpha1.Role {
-	latestReplicas := make(map[string]*int32, len(latestRoles))
-	for i := range latestRoles {
-		if latestRoles[i].Replicas == nil {
-			latestReplicas[latestRoles[i].Name] = nil
-			continue
-		}
-		replicas := *latestRoles[i].Replicas
-		latestReplicas[latestRoles[i].Name] = &replicas
-	}
-
-	merged := make([]workloadv1alpha1.Role, 0, len(historicalRoles))
-	for i := range historicalRoles {
-		role := historicalRoles[i].DeepCopy()
-		if replicas, ok := latestReplicas[role.Name]; ok {
-			if replicas == nil {
-				role.Replicas = nil
-			} else {
-				value := *replicas
-				role.Replicas = &value
-			}
-		}
-		merged = append(merged, *role)
-	}
-	return merged
-}
-
-// scaleDownRoles selects explicit scale-down independently of partition:
-// unavailable first, then deletion cost, then descending ordinal.
-func (c *ModelServingController) scaleDownRoles(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string, targetRole workloadv1alpha1.Role, roleList []datastore.Role, expectedCount int) error {
-	scores := make([]RoleWithScore, 0, len(roleList))
-	for _, role := range roleList {
-		if role.Status == datastore.RoleDeleting || c.rolloutDeletionPending(ms, groupName, targetRole.Name, role.Name) {
-			continue
-		}
-		scores = append(scores, c.calculateRoleScore(ms, groupName, targetRole.Name, role.Name))
-	}
-	total := max(0, len(scores)-expectedCount)
-	if total == 0 {
-		return nil
-	}
-	slices.SortFunc(scores, func(a, b RoleWithScore) int {
-		if a.Priority != b.Priority {
-			return cmp.Compare(a.Priority, b.Priority)
-		}
-		if a.DeletionCost != b.DeletionCost {
-			return cmp.Compare(a.DeletionCost, b.DeletionCost)
-		}
-		return cmp.Compare(b.Index, a.Index)
-	})
-	if err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupScaling); err != nil {
 		return err
 	}
-	for _, target := range scores[:total] {
+	groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
+		return err
+	}
+	var errs []error
+	for _, group := range groups {
+		if group.Status == datastore.ServingGroupDeleting {
+			continue
+		}
+		_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
+		roles, revision := ms.Spec.Template.Roles, newRevision
+		if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type != workloadv1alpha1.RoleRollingUpdate {
+			revision = group.Revision
+			roles, err = c.revisionHistory(ctx, ms).roles(ctx, revision)
+			if err != nil {
+				errs = append(errs, err)
+				// The cached history error is returned after safe reconciliation.
+				// This unit cannot prove readiness or authorize its own rollout,
+				// but must not block independent units with sufficient budget.
+				if group.Status == datastore.ServingGroupRunning {
+					errs = append(errs, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), group.Name, datastore.ServingGroupCreating))
+				}
+				// Keep the existing safe nested count-decrease path. Role surge is
+				// inactive in SG mode; do not reclaim whole-group surge on this error.
+				partition, _, partitionErr := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
+				if partitionErr == nil && ordinal >= partition {
+					for _, role := range ms.Spec.Template.Roles {
+						instances, listErr := c.store.GetRoleList(utils.GetNamespaceName(ms), group.Name, role.Name)
+						if listErr == nil && len(instances) > roleReplicas(role) {
+							if err := c.scaleDownRoles(ctx, ms, group.Name, role, instances, roleReplicas(role)); err != nil {
+								errs = append(errs, err)
+							}
+						}
+					}
+				}
+				continue
+			}
+			present, presenceErr := c.unitHasPods(ctx, ms, group.Name, "")
+			if presenceErr != nil {
+				errs = append(errs, presenceErr)
+				continue
+			}
+			if !present {
+				partition, _, partitionErr := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
+				if partitionErr != nil {
+					errs = append(errs, partitionErr)
+					continue
+				}
+				recreatedRevision := newRevision
+				if ordinal < partition {
+					recreatedRevision = ms.Status.CurrentRevision
+				}
+				if recreatedRevision != revision {
+					workload, historyErr := c.revisionHistory(ctx, ms).workload(ctx, recreatedRevision)
+					if historyErr != nil {
+						errs = append(errs, historyErr)
+						continue
+					}
+					if !bootstrap.AdmitterFrom(ctx).AdmitGroup(workload) {
+						klog.V(4).Infof("syncRoleReplicas: deferring ServingGroup %s until a p2p source is ready", group.Name)
+						continue
+					}
+					// The whole unit may select a different worker layout. Align
+					// its gang requirements before creating the replacement Pods.
+					if err := c.createOrUpdatePodGroupByServingGroup(ctx, workload, group.Name); err != nil {
+						errs = append(errs, err)
+						continue
+					}
+					// No live member (including terminating Pods) remains. Reset
+					// only the in-memory observation before creating the whole unit;
+					// partial CREATE success is then associated with its new history.
+					c.store.DeleteServingGroup(utils.GetNamespaceName(ms), group.Name)
+					c.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, recreatedRevision)
+					errs = append(errs, c.CreatePodsForServingGroup(ctx, workload, ordinal, recreatedRevision, workload.Spec.Template.Roles))
+					continue
+				}
+			}
+		}
+		for _, role := range roles {
+			if err := c.manageRoleReplicasPerGroup(ctx, ms, group.Name, role, ordinal, revision, rolloutPolicy.allowTargetStart(group.Name, role.Name), chain); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		ready, readinessErr := c.checkServingGroupReadyWithContext(ctx, ms, group.Name)
+		if readinessErr != nil {
+			errs = append(errs, readinessErr)
+			continue
+		}
+		status := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), group.Name)
+		if status != datastore.ServingGroupDeleting {
+			if ready {
+				errs = append(errs, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), group.Name, datastore.ServingGroupRunning))
+			} else if status == datastore.ServingGroupRunning {
+				errs = append(errs, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), group.Name, datastore.ServingGroupCreating))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// scaleDownRoles handles Role scaling down with two-level priority-based selection:
+// 1. Primary: Not-ready roles (Creating, NotFound) are deleted first
+// 2. Secondary: Among roles with same status, lower deletion cost = delete first
+// Partition protects templates, not explicit replica-count decreases.
+func (c *ModelServingController) scaleDownRoles(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string, targetRole workloadv1alpha1.Role, roleList []datastore.Role, expectedCount int) error {
+	// Calculate priority information for all Roles
+	allScores := make([]RoleWithScore, 0, len(roleList))
+	for _, role := range roleList {
+		if role.Status == datastore.RoleDeleting {
+			// Skip roles that are already being deleted
+			continue
+		}
+		scoreInfo := c.calculateRoleScore(ms, groupName, targetRole.Name, role.Name)
+		allScores = append(allScores, scoreInfo)
+	}
+
+	if len(allScores) <= expectedCount {
+		klog.V(4).Infof("No need to scale down role %s in ServingGroup %s: current count=%d, expected count=%d", targetRole.Name, groupName, len(allScores), expectedCount)
+		return nil
+	}
+
+	// Sort by priority tuple: (priority, deletionCost, index).
+	// Lower priority value = higher deletion priority (delete first)
+	// Lower deletion cost = higher deletion priority
+	// Higher index = higher deletion priority (backward compatibility)
+	sortRoles := func(a, b RoleWithScore) int {
+		// Primary: Sort by priority (not-ready first)
+		if a.Priority != b.Priority {
+			return cmp.Compare(a.Priority, b.Priority) // Ascending: lower priority (not-ready) first
+		}
+
+		// Secondary: Among roles with same priority, lower deletion cost comes first
+		if a.DeletionCost != b.DeletionCost {
+			return cmp.Compare(a.DeletionCost, b.DeletionCost) // Ascending: lower cost first
+		}
+
+		// Tertiary: Higher index comes first (backward compatibility)
+		return cmp.Compare(b.Index, a.Index) // Descending: higher indices first
+	}
+
+	slices.SortFunc(allScores, sortRoles)
+
+	totalToDelete := max(0, len(allScores)-expectedCount)
+
+	// Role needs to scale down, and the ServingGroup status needs to be set to Scaling
+	err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupScaling)
+	klog.V(4).Infof("Setting ServingGroup %s/%s status to Scaling for role %s scaling down", ms.Namespace+"/"+ms.Name, groupName, targetRole.Name)
+	if err != nil {
+		klog.Errorf("failed to set ServingGroup %s/%s status: %v", ms.Namespace+"/"+ms.Name, groupName, err)
+		return err
+	}
+
+	for i := 0; i < totalToDelete; i++ {
+		target := allScores[i]
+		klog.V(2).Infof("Scaling down role %s (priority: %d, deletion cost: %d, index: %d)",
+			target.Name, target.Priority, target.DeletionCost, target.Index)
 		if err := c.DeleteRole(ctx, ms, groupName, targetRole.Name, target.Name); err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
@@ -1295,26 +1322,34 @@ func (c *ModelServingController) scaleUpRoles(
 		}
 		existingOrdinals = append(existingOrdinals, ordinal)
 	}
-	toCreate := max(0, expectedCount-len(roleList))
-	markedPods, err := c.surgePods(ms, surgeRole, groupName, targetRole.Name)
-	if err != nil {
-		return err
-	}
-	replicas := roleReplicas(targetRole)
-	temporary := markedSurgeNames(markedPods, surgeRole, replicas)
-	retained := 0
-	for _, instance := range roleList {
-		_, ordinal := utils.GetParentNameAndOrdinal(instance.Name)
-		if temporary.Has(instance.Name) || (ordinal >= replicas && ordinal >= partition &&
-			c.compareRoleTemplate(ctx, ms, datastore.ServingGroup{Name: groupName, Revision: instance.Revision}, targetRole.Name, instance) == templateDifferent) {
-			continue
+	stableSlots := 0
+	if roleCoordination(ms) != nil {
+		physical, err := c.getPodsByIndex(GroupNameKey, ms.Namespace+"/"+groupName)
+		if err != nil {
+			c.enqueueModelServingAfter(ms, enqueueAfter)
+			return err
 		}
-		retained++
+		occupied := sets.New(existingOrdinals...)
+		for _, pod := range physical {
+			if utils.IsOwnedByModelServingWithUID(pod, ms.UID) && utils.GetRoleName(pod) == targetRole.Name {
+				_, ordinal := utils.GetParentNameAndOrdinal(utils.GetRoleID(pod))
+				if ordinal >= 0 {
+					occupied.Insert(ordinal)
+				}
+			}
+		}
+		existingOrdinals = sets.List(occupied)
+		marked, err := c.surgePodsInRound(ctx, ms, surgeRole, groupName, targetRole.Name)
+		if err != nil {
+			c.enqueueModelServingAfter(ms, enqueueAfter)
+			return err
+		}
+		stableSlots = max(0, roleReplicas(targetRole)-(len(roleList)-markedSurgeNames(marked, surgeRole, roleReplicas(targetRole)).Len()))
 	}
-	stableSlots := max(0, replicas-retained)
+	toCreate := max(0, expectedCount-len(existingOrdinals))
 
 	// Role needs to scale up, and the ServingGroup status needs to be set to Scaling
-	err = c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupScaling)
+	err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupScaling)
 	klog.V(4).Infof("Setting ServingGroup %s/%s status to Scaling for role %s scaling up", ms.Namespace+"/"+ms.Name, groupName, targetRole.Name)
 	if err != nil {
 		klog.Errorf("failed to set ServingGroup %s/%s status: %v", ms.Namespace+"/"+ms.Name, groupName, err)
@@ -1322,21 +1357,40 @@ func (c *ModelServingController) scaleUpRoles(
 	}
 
 	// Helper function to create a Role
-	createRole := func(ordinal int, revision string, roleToApply workloadv1alpha1.Role, roleTemplateHash string) error {
-		// Create pods for role
-		surgeScope := ""
-		if ordinal >= roleReplicas(targetRole) && expectedCount > roleReplicas(targetRole) {
-			surgeScope = surgeRole
-		}
-		err := c.CreatePodsByRole(ctx, *roleToApply.DeepCopy(), ms, ordinal, servingGroupOrdinal, revision, roleTemplateHash, surgeScope)
+	createRole := func(ordinal int, revision string) error {
+		workload, err := c.revisionHistory(ctx, ms).workload(ctx, revision)
 		if err != nil {
-			return fmt.Errorf("create role %s for ServingGroup %s: %w", utils.GenerateRoleID(targetRole.Name, ordinal), groupName, err)
+			return err
+		}
+		roleTemplateHash, err := utils.RoleRevisionHash(workload, targetRole.Name)
+		if err != nil {
+			return err
+		}
+		// Create pods for role
+		roleToApply, err := historicalRole(workload, targetRole.Name, revision)
+		if err != nil {
+			return err
+		}
+		createCtx, err := c.coordinatedCreationContext(ctx, ms, groupName, targetRole, roleToApply, ordinal, revision)
+		if err != nil {
+			return err
+		}
+		if roleCoordination(ms) != nil && ordinal >= roleReplicas(targetRole) {
+			createCtx = context.WithValue(createCtx, coordinatedSurgeKey{}, true)
+		}
+		if independentRoleRollout(ms) && ordinal >= roleReplicas(targetRole) {
+			createCtx = withSurgeScope(createCtx, surgeRole)
+		}
+		appliedHash, err := c.createPodsByRole(createCtx, *roleToApply.DeepCopy(), ms, ordinal, servingGroupOrdinal, revision, roleTemplateHash)
+		if err != nil {
+			return fmt.Errorf("create role %s for ServingGroup %s failed: %v", utils.GenerateRoleID(targetRole.Name, ordinal), groupName, err)
 		}
 		// Insert new Role to global storage
 		roleID := utils.GenerateRoleID(targetRole.Name, ordinal)
-		c.store.AddRole(utils.GetNamespaceName(ms), groupName, targetRole.Name, roleID, revision, roleTemplateHash)
-		// Reevaluate scheduling requirements when old and new worker layouts
-		// coexist, even when the new Pods cannot yet be scheduled.
+		c.store.AddRole(utils.GetNamespaceName(ms), groupName, targetRole.Name, roleID, revision, appliedHash)
+		if roleCoordination(ms) != nil {
+			c.enqueueModelServingAfter(ms, enqueueAfter)
+		}
 		c.enqueueModelServing(ms)
 		// Emit event for new role entering Creating state
 		message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now Creating", targetRole.Name, roleID, groupName)
@@ -1344,19 +1398,57 @@ func (c *ModelServingController) scaleUpRoles(
 		return nil
 	}
 
-	roleTemplateHash := utils.CalRoleTemplateHash(targetRole)
 	var scaleUpErr error
-	forEachRolloutOrdinal(replicas, stableSlots, existingOrdinals, toCreate, func(ordinal int) bool {
+	createMissing := func(ordinal int) bool {
 		if partitionConfigured && partition > 0 && ordinal < partition {
-			roleToApply, revisionToUse, err := c.roleTemplateForNewReplica(ctx, ms, targetRole, ordinal, newRevision)
-			if err != nil {
-				scaleUpErr = err
-				return false
+			if roleCoordination(ms) != nil {
+				baseline := ms.Status.CurrentRevision
+				if baseline == "" {
+					baseline = newRevision
+				}
+				old, err := c.roleSpecsFromRevisionInRound(ctx, ms, baseline)
+				if err != nil {
+					scaleUpErr = err
+					c.enqueueModelServingAfter(ms, enqueueAfter)
+					return false
+				}
+				_, ok := old[targetRole.Name]
+				if !ok {
+					scaleUpErr = fmt.Errorf("historical ControllerRevision %s has no Role %s", baseline, targetRole.Name)
+					c.enqueueModelServingAfter(ms, enqueueAfter)
+					return false
+				}
+				if err := createRole(ordinal, baseline); err != nil {
+					scaleUpErr = err
+					c.enqueueModelServingAfter(ms, enqueueAfter)
+					return false
+				}
+				return true
 			}
-			hashToUse := utils.CalRoleTemplateHash(roleToApply)
-			if err := createRole(ordinal, revisionToUse, roleToApply, hashToUse); err != nil {
-				klog.Errorf("scaleUpRoles: failed to create role %s at ordinal %d in ServingGroup %s of ModelServing %s/%s: %v", targetRole.Name, ordinal, groupName, ms.Namespace, ms.Name, err)
-				scaleUpErr = err
+			// Use CurrentRevision for partition-protected ordinals
+			revisionToUse := newRevision
+			if ms.Status.CurrentRevision != "" {
+				revisionToUse = ms.Status.CurrentRevision
+			}
+			// Observed protected replicas can still pin an older revision. Never
+			// guess by taking an arbitrary item from retained history.
+			if revisionToUse == newRevision {
+				for _, observed := range roleList {
+					if partitionProtected(observed.Name, partition) && observed.Revision != "" && observed.Revision != newRevision {
+						if revisionToUse != newRevision && revisionToUse != observed.Revision {
+							c.revisionHistory(ctx, ms).recordComparisonError(groupName+"/"+targetRole.Name,
+								fmt.Errorf("ambiguous historical revision for missing protected Role ordinal %d", ordinal))
+							return false
+						}
+						revisionToUse = observed.Revision
+					}
+				}
+			}
+			klog.V(4).Infof("scaleUpRoles: ordinal %d missing (partition-protected), revisionToUse=%s, currentRevision=%s",
+				ordinal, revisionToUse, ms.Status.CurrentRevision)
+
+			if err := createRole(ordinal, revisionToUse); err != nil {
+				scaleUpErr = fmt.Errorf("scaleUpRoles: failed to create role %s at ordinal %d in ServingGroup %s of ModelServing %s/%s: %w", targetRole.Name, ordinal, groupName, ms.Namespace, ms.Name, err)
 				return false
 			}
 			return true
@@ -1366,13 +1458,20 @@ func (c *ModelServingController) scaleUpRoles(
 			// including stable capacity added by an ordinary scale-up.
 			return false
 		}
-		if err := createRole(ordinal, newRevision, targetRole, roleTemplateHash); err != nil {
-			klog.Errorf("scaleUpRoles: failed to create role %s at ordinal %d in ServingGroup %s of ModelServing %s/%s: %v", targetRole.Name, ordinal, groupName, ms.Namespace, ms.Name, err)
-			scaleUpErr = err
+		if err := createRole(ordinal, newRevision); err != nil {
+			scaleUpErr = fmt.Errorf("scaleUpRoles: failed to create role %s at ordinal %d in ServingGroup %s of ModelServing %s/%s: %w", targetRole.Name, ordinal, groupName, ms.Namespace, ms.Name, err)
+			if roleCoordination(ms) != nil {
+				c.enqueueModelServingAfter(ms, enqueueAfter)
+			}
 			return false
 		}
 		return true
-	})
+	}
+	if roleCoordination(ms) != nil {
+		forEachCoordinatedOrdinal(roleReplicas(targetRole), stableSlots, existingOrdinals, toCreate, createMissing)
+	} else {
+		forEachMissingOrdinal(expectedCount, existingOrdinals, toCreate, createMissing)
+	}
 	return scaleUpErr
 }
 
@@ -1385,199 +1484,190 @@ func (c *ModelServingController) manageRoleReplicasPerGroup(
 	targetRole workloadv1alpha1.Role,
 	servingGroupOrdinal int,
 	newRevision string,
-	chain *plugins.Chain,
 	allowTargetStart bool,
-) error {
+	chain *plugins.Chain,
+) (syncErr error) {
+	ctx = c.withRevisionHistory(ctx, ms)
+	var historyErrors []error
+	defer func() { syncErr = errors.Join(append(historyErrors, syncErr)...) }()
 	// TODO: add podGroup update after gang scheduler finished
-	if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), groupName) == datastore.ServingGroupDeleting {
-		return nil
-	}
 	// Get all replicas of a role from storage, for example, prefill-0, prefill-1...
 	roleList, err := c.store.GetRoleList(utils.GetNamespaceName(ms), groupName, targetRole.Name)
 	if err != nil {
 		return fmt.Errorf("manageRoleReplicasPerGroup: cannot get role %s in ServingGroup %s: %w", targetRole.Name, groupName, err)
 	}
 
+	if roleCoordination(ms) != nil {
+		if err := c.adoptCoordinatedSurge(ctx, ms, groupName, targetRole); err != nil {
+			c.enqueueModelServingAfter(ms, enqueueAfter)
+			return err
+		}
+	} else if independentRoleRollout(ms) {
+		if err := c.adoptRoleSurge(ctx, ms, groupName, targetRole, roleList); err != nil {
+			return err
+		}
+	}
 	expectedCount := roleReplicas(targetRole)
 	if ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate &&
-		c.hasUpdateableOutdatedRole(ctx, ms, groupName, targetRole, roleList) {
+		!c.roleUpdatesInPlace(ms, targetRole.Name) && c.hasUpdateableOutdatedRoleInRound(ctx, ms, groupName, targetRole, roleList) {
 		maxSurge, err := utils.GetMaxSurgeForRole(targetRole)
 		if err != nil {
 			klog.Errorf("manageRoleReplicasPerGroup: failed to calculate maxSurge for role %s in ServingGroup %s: %v", targetRole.Name, groupName, err)
 		} else {
 			expectedCount += maxSurge
 		}
+	} else if independentRoleRollout(ms) {
+		surge, err := c.surgeRoles(ms, groupName, targetRole, roleList)
+		if err != nil {
+			return err
+		}
+		if surge.Len() > 0 && !c.hasUpdateableOutdatedRoleInRound(ctx, ms, groupName, targetRole, roleList) {
+			maxSurge, err := utils.GetMaxSurgeForRole(targetRole)
+			if err != nil {
+				return err
+			}
+			expectedCount = expectedWithSurge(expectedCount, maxSurge, len(roleList), surge.Len())
+		}
+	}
+	// Explicit shrink remains possible even when legacy DNS blocks Role sync.
+	// Marked temporary surge must keep the coordinator's identity and budget checks.
+	if len(roleList) > expectedCount {
+		retired := false
+		if roleCoordination(ms) != nil {
+			retired, err = c.retireCoordinatedSurge(ctx, ms, groupName, targetRole, roleList, expectedCount)
+			if err != nil {
+				return err
+			}
+		}
+		if !retired {
+			if err := c.scaleDownRoles(ctx, ms, groupName, targetRole, roleList, expectedCount); err != nil {
+				return err
+			}
+		}
+		roleList, err = c.store.GetRoleList(utils.GetNamespaceName(ms), groupName, targetRole.Name)
+		if err != nil {
+			return err
+		}
 	}
 	for _, roleObj := range roleList {
+		if roleCoordination(ms) != nil {
+			live, _, err := c.coordinatedLiveRole(ctx, ms, groupName, targetRole.Name, roleObj)
+			if err != nil {
+				return err
+			}
+			roleObj = live
+		}
 		if roleObj.Status == datastore.RoleDeleting {
-			c.reconcileDeletingRole(ctx, ms, groupName, targetRole.Name, roleObj.Name)
 			continue
 		}
 		roleIDValue := fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, groupName, targetRole.Name, roleObj.Name)
 		pods, err := c.getPodsByIndex(RoleIDKey, roleIDValue)
 		if err != nil {
-			return err
+			klog.Warningf("manageRoleReplicasPerGroup: failed to list pods for role %s/%s in ServingGroup %s: %v", targetRole.Name, roleObj.Name, groupName, err)
+			continue
 		}
-		if ms.ResourceVersion != "" {
-			// Missing cache entries are not proof of physical loss: an old
-			// DELETED frame can evict a healthy same-name replacement. Share
-			// the Ready/version snapshot before selecting recovery or refill.
-			observed, err := c.podsForRoleObservation(ctx, ms, groupName, targetRole.Name, roleObj.Name)
+		if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
+			pods, err = c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: groupName, workloadv1alpha1.RoleLabelKey: targetRole.Name, workloadv1alpha1.RoleIDKey: roleObj.Name}.AsSelector())
 			if err != nil {
 				return err
 			}
-			authoritative := slices.Clone(observed)
-			// Preserve existing orphan cleanup; it applies UID preconditions
-			// and these objects never contribute to owned member counts.
-			for _, pod := range pods {
-				if !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
-					authoritative = append(authoritative, pod)
+		}
+		roleToApply, revisionToUse, hashToUse, err := c.appliedRoleTemplate(ctx, ms, groupName, targetRole.Name, roleObj)
+		if err != nil {
+			klog.Warningf("manageRoleReplicasPerGroup: cannot resolve template for role %s/%s: %v", targetRole.Name, roleObj.Name, err)
+			c.revisionHistory(ctx, ms).recordComparisonError(groupName+"/"+roleObj.Name, err)
+			historyErrors = append(historyErrors, err)
+			if roleObj.Status == datastore.RoleRunning {
+				if statusErr := c.updateRoleStatus(ms, groupName, targetRole.Name, roleObj.Name, datastore.RoleCreating); statusErr != nil {
+					klog.Warningf("cannot invalidate readiness of Role %s/%s: %v", targetRole.Name, roleObj.Name, statusErr)
 				}
 			}
-			pods = authoritative
+			continue
 		}
-		roleToApply, revisionToUse, hashToUse, err := c.roleTemplateForInstance(ctx, ms, groupName, targetRole.Name, roleObj, pods)
+		if ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate {
+			present, presenceErr := c.unitHasPods(ctx, ms, groupName, roleObj.Name)
+			if presenceErr != nil {
+				c.revisionHistory(ctx, ms).recordComparisonError(groupName+"/"+roleObj.Name, presenceErr)
+				continue
+			}
+			if !present {
+				partition, _, partitionErr := c.getPartition(rolePartition(ms, targetRole), roleReplicas(targetRole))
+				if partitionErr != nil {
+					c.revisionHistory(ctx, ms).recordComparisonError(roleObj.Name, partitionErr)
+					continue
+				}
+				_, ordinal := utils.GetParentNameAndOrdinal(roleObj.Name)
+				recreated := roleObj
+				recreated.Revision = newRevision
+				if ordinal < partition {
+					recreated.Revision = ms.Status.CurrentRevision
+				}
+				if recreated.Revision == newRevision && !allowTargetStart {
+					continue
+				}
+				roleToApply, revisionToUse, hashToUse, err = c.appliedRoleTemplate(ctx, ms, groupName, targetRole.Name, recreated)
+				if err != nil {
+					continue
+				}
+				if revisionToUse != roleObj.Revision {
+					c.store.DeleteRole(utils.GetNamespaceName(ms), groupName, targetRole.Name, roleObj.Name)
+					c.store.AddRole(utils.GetNamespaceName(ms), groupName, targetRole.Name, roleObj.Name, revisionToUse, hashToUse)
+					// Refresh gang requirements even if the replacement stays Pending
+					// or CREATE only partially succeeds before informer observation.
+					c.enqueueModelServing(ms)
+				}
+			}
+		}
+		applicable, err := c.modelServingForRevision(ctx, ms, revisionToUse)
 		if err != nil {
-			return fmt.Errorf("resolve layout for Role %s/%s: %w", groupName, roleObj.Name, err)
+			return err
+		}
+		applicableChain, err := c.buildPluginChain(applicable)
+		if err != nil {
+			return err
+		}
+		status := datastore.RoleCreating
+		if rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, true) {
+			status = datastore.RoleRunning
+		}
+		if roleObj.Status != status {
+			if err := c.updateRoleStatus(ms, groupName, targetRole.Name, roleObj.Name, status); err != nil {
+				klog.Warningf("cannot update readiness of Role %s/%s: %v", targetRole.Name, roleObj.Name, err)
+				continue
+			}
+		}
+		if err := c.runRoleSyncPlugins(ctx, applicableChain, applicable, groupName, &roleToApply, roleObj.Name); err != nil {
+			return fmt.Errorf("sync plugins for Role %s/%s in ServingGroup %s: %w", targetRole.Name, roleObj.Name, groupName, err)
 		}
 		expectedPods := 1 + int(roleToApply.WorkerReplicas)
-		ownedPods := make([]*corev1.Pod, 0, len(pods))
-		for _, pod := range pods {
-			if !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
-				expectedName := false
-				for podIndex := 0; podIndex < expectedPods; podIndex++ {
-					if pod.Name == utils.GeneratePodName(groupName, roleObj.Name, podIndex) {
-						expectedName = true
-						break
-					}
-				}
-				if expectedName && pod.Labels[workloadv1alpha1.ModelServingNameLabelKey] == ms.Name {
-					if err := c.deleteConflictingPod(ctx, ms, pod); err != nil && !apierrors.IsNotFound(err) {
-						klog.Errorf("manageRoleReplicasPerGroup: failed to delete orphan pod %s/%s: %v", pod.Namespace, pod.Name, err)
-					}
-				}
-				klog.Warningf("manageRoleReplicasPerGroup: pod %s/%s is not owned by current ModelServing %s/%s (expected UID=%s), re-enqueuing",
-					pod.Namespace, pod.Name, ms.Namespace, ms.Name, ms.UID)
-				c.enqueueModelServingAfter(ms, 1*time.Second)
-				continue
-			}
-			ownedPods = append(ownedPods, pod)
-		}
-		podNames := make(map[string]bool, len(ownedPods))
-		for _, pod := range ownedPods {
-			podNames[pod.Name] = true
-		}
-		missing := false
-		for i := 0; i < expectedPods; i++ {
-			if !podNames[utils.GeneratePodName(groupName, roleObj.Name, i)] {
-				missing = true
-				break
-			}
-		}
-		if missing {
-			if ms.Spec.RecoveryPolicy == workloadv1alpha1.ServingGroupRecreate && roleCreationObserved(roleObj) {
-				return c.deleteServingGroup(ctx, ms, groupName)
-			}
-			if ms.Spec.RecoveryPolicy == workloadv1alpha1.RoleRecreate && roleCreationObserved(roleObj) {
-				klog.V(2).Infof("manageRoleReplicasPerGroup: initialized role %s/%s in ServingGroup %s is missing pods (%d/%d), deleting role for RoleRecreate recovery", targetRole.Name, roleObj.Name, groupName, len(ownedPods), expectedPods)
-				if groupStatus := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), groupName); groupStatus == datastore.ServingGroupRunning {
-					if err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupCreating); err != nil {
-						klog.Warningf("manageRoleReplicasPerGroup: failed to set ServingGroup %s/%s to Creating before RoleRecreate recovery: %v", ms.Namespace, groupName, err)
-					}
-				}
-				if err := c.DeleteRole(ctx, ms, groupName, targetRole.Name, roleObj.Name); err != nil {
-					klog.Errorf("manageRoleReplicasPerGroup: failed to delete incomplete role %s/%s in ServingGroup %s: %v", targetRole.Name, roleObj.Name, groupName, err)
-				}
-				continue
-			}
-			klog.V(2).Infof("manageRoleReplicasPerGroup: role %s/%s in ServingGroup %s is missing pods (%d/%d), recreating", targetRole.Name, roleObj.Name, groupName, len(ownedPods), expectedPods)
+		if !rolePodsComplete(ms, groupName, roleObj.Name, roleToApply, revisionToUse, pods, false) {
+			klog.V(2).Infof("manageRoleReplicasPerGroup: role %s/%s in ServingGroup %s is missing pods (%d/%d), recreating", targetRole.Name, roleObj.Name, groupName, len(pods), expectedPods)
 			_, roleIndex := utils.GetParentNameAndOrdinal(roleObj.Name)
-			if err := c.CreatePodsByRole(ctx, *roleToApply.DeepCopy(), ms, roleIndex, servingGroupOrdinal, revisionToUse, hashToUse, inheritedSurgeScope(ownedPods)); err != nil {
-				return fmt.Errorf("restore Role %s/%s: %w", groupName, roleObj.Name, err)
-			}
-		} else if roleObj.Status == datastore.RoleCreating {
-			// Retry readiness after a transient history lookup failure, even
-			// if no further Pod events arrive after the history is restored.
-			for _, pod := range pods {
-				if utils.IsPodRunningAndReady(pod) && pod.DeletionTimestamp == nil && !c.shouldSkipHandling(ms, groupName, pod) {
-					if err := c.handleReadyPod(ms, groupName, pod); err != nil {
-						return err
-					}
-					break
-				}
-			}
-		}
-		if chain != nil {
-			_, roleIndex := utils.GetParentNameAndOrdinal(roleObj.Name)
-			if err := chain.OnRoleSync(ctx, &plugins.HookRequest{
-				ModelServing:    ms,
-				ServingGroup:    groupName,
-				RoleName:        targetRole.Name,
-				RoleID:          roleObj.Name,
-				RoleIndex:       roleIndex,
-				Role:            roleToApply.DeepCopy(),
-				KubeClient:      c.kubeClientSet,
-				PodLister:       c.podsLister,
-				ConfigMapLister: c.configMapsLister,
-				ServiceLister:   c.servicesLister,
-			}); err != nil {
-				return fmt.Errorf("sync plugins for Role %s/%s in ServingGroup %s: %w", targetRole.Name, roleObj.Name, groupName, err)
+			if err := c.createPodsByRoleWithContext(ctx, roleToApply, applicable, roleIndex, servingGroupOrdinal, revisionToUse, hashToUse, applicableChain); err != nil {
+				return fmt.Errorf("manageRoleReplicasPerGroup: failed to recreate pods for role %s/%s in ServingGroup %s: %w", targetRole.Name, roleObj.Name, groupName, err)
 			}
 		}
 	}
 
-	if err := c.adoptSurgeReplicas(ctx, ms, surgeRole, groupName, targetRole.Name, roleReplicas(targetRole)); err != nil {
-		return err
-	}
-	markedPods, err := c.surgePods(ms, surgeRole, groupName, targetRole.Name)
-	if err != nil {
-		return err
-	}
-	temporary := markedSurgeNames(markedPods, surgeRole, roleReplicas(targetRole))
-	formal := make([]datastore.Role, 0, len(roleList))
-	for _, role := range roleList {
-		if !temporary.Has(role.Name) {
-			formal = append(formal, role)
-		}
-	}
-	// Explicit scale-to-zero removes temporary capacity too, even below partition.
-	if roleReplicas(targetRole) == 0 {
-		formal = roleList
-	}
-	if len(formal) > roleReplicas(targetRole) {
-		c.enqueueModelServingAfter(ms, enqueueAfter)
-		return c.scaleDownRoles(ctx, ms, groupName, targetRole, formal, roleReplicas(targetRole))
-	}
-	if ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate {
-		if !c.hasUpdateableOutdatedRole(ctx, ms, groupName, targetRole, roleList) || len(roleList) > expectedCount {
-			handled, err := c.finishRoleSurge(ctx, ms, groupName, targetRole, roleList, servingGroupOrdinal, newRevision, allowTargetStart)
-			if handled || err != nil {
-				return err
-			}
+	if roleCoordination(ms) != nil && !c.hasUpdateableOutdatedRoleInRound(ctx, ms, groupName, targetRole, roleList) {
+		if handled, err := c.finishCoordinatedSurge(ctx, ms, groupName, targetRole, roleList, servingGroupOrdinal, newRevision, allowTargetStart); handled || err != nil {
+			return err
 		}
 	}
 
 	// Determine whether it is a scale-up or scale-down scenario
 	if len(roleList) < expectedCount {
 		klog.V(2).Infof("manageRoleReplicasPerGroup: scaling UP role %s in ServingGroup %s: current=%d, expected=%d", targetRole.Name, groupName, len(roleList), expectedCount)
-		if err := c.scaleUpRoles(ctx, ms, groupName, targetRole, roleList, expectedCount, servingGroupOrdinal, newRevision, allowTargetStart); err != nil {
-			return err
-		}
-	} else if len(roleList) > expectedCount {
-		klog.V(2).Infof("manageRoleReplicasPerGroup: scaling DOWN role %s in ServingGroup %s: current=%d, expected=%d", targetRole.Name, groupName, len(roleList), expectedCount)
-		if err := c.scaleDownRoles(ctx, ms, groupName, targetRole, roleList, expectedCount); err != nil {
-			return err
-		}
+		return c.scaleUpRoles(ctx, ms, groupName, targetRole, roleList, expectedCount, servingGroupOrdinal, newRevision, allowTargetStart)
 	}
 	return nil
 }
 
 // hasUpdateableOutdatedRole reports whether a Role has an outdated replica
-// outside its partition-protected prefix. maxSurge changes only the temporary
+// outside its absolute partition boundary. maxSurge changes only the temporary
 // expected replica count; individual replicas are not classified as surge by
 // ordinal because binpack scale-down may leave sparse or high ordinals.
-func (c *ModelServingController) hasUpdateableOutdatedRole(
-	ctx context.Context,
+func (c *ModelServingController) hasUpdateableOutdatedRoleInRound(ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
 	groupName string,
 	targetRole workloadv1alpha1.Role,
@@ -1589,8 +1679,13 @@ func (c *ModelServingController) hasUpdateableOutdatedRole(
 		return false
 	}
 	for _, role := range roleList {
-		_, ordinal := utils.GetParentNameAndOrdinal(role.Name)
-		if ordinal < 0 || ordinal < partition || role.Status == datastore.RoleDeleting {
+		if partitionProtected(role.Name, partition) || role.Status == datastore.RoleDeleting {
+			continue
+		}
+		if roleCoordination(ms) != nil {
+			if c.compareRoleTemplate(ctx, ms, datastore.ServingGroup{Name: groupName}, targetRole.Name, role) == templateDifferent {
+				return true
+			}
 			continue
 		}
 		if c.compareRoleTemplate(ctx, ms, datastore.ServingGroup{
@@ -1601,40 +1696,6 @@ func (c *ModelServingController) hasUpdateableOutdatedRole(
 		}
 	}
 	return false
-}
-
-// roleTemplateForReplica resolves the role template, revision, and hash to use when recreating pods for a replica.
-// When keepCurrentRevision is true, the replica keeps its recorded revision (or
-// CurrentRevision) and loads that Role template from ControllerRevision.
-func (c *ModelServingController) roleTemplateForReplica(
-	ctx context.Context,
-	ms *workloadv1alpha1.ModelServing,
-	targetRole workloadv1alpha1.Role,
-	roleObj datastore.Role,
-	newRevision string,
-	keepCurrentRevision bool,
-) (workloadv1alpha1.Role, string, string, error) {
-	roleToApply := targetRole
-	revisionToUse := newRevision
-	hashToUse := ""
-	if !keepCurrentRevision {
-		return roleToApply, revisionToUse, utils.CalRoleTemplateHash(roleToApply), nil
-	}
-
-	revisionToUse = roleObj.Revision
-	if revisionToUse == "" {
-		revisionToUse = ms.Status.CurrentRevision
-	}
-	hashToUse = roleObj.RoleTemplateHash
-	var err error
-	roleToApply, err = c.revisionHistory(ctx, ms).role(ctx, revisionToUse, targetRole.Name)
-	if err != nil {
-		return workloadv1alpha1.Role{}, "", "", err
-	}
-	if hashToUse == "" {
-		hashToUse = utils.CalRoleTemplateHash(roleToApply)
-	}
-	return roleToApply, revisionToUse, hashToUse, nil
 }
 
 // emitRoleStatusEvent emits a Kubernetes Event for a role-related status change.
@@ -1649,13 +1710,29 @@ func (c *ModelServingController) emitRoleStatusEvent(
 	c.recorder.Event(ms, eventType, reason, message)
 }
 
+// updateRoleStatus records a Role status change and emits the matching Event.
+// Reconciliation reaches the same transitions as the Pod handlers do, so both
+// have to report them or the Event stream depends on which path saw it first.
+func (c *ModelServingController) updateRoleStatus(
+	ms *workloadv1alpha1.ModelServing,
+	groupName, roleName, roleID string,
+	status datastore.RoleStatus,
+) error {
+	namespacedName := utils.GetNamespaceName(ms)
+	previous := c.store.GetRoleStatus(namespacedName, groupName, roleName, roleID)
+	if err := c.store.UpdateRoleStatus(namespacedName, groupName, roleName, roleID, status); err != nil {
+		return err
+	}
+	if previous == status {
+		return nil
+	}
+	message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now %s", roleName, roleID, groupName, status)
+	c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "Role"+string(status), message)
+	return nil
+}
+
 func (c *ModelServingController) getModelServingAndResourceDetails(resource metav1.Object) (*workloadv1alpha1.ModelServing, string, string, string) {
 	ms, servingGroupName, err := c.getModelServingByChildResource(resource)
-	if apierrors.IsNotFound(err) {
-		modelServingName, groupName, _ := utils.GetModelServingAndGroupByLabel(resource.GetLabels())
-		ms, err = c.modelServingClient.WorkloadV1alpha1().ModelServings(resource.GetNamespace()).Get(context.TODO(), modelServingName, metav1.GetOptions{})
-		servingGroupName = groupName
-	}
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			klog.V(4).Infof("modelServing of svc %s/%s has been deleted", resource.GetNamespace(), resource.GetName())
@@ -1671,18 +1748,14 @@ func (c *ModelServingController) getModelServingAndResourceDetails(resource meta
 }
 
 func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName, roleName, roleID string) (deleteErr error) {
-	var plan *podDeletionPlan
-	if err := c.checkRolloutIntent(ctx, ms); err != nil {
-		return err
-	}
-	c.registerObservedDeletionScope(ctx, ms, deleteRoleScope, groupName, roleName, roleID)
 	selector := labels.SelectorFromSet(map[string]string{
 		workloadv1alpha1.GroupNameLabelKey: groupName,
 		workloadv1alpha1.RoleLabelKey:      roleName,
 		workloadv1alpha1.RoleIDKey:         roleID,
 	})
 
-	roleStatus := c.store.GetRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, roleID)
+	// If the role is already in the deletion process, no further processing will be done.
+
 	err := c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, roleID, datastore.RoleDeleting)
 	klog.V(4).Infof("Setting role %s/%s status to Deleting", ms.GetName(), roleID)
 	if err != nil {
@@ -1694,29 +1767,24 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 	message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now Deleting", roleName, roleID, groupName)
 	c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "RoleDeleting", message)
 	defer func() {
-		if deleteErr == nil {
-			return
+		if deleteErr != nil {
+			c.enqueueModelServing(ms)
 		}
-		if plan == nil || !plan.Started.Load() {
-			if err := c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, roleID, roleStatus); err != nil {
-				klog.ErrorS(err, "Failed to rollback role status", "role", roleID, "group", groupName)
-			}
-		}
-		c.enqueueModelServing(ms)
 	}()
 
-	plan, err = c.preparePodDeletionPlan(ctx, ms, selector, deleteRoleScope)
-	if err != nil {
-		return err
-	}
-	_ = c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, roleID, datastore.RoleDeleting)
-	deleteErr = c.deletePlannedPods(ctx, ms, plan)
-	if deleteErr != nil {
+	if deleteErr = c.prepareRoleCleanup(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
 		return deleteErr
 	}
-	if handled, err := c.finishDeletionWithReplacement(ctx, ms, plan); err != nil {
+	podTargets, _ := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &podDeletionTargets{})
+	deleteErr = podTargets.(*podDeletionTargets).Delete(ctx, c.kubeClientSet, ms, selector)
+	if deleteErr != nil {
+		klog.Errorf("failed to delete pods of role %s/%s: %v", groupName, roleID, deleteErr)
+		return deleteErr
+	}
+	if names, err := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector); err != nil {
 		return err
-	} else if handled {
+	} else if len(names) > 0 {
+		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for Role identity reconciliation", names))
 		return nil
 	}
 	if deleteErr = c.runRoleDeletePlugins(ctx, ms, groupName, roleName, roleID); deleteErr != nil {
@@ -1728,16 +1796,13 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 	// which would prevent them from being queued for re-coordination.
 	if c.isRoleDeleted(ms, groupName, roleName, roleID) {
 		klog.V(2).Infof("Role %s of ServingGroup %s has been deleted", roleID, groupName)
-		c.clearDeletionPlan(ms, deleteRoleScope, groupName, roleName, roleID)
-		c.forgetKnownMemberScope(ms, groupName, roleName, roleID)
 		c.store.DeleteRole(utils.GetNamespaceName(ms), groupName, roleName, roleID)
-		c.clearRoleDeletionProgress(ms, groupName, roleName, roleID)
+		c.roleCleanups.Delete(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID})
+		c.podDeletions.Delete(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID})
 		// Re-enqueue the ModelServing for reconciliation after the role has been deleted
 		// so the controller can recreate any missing resources if needed.
 		c.enqueueModelServing(ms)
-		return nil
 	}
-	c.enqueueModelServingAfter(ms, roleDeletionRecheckDelay)
 	return nil
 }
 
@@ -1751,28 +1816,33 @@ func (c *ModelServingController) DeleteRole(ctx context.Context, ms *workloadv1a
 //  2. Filter outdated groups (mismatched revision) that are allowed to be updated.
 //  3. For ServingGroupRollingUpdate, enforce the ServingGroup-level maxUnavailable budget.
 //  4. For RoleRollingUpdate, update outdated roles using each Role's maxUnavailable budget.
-func (c *ModelServingController) manageRollingUpdate(
+func (c *ModelServingController) manageRollingUpdateWithPolicy(
 	ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
 	revision string,
 	rolloutPolicy *roleRolloutPolicy,
 ) error {
-	servingGroupList, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
-	if err != nil {
-		if errors.Is(err, datastore.ErrServingGroupNotFound) {
-			return nil
+	ctx = withInPlaceRound(ctx)
+	// Finish in-place updates first so their budget is released before selecting new units.
+	if err := c.completeInPlaceUpdates(ctx, ms, revision); err != nil {
+		return err
+	}
+	if roleCoordination(ms) != nil && ms.Spec.RolloutStrategy.UpdateMethod == workloadv1alpha1.InPlaceUpdateMethod {
+		// Completion flips Pod labels and can release budget. Do not calculate
+		// starts from the observation taken before those writes.
+		ctx = withCoordinatedRound(ctx, ms)
+		if err := c.refreshCoordinatedAvailabilityInRound(ctx, ms); err != nil {
+			return err
 		}
+		var err error
+		rolloutPolicy, err = c.resolveRoleRolloutPolicy(ctx, ms, revision)
+		if err != nil {
+			return err
+		}
+	}
+	servingGroupList, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
 		return fmt.Errorf("cannot get ServingGroupList from store, err:%v", err)
-	}
-
-	if err := c.checkRolloutIntent(ctx, ms); err != nil {
-		return err
-	}
-	if pending, err := c.groupScaleDownPending(ms, servingGroupList); err != nil {
-		return err
-	} else if pending {
-		c.enqueueModelServingAfter(ms, enqueueAfter)
-		return nil
 	}
 
 	partition, _, _ := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
@@ -1780,33 +1850,31 @@ func (c *ModelServingController) manageRollingUpdate(
 	// We prioritize updating not-running outdated groups first
 	var notRunningOutdatedGroups []datastore.ServingGroup
 	var runningOutdatedGroups []datastore.ServingGroup
-	groupsAfterPartition := make([]datastore.ServingGroup, 0, len(servingGroupList))
-	for _, servingGroup := range servingGroupList {
-		_, ordinal := utils.GetParentNameAndOrdinal(servingGroup.Name)
-		if ordinal < 0 {
-			return fmt.Errorf("cannot parse ordinal from ServingGroup %s", servingGroup.Name)
+	var groupsAfterPartition []datastore.ServingGroup
+	newServingGroupUnavailableCount := 0
+	for _, group := range servingGroupList {
+		if !partitionProtected(group.Name, partition) {
+			groupsAfterPartition = append(groupsAfterPartition, group)
+		} else if (ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate) &&
+			group.Status != datastore.ServingGroupRunning && c.compareServingGroupTemplate(ctx, ms, group, revision) == templateUnknown {
+			// Independent progress after a protected history error must not
+			// treat the unverified group as spare availability outside partition.
+			newServingGroupUnavailableCount++
 		}
-		if ordinal >= partition {
-			groupsAfterPartition = append(groupsAfterPartition, servingGroup)
-		}
-	}
-	if len(groupsAfterPartition) == 0 {
-		return nil
 	}
 
-	for _, sg := range servingGroupList {
-		if sg.Status == datastore.ServingGroupDeleting || sg.Status == datastore.ServingGroupReadinessUnknown || c.rolloutDeletionPending(ms, sg.Name, "", "") {
-			continue
-		}
+	for _, sg := range groupsAfterPartition {
 		comparison := c.compareServingGroupTemplate(ctx, ms, sg, revision)
-		_, ordinal := utils.GetParentNameAndOrdinal(sg.Name)
-		if ordinal < partition || comparison != templateDifferent {
-			continue
-		}
-		if sg.Status == datastore.ServingGroupRunning {
+		if sg.Status != datastore.ServingGroupRunning {
+			if comparison != templateDifferent {
+				// Unknown history cannot authorize deletion or provide spare
+				// availability for deleting another Running group.
+				newServingGroupUnavailableCount++
+			} else {
+				notRunningOutdatedGroups = append(notRunningOutdatedGroups, sg)
+			}
+		} else if comparison == templateDifferent {
 			runningOutdatedGroups = append(runningOutdatedGroups, sg)
-		} else {
-			notRunningOutdatedGroups = append(notRunningOutdatedGroups, sg)
 		}
 	}
 
@@ -1827,14 +1895,40 @@ func (c *ModelServingController) manageRollingUpdate(
 		return nil
 	}
 
-	// Partition filters candidates, never the availability ledger. Surge
-	// completion consumes this same total and healthy deletion allowance.
-	budget, err := c.servingGroupRolloutBudget(ctx, ms, servingGroupList, revision)
-	if err != nil {
-		return err
+	maxScaleDown := 0
+	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.ServingGroupRollingUpdate {
+		maxUnavailable, err := utils.GetMaxUnavailable(ms)
+		if err != nil {
+			return fmt.Errorf("failed to calculate maxUnavailable: %v", err)
+		}
+
+		// Calculate the minimum number of available ServingGroups required
+		// Refer to https://github.com/kubernetes/kubernetes/blob/master/pkg/controller/deployment/rolling.go
+		// Check if we can scale down. We can scale down in the following 2 cases:
+		// * Some old servingGroups are unhealthy, we could safely scale down those unhealthy servingGroups
+		//   since that won't further increase unavailability.
+		// * New servingGroup has scaled up and its replicas become ready, then we can scale down old servingGroups
+		//   in a further step.
+		minAvailable := modelServingReplicas(ms) - maxUnavailable
+		// All Running ServingGroups, including temporary maxSurge capacity,
+		// contribute to the availability budget. Unhealthy outdated groups can be
+		// removed without reducing availability; an unavailable new-revision group
+		// contributes nothing and may naturally reduce maxScaleDown to zero.
+		maxScaleDown = len(servingGroupList) - minAvailable - newServingGroupUnavailableCount
+		if len(runningOutdatedGroups)+len(notRunningOutdatedGroups) == 0 {
+			return c.retireSurgeServingGroups(ctx, ms, servingGroupList, maxScaleDown, minAvailable)
+		}
+
+		// TODO(hzxuzhonghu): reuse calMaxScaleDown
+		if maxScaleDown <= 0 {
+			klog.V(4).Infof("No ServingGroups can be updated for ModelServing %s/%s: maxScaleDown=%d",
+				ms.Namespace, ms.Name, maxScaleDown)
+			return nil
+		}
 	}
+
 	allOutdatedGroups := append(runningOutdatedGroups, notRunningOutdatedGroups...)
-	updateCount, err := c.deleteOutdatedServingGroups(ctx, ms, budget, allOutdatedGroups)
+	updateCount, err := c.deleteOutdatedServingGroups(ctx, ms, maxScaleDown, allOutdatedGroups, revision)
 	if err != nil {
 		return err
 	}
@@ -1854,19 +1948,17 @@ func (c *ModelServingController) manageRollingUpdate(
 func (c *ModelServingController) deleteOutdatedServingGroups(
 	ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
-	budget rolloutBudget,
+	maxScaleDown int,
 	groups []datastore.ServingGroup,
+	revision string,
 ) (int, error) {
 	updateCount := 0
 
 	// Iterate from end to start to delete largest ordinals first.
-	for i := len(groups) - 1; i >= 0 && budget.total > 0; i-- {
+	for i := len(groups) - 1; i >= 0 && updateCount < maxScaleDown; i-- {
 		sg := groups[i]
-		if sg.Status == datastore.ServingGroupDeleting || !budget.take(sg.Status == datastore.ServingGroupRunning) {
-			continue
-		}
 		klog.V(2).Infof("ServingGroup %s will be terminated for update (status=%s)", sg.Name, sg.Status)
-		if err := c.deleteServingGroup(ctx, ms, sg.Name); err != nil {
+		if err := c.updateServingGroup(ctx, ms, sg, revision); err != nil {
 			return updateCount, err
 		}
 		updateCount++
@@ -1888,19 +1980,47 @@ func (c *ModelServingController) deleteOutdatedRoles(
 	// Iterate from end to start to delete largest ordinals first.
 	for i := len(groups) - 1; i >= 0; i-- {
 		sg := groups[i]
-		rolesToDelete, hasOutdatedRoles, err := c.rolesToDeleteForRoleRollingUpdate(ctx, ms, sg, rolloutPolicy.group(sg.Name))
+		rolesToDelete, hasOutdatedRoles, err := c.rolesToDeleteForRoleRollingUpdateInRound(ctx, ms, sg, rolloutPolicy.group(sg.Name))
 		if err != nil {
 			return updateCount, err
 		}
 		if !hasOutdatedRoles {
+			c.updateServingGroupRevisionIfNoOutdatedRoles(ms, sg.Name, revision)
 			continue
 		}
 		if len(rolesToDelete) == 0 {
 			continue
 		}
 		for _, role := range rolesToDelete {
+			actionCtx := ctx
+			if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
+				// A previous admission or an asynchronous readiness/UID change
+				// invalidates the planning snapshot. Recheck the entire budget
+				// and dependency decision, not just the candidate entry Pod.
+				actionCtx = withCoordinatedRound(ctx, ms)
+				if err := c.refreshCoordinatedAvailabilityInRound(actionCtx, ms); err != nil {
+					return updateCount, err
+				}
+				policy, err := c.resolveRoleRolloutPolicy(actionCtx, ms, revision)
+				if err != nil {
+					return updateCount, err
+				}
+				eligible, _, err := c.rolesToDeleteForRoleRollingUpdateInRound(actionCtx, ms, sg, policy.group(sg.Name))
+				if err != nil {
+					return updateCount, err
+				}
+				if !slices.Contains(eligible, role) {
+					continue
+				}
+			}
 			klog.V(2).Infof("Role %s/%s in ServingGroup %s will be terminated for update", role.roleName, role.roleID, sg.Name)
-			if err := c.DeleteRole(ctx, ms, sg.Name, role.roleName, role.roleID); err != nil {
+			if role.surge {
+				if err := c.DeleteRole(actionCtx, ms, sg.Name, role.roleName, role.roleID); err != nil {
+					return updateCount, err
+				}
+				continue
+			}
+			if err := c.updateRole(actionCtx, ms, sg.Name, role.roleName, role.roleID, revision); err != nil {
 				return updateCount, err
 			}
 		}
@@ -1910,13 +2030,22 @@ func (c *ModelServingController) deleteOutdatedRoles(
 	return updateCount, nil
 }
 
+func (c *ModelServingController) updateServingGroupRevisionIfNoOutdatedRoles(ms *workloadv1alpha1.ModelServing, groupName, revision string) {
+	if err := c.store.UpdateServingGroupRevision(utils.GetNamespaceName(ms), groupName, revision); err != nil {
+		klog.Errorf("failed to update ServingGroup %s revision: %v", groupName, err)
+		return
+	}
+	klog.V(2).Infof("Updated ServingGroup %s revision to latest: %s", groupName, revision)
+}
+
 type roleToDelete struct {
 	roleName string
 	roleID   string
+	// surge marks temporary rollout capacity, which is deleted rather than updated.
+	surge bool
 }
 
-func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(
-	ctx context.Context,
+func (c *ModelServingController) rolesToDeleteForRoleRollingUpdateInRound(ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
 	sg datastore.ServingGroup,
 	groupPolicy *roleRolloutGroupPolicy,
@@ -1939,30 +2068,32 @@ func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(
 			return nil, false, fmt.Errorf("failed to get roles for ServingGroup %s, role %s: %v", sg.Name, roleSpec.Name, err)
 		}
 
-		outdatedRoles, newUnavailable := c.outdatedRoles(ctx, ms, sg, roleSpec, roleList)
-		partition, partitionConfigured, partitionErr := c.getPartition(rolePartition(ms, roleSpec), roleReplicas(roleSpec))
+		if roleCoordination(ms) != nil {
+			marked, err := c.surgePodsInRound(ctx, ms, surgeRole, sg.Name, roleSpec.Name)
+			if err != nil {
+				return nil, false, err
+			}
+			if len(roleList) != roleReplicas(roleSpec) || markedSurgeNames(marked, surgeRole, roleReplicas(roleSpec)).Len() > 0 {
+				hasOutdatedRoles = true
+			}
+		}
+		// Includes instances that are still terminating, which outdatedRolesInRound skips.
+		outdated := sets.New[string]()
+		for _, instance := range roleList {
+			switch c.compareRoleTemplate(ctx, ms, sg, roleSpec.Name, instance) {
+			case templateUnknown:
+				hasOutdatedRoles = true
+			case templateDifferent:
+				outdated.Insert(instance.Name)
+			}
+		}
+		outdatedRoles, newUnavailable := c.outdatedRolesInRound(ctx, ms, sg, roleSpec, roleList)
+		partition, _, partitionErr := c.getPartition(rolePartition(ms, roleSpec), roleReplicas(roleSpec))
 		if partitionErr != nil {
 			return nil, false, fmt.Errorf("failed to parse partition for role %s: %v", roleSpec.Name, partitionErr)
 		}
-		protected := sets.New[string]()
-		if partitionConfigured && partition > 0 {
-			for _, role := range roleList {
-				_, ordinal := utils.GetParentNameAndOrdinal(role.Name)
-				if ordinal >= 0 && ordinal < partition {
-					protected.Insert(role.Name)
-				}
-			}
-		}
-		if len(protected) > 0 && len(outdatedRoles) > 0 {
-			filtered := outdatedRoles[:0]
-			for _, r := range outdatedRoles {
-				if protected.Has(r.Name) {
-					continue
-				}
-				filtered = append(filtered, r)
-			}
-			outdatedRoles = filtered
-		}
+		protected := protectedRoleNames(roleList, partition)
+		outdatedRoles = withoutProtectedRoles(outdatedRoles, protected)
 
 		// Keep the existing ServingGroup revision semantics: protected outdated
 		// replicas still mean this ServingGroup has not fully reached the revision,
@@ -1976,8 +2107,7 @@ func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(
 					if role.Status == datastore.RoleDeleting {
 						continue
 					}
-					comparison := c.compareRoleTemplate(ctx, ms, sg, roleSpec.Name, role)
-					if comparison == templateDifferent {
+					if c.compareRoleTemplate(ctx, ms, sg, roleSpec.Name, role) == templateDifferent {
 						hasOutdatedRoles = true
 						break
 					}
@@ -1989,19 +2119,29 @@ func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(
 			hasOutdatedRoles = true
 		}
 
+		surge := sets.New[string]()
 		if len(outdatedRoles) == 0 {
+			if surge, err = c.surgeRoles(ms, sg.Name, roleSpec, roleList); err != nil {
+				return nil, false, err
+			}
+			if surge.Len() == 0 {
+				continue
+			}
+			// The Role is not at the target layout until its surge is retired.
+			hasOutdatedRoles = true
+			// As for ServingGroups, the surge stays until every outdated
+			// instance is gone, not merely deleting.
+			if outdated.Difference(protected).Len() > 0 {
+				continue
+			}
+		}
+		budget, budgetErr := roleRolloutBudget(roleSpec, roleList, newUnavailable)
+		if budgetErr != nil {
+			klog.ErrorS(budgetErr, "Invalid Role rollout budget", "role", roleSpec.Name, "group", sg.Name)
 			continue
 		}
-		if pending, err := c.roleScaleDownPending(ms, sg.Name, roleSpec, roleList); err != nil {
-			return nil, false, err
-		} else if pending {
-			c.enqueueModelServingAfter(ms, enqueueAfter)
-			continue
-		}
-
-		budget, err := roleRolloutBudget(roleSpec, roleList, newUnavailable)
-		if err != nil {
-			klog.ErrorS(err, "Invalid Role rollout budget", "role", roleSpec.Name, "group", sg.Name)
+		if len(outdatedRoles) == 0 {
+			rolesToDelete = append(rolesToDelete, surgeRolesToRetire(roleSpec.Name, roleList, surge, budget)...)
 			continue
 		}
 		localCandidates, err := c.selectRoleRolloutCandidates(ctx, ms, sg, roleSpec, roleList, outdatedRoles, budget, groupPolicy)
@@ -2011,32 +2151,27 @@ func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(
 		rolesToDelete = append(rolesToDelete, localCandidates...)
 	}
 
-	// handle the case when there are roles whose roleSpec has been deleted in the new revision. Those roles should be deleted directly since they are all outdated.
-	for roleName, roles := range allRoles {
-		if _, ok := roleSpecByName[roleName]; ok {
-			continue
-		}
-		for roleID, role := range roles {
-			if role.Status == datastore.RoleDeleting {
-				continue
-			}
-			hasOutdatedRoles = true
-			rolesToDelete = append(rolesToDelete, roleToDelete{roleName: roleName, roleID: roleID})
-		}
+	// Roles whose Role template has been deleted in the new revision are all
+	// outdated and are deleted directly.
+	if removed := rolesWithoutSpec(roleSpecByName, allRoles); len(removed) > 0 {
+		hasOutdatedRoles = true
+		rolesToDelete = append(rolesToDelete, removed...)
 	}
 
 	return rolesToDelete, hasOutdatedRoles, nil
 }
 
-func (c *ModelServingController) outdatedRoles(ctx context.Context, ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, roleSpec workloadv1alpha1.Role, roleList []datastore.Role) ([]datastore.Role, int) {
+func (c *ModelServingController) outdatedRolesInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, roleSpec workloadv1alpha1.Role, roleList []datastore.Role) ([]datastore.Role, int) {
 	outdatedRoles := make([]datastore.Role, 0, len(roleList))
 	// record the number of roles that is in rollingupdate but not ready yet.
 	newUnavailable := 0
 	for i, role := range roleList {
-		if role.Status == datastore.RoleDeleting || role.Status == datastore.RoleReadinessUnknown || c.rolloutDeletionPending(ms, sg.Name, roleSpec.Name, role.Name) {
-			// Normalize the reconcile-local ledger too: a terminating observation
-			// must not remain Ready credit in roleRolloutBudget.
+		if role.Status == datastore.RoleDeleting || c.rolloutDeletionPending(ms, sg.Name, roleSpec.Name, role.Name) {
 			roleList[i].Status = datastore.RoleDeleting
+			newUnavailable++
+			continue
+		}
+		if c.coordinatedInPlaceStarted(ctx, ms, sg.Name, roleSpec.Name, role.Name) {
 			newUnavailable++
 			continue
 		}
@@ -2055,7 +2190,7 @@ func (c *ModelServingController) outdatedRoles(ctx context.Context, ms *workload
 	}
 
 	slices.SortFunc(outdatedRoles, func(a, b datastore.Role) int {
-		if roleCoordination(ms) == nil && (a.Status == datastore.RoleRunning) != (b.Status == datastore.RoleRunning) {
+		if roleCoordination(ms) == nil && a.Status != b.Status {
 			if a.Status != datastore.RoleRunning {
 				return -1
 			}
@@ -2068,84 +2203,43 @@ func (c *ModelServingController) outdatedRoles(ctx context.Context, ms *workload
 	return outdatedRoles, newUnavailable
 }
 
-func selectOutdatedRolesToDelete(roleName string, outdatedRoles []datastore.Role, budget rolloutBudget, ordered bool) []roleToDelete {
-	rolesToDelete := make([]roleToDelete, 0, len(outdatedRoles))
-	for _, role := range outdatedRoles {
-		if !budget.take(role.Status == datastore.RoleRunning) {
-			if ordered || budget.total == 0 {
-				break
-			}
-			continue
-		}
-		rolesToDelete = append(rolesToDelete, roleToDelete{roleName: roleName, roleID: role.Name})
-	}
-	return rolesToDelete
-}
-
-func (c *ModelServingController) handleRunningPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
-	chain, err := c.buildPluginChain(ms)
-	if err != nil {
-		return fmt.Errorf("build plugin chain: %w", err)
-	}
-	if chain == nil {
-		return nil
-	}
-	return chain.OnPodRunning(context.Background(), &plugins.HookRequest{
-		ModelServing:    ms,
-		ServingGroup:    servingGroupName,
-		RoleName:        utils.GetRoleName(pod),
-		RoleID:          utils.GetRoleID(pod),
-		IsEntry:         pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
-		Pod:             pod,
-		PodLister:       c.podsLister,
-		ConfigMapLister: c.configMapsLister,
-		KubeClient:      c.kubeClientSet,
-		ServiceLister:   c.servicesLister,
-	})
-}
-
 func (c *ModelServingController) handleReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
-	newPod = c.currentPodEvent(newPod)
-	return c.handleObservedReadyPod(ms, servingGroupName, newPod)
-}
-
-// updatePod already fetched the current API identity under the lifecycle lock.
-// Reuse that observation instead of issuing a second identical GET for every
-// Ready event, including every Pod replayed during controller initialization.
-func (c *ModelServingController) handleObservedReadyPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod) error {
-	return c.handleObservedReadyPodWithEnqueue(ms, servingGroupName, newPod, true)
-}
-
-func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv1alpha1.ModelServing, servingGroupName string, newPod *corev1.Pod, requeue bool) error {
-	if newPod == nil || newPod.DeletionTimestamp != nil || !utils.IsPodRunningAndReady(newPod) ||
-		c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting ||
-		c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, utils.GetRoleName(newPod), utils.GetRoleID(newPod)) == datastore.RoleDeleting {
-		return nil
-	}
-	chain, err := c.buildPluginChain(ms)
-	if err != nil {
-		return fmt.Errorf("build plugin chain: %w", err)
-	}
-	if chain != nil {
-		recordDiscovery := c.recordPodDiscovery(ms, newPod)
-		if err := chain.OnPodReady(context.Background(), &plugins.HookRequest{
-			ModelServing:    ms,
-			ServingGroup:    servingGroupName,
-			RoleName:        utils.GetRoleName(newPod),
-			RoleID:          utils.GetRoleID(newPod),
-			IsEntry:         newPod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
-			Pod:             newPod,
-			PodLister:       c.podsLister,
-			ConfigMapLister: c.configMapsLister,
-			KubeClient:      c.kubeClientSet,
-			ServiceLister:   c.servicesLister,
-		}); err != nil {
-			return err
+	workload := ms
+	var revisionErr error
+	// Hooks for old Pods must use their historical plugin chain, not the new
+	// desired chain during a partitioned rollout.
+	if len(ms.Spec.Plugins) > 0 || utils.ObjectRevision(newPod) != "" {
+		var err error
+		workload, err = c.revisionHistory(context.Background(), ms).workload(context.Background(), utils.ObjectRevision(newPod))
+		if err != nil {
+			revisionErr = fmt.Errorf("resolve ready Pod revision: %w", err)
+			c.enqueueModelServingAfter(ms, enqueueAfter)
 		}
-		recordDiscovery()
+	}
+	if revisionErr == nil {
+		chain, err := c.buildPluginChain(workload)
+		if err != nil {
+			return fmt.Errorf("build plugin chain: %w", err)
+		}
+		if chain != nil {
+			if err := chain.OnPodReady(context.Background(), &plugins.HookRequest{
+				ModelServing:  workload,
+				ServingGroup:  servingGroupName,
+				RoleName:      utils.GetRoleName(newPod),
+				RoleID:        utils.GetRoleID(newPod),
+				IsEntry:       newPod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry,
+				Pod:           newPod,
+				KubeClient:    c.kubeClientSet,
+				ServiceLister: c.servicesLister,
+			}); err != nil {
+				return err
+			}
+		}
 	}
 
-	// Add the running pod to the global storage and try to update the ServingGroup status
+	// Unknown history defers hooks and template changes, not observation of a
+	// healthy Pod. In particular, a restart must not forget its Role/revision
+	// and mistake an existing ServingGroup for missing capacity.
 	roleName := utils.GetRoleName(newPod)
 	roleID := utils.GetRoleID(newPod)
 	roleTemplateHash := c.resolveRoleTemplateHash(ms, roleName, newPod)
@@ -2160,9 +2254,6 @@ func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv
 	if err != nil {
 		klog.Warningf("failed to check role %s/%s readiness, skipping role status update: %v", roleName, roleID, err)
 	} else if roleReady {
-		if err := c.markRoleCreated(context.Background(), ms, servingGroupName, roleName, roleID); err != nil {
-			return err
-		}
 		currentRoleStatus := c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID)
 		if currentRoleStatus != datastore.RoleRunning && currentRoleStatus != datastore.RoleDeleting {
 			if err := c.store.UpdateRoleStatus(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID, datastore.RoleRunning); err != nil {
@@ -2173,13 +2264,25 @@ func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv
 				// Emit event for role transitioning to Running
 				message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now Running", roleName, roleID, servingGroupName)
 				c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "RoleRunning", message)
+				// A single Role becoming Ready may release proportional or dependency
+				// budget before the whole ServingGroup is Ready.
+				if isCoordinatedRole(ms, roleName) {
+					c.enqueueModelServing(ms)
+				}
 			}
 		}
 	}
 
 	ready, err := c.checkServingGroupReady(ms, servingGroupName)
 	if err != nil {
-		return fmt.Errorf("failed to check ServingGroup status, err: %v", err)
+		return errors.Join(revisionErr, fmt.Errorf("failed to check ServingGroup status: %w", err))
+	}
+	if ready && c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting {
+		// The event was queued before the deletion started. Running would make
+		// the delete events of the Pods trigger recovery instead of finishing
+		// the deletion.
+		klog.V(2).Infof("ServingGroup %s/%s is being deleted, ignoring the Ready event of pod %s", ms.Namespace, servingGroupName, newPod.Name)
+		return revisionErr
 	}
 	if ready {
 		// All pods in the ServingGroup are running, so the ServingGroup status also needs to be set to running
@@ -2189,104 +2292,52 @@ func (c *ModelServingController) handleObservedReadyPodWithEnqueue(ms *workloadv
 			return fmt.Errorf("failed to set ServingGroup %s status: %v", servingGroupName, err)
 		}
 		klog.V(2).Infof("Update ServingGroup %s status to Running", servingGroupName)
-		if requeue {
-			c.enqueueModelServing(ms)
-		}
+		c.enqueueModelServing(ms)
 	} else {
 		klog.V(4).Infof("ServingGroup %s still creating", servingGroupName)
-		// A Role becoming Ready may release maxSurge, proportional-progress, or
-		// dependency budget before the whole ServingGroup is Ready. Reconcile
-		// immediately so RoleRollingUpdate can spend the newly available budget.
+		// A Role maxSurge replica makes the Role ready before the ServingGroup
+		// replica count contracts to its declared size. Reconcile immediately so
+		// RoleRollingUpdate can spend the newly available deletion budget.
 		if roleBecameRunning {
-			if requeue {
-				c.enqueueModelServing(ms)
-			}
+			c.enqueueModelServing(ms)
 		}
 	}
-	return nil
+	return revisionErr
 }
 
-func allPodRecoveryDisabled(ms *workloadv1alpha1.ModelServing) bool {
+// recoveryDisabled reports whether the controller must never delete a faulty Pod:
+// recoveryPolicy is None or restartGracePeriodSeconds is -1. A Pod deleted by
+// others is still handled by handleDeletedPod.
+func recoveryDisabled(ms *workloadv1alpha1.ModelServing) bool {
 	grace := ms.Spec.Template.RestartGracePeriodSeconds
-	return grace != nil && *grace == -1
-}
-
-// podRecoveryDisabled leaves restarted non-failed Pods to kubelet under None,
-// and preserves all Pods when restartGracePeriodSeconds is -1.
-// Missing Pods are still reconciled independently of this setting.
-func podRecoveryDisabled(ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) bool {
-	return (ms.Spec.RecoveryPolicy == workloadv1alpha1.NoneRestartPolicy && !utils.IsPodFailed(pod)) ||
-		allPodRecoveryDisabled(ms)
-}
-
-func restartGraceRemaining(ms *workloadv1alpha1.ModelServing, started time.Time) time.Duration {
-	seconds := ms.Spec.Template.RestartGracePeriodSeconds
-	if seconds == nil || *seconds <= 0 {
-		return 0
-	}
-	elapsed := time.Since(started)
-	remaining := *seconds - int64(elapsed/time.Second)
-	if remaining <= 0 {
-		return 0
-	}
-	// Recheck long waits daily without overflowing time.Duration for int64 seconds.
-	if remaining > int64(24*time.Hour/time.Second) {
-		return 24 * time.Hour
-	}
-	return time.Duration(remaining)*time.Second - elapsed%time.Second
+	return ms.Spec.RecoveryPolicy == workloadv1alpha1.NoneRestartPolicy || (grace != nil && *grace == -1)
 }
 
 func (c *ModelServingController) handleErrorPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, errPod *corev1.Pod) error {
-	return c.handleErrorPodWithEnqueue(ms, servingGroupName, errPod, true)
-}
-
-func (c *ModelServingController) handleErrorPodWithEnqueue(ms *workloadv1alpha1.ModelServing, servingGroupName string, errPod *corev1.Pod, requeue bool) error {
-	if err := c.markPodUnavailable(ms, servingGroupName, errPod); err != nil {
-		return err
-	}
-	if requeue {
+	// Recovery disabled: leave the pod to the kubelet (do not delete it), but mark it unavailable.
+	if recoveryDisabled(ms) {
+		if err := c.markPodUnavailable(ms, servingGroupName, errPod); err != nil {
+			klog.Warningf("mark pod %s unavailable: %v", errPod.Name, err)
+		}
 		c.enqueueModelServing(ms)
+		return nil
 	}
-	ctx := c.recoveryCtx
-	if ctx == nil {
-		ctx = context.Background()
+	// pod is already in the grace period and does not need to be processed for the time being.
+	key := getPodGracePeriodKey(errPod)
+	now := time.Now()
+	_, loaded := c.graceMap.LoadOrStore(key, now)
+	if loaded {
+		klog.V(4).Infof("Pod %v already in grace period", key)
+		return nil
 	}
-	return c.schedulePodRecovery(ctx, ms, errPod)
-}
-
-// A terminal Failed Pod need not emit another event when recovery is enabled.
-// Revisit it on MS reconcile without re-enqueuing the same key in a hot loop.
-func (c *ModelServingController) revisitPodRecovery(ctx context.Context, ms *workloadv1alpha1.ModelServing) error {
-	pods, err := c.podsLister.Pods(ms.Namespace).List(labels.SelectorFromSet(labels.Set{workloadv1alpha1.ModelServingNameLabelKey: ms.Name}))
-	if err != nil {
+	if err := c.markPodUnavailable(ms, servingGroupName, errPod); err != nil {
+		c.graceMap.Delete(key)
 		return err
 	}
-	for _, pod := range pods {
-		c.observePodEpisode(pod)
-		if !utils.IsOwnedByModelServingWithUID(pod, ms.UID) || pod.DeletionTimestamp != nil {
-			continue
-		}
-		if utils.IsPodRunningAndReady(pod) {
-			continue
-		}
-		group := pod.Labels[workloadv1alpha1.GroupNameLabelKey]
-		if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), group) == datastore.ServingGroupDeleting ||
-			c.store.GetRoleStatus(utils.GetNamespaceName(ms), group, utils.GetRoleName(pod), utils.GetRoleID(pod)) == datastore.RoleDeleting {
-			continue
-		}
-		if utils.IsPodFailed(pod) || utils.ContainerRestarted(pod) {
-			if err := c.schedulePodRecovery(ctx, ms, pod); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (c *ModelServingController) schedulePodRecovery(ctx context.Context, ms *workloadv1alpha1.ModelServing, errPod *corev1.Pod) error {
-	if started, arm := c.armPodEpisode(ms, errPod); arm {
-		go c.handlePodAfterGraceTime(ms, errPod, started)
-	}
+	// Wait for the grace period before processing
+	go c.handlePodAfterGraceTime(ms, errPod)
+	// ServingGroup status may change, needs reconcile
+	c.enqueueModelServing(ms)
 	return nil
 }
 
@@ -2323,123 +2374,65 @@ func (c *ModelServingController) markPodUnavailable(ms *workloadv1alpha1.ModelSe
 	return nil
 }
 
-func (c *ModelServingController) handlePodAfterGraceTime(ms *workloadv1alpha1.ModelServing, errPod *corev1.Pod, started time.Time) {
-	key := getPodGracePeriodKey(errPod)
-	// A Ready event can end this failure episode and a later failure can start
-	// another. An old task must never remove or execute the new task's wait.
-	defer c.finishPodEpisode(ms, errPod, started)
-	ctx := c.recoveryCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	for {
-		if ctx.Err() != nil {
+func (c *ModelServingController) handlePodAfterGraceTime(ms *workloadv1alpha1.ModelServing, errPod *corev1.Pod) {
+	if ms.Spec.Template.RestartGracePeriodSeconds != nil && *ms.Spec.Template.RestartGracePeriodSeconds > 0 {
+		// Wait for the grace period before making a decision
+		time.Sleep(time.Duration(*ms.Spec.Template.RestartGracePeriodSeconds) * time.Second)
+		klog.V(4).Infof("%s after grace time", errPod.Name)
+		defer c.graceMap.Delete(getPodGracePeriodKey(errPod))
+
+		newPod, err := c.podsLister.Pods(ms.Namespace).Get(errPod.Name)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				klog.V(4).Infof("pod %s has been deleted after grace time", errPod.Name)
+			} else {
+				klog.Errorf("cannot get pod %s after grace time, err: %v", errPod.Name, err)
+			}
 			return
 		}
-		if current, ok := c.graceMap.Load(key); !ok || current != started {
+		if newPod.UID != errPod.UID {
+			klog.V(4).Infof("pod %s has been replaced after grace time", errPod.Name)
 			return
 		}
-		latestMS, err := c.modelServingLister.ModelServings(ms.Namespace).Get(ms.Name)
-		if err != nil || latestMS.UID != ms.UID || latestMS.DeletionTimestamp != nil {
-			return
-		}
-		latestPod, err := c.podsLister.Pods(ms.Namespace).Get(errPod.Name)
-		if err != nil || podRecoveryDisabled(latestMS, latestPod) {
-			return
-		}
-		delay := min(restartGraceRemaining(latestMS, started), time.Second)
-		if delay <= 0 {
-			delay, err = c.recoverPodAfterGrace(ctx, ms, errPod, started)
+
+		if !utils.IsPodRunningAndReady(newPod) || inplace.Updating(newPod) {
+			// pod has not recovered after the grace period (an unfinished in-place update counts as not recovered), needs to be rebuilt
+			// After this pod has been deleted, we will rebuild the ServingGroup in deletePod function
+			err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(context.TODO(), newPod.Name, *metav1.NewPreconditionDeleteOptions(string(errPod.UID)))
 			if err != nil {
-				klog.ErrorS(err, "recheck Pod recovery after grace", "pod", errPod.Name)
-				delay = time.Second
-			} else if delay <= 0 {
+				klog.Errorf("cannot delete pod %s after grace time, err: %v", newPod.Name, err)
 				return
 			}
+			klog.V(2).Infof("%s been deleted after grace time", errPod.Name)
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-	}
-}
+	} else {
+		// grace period is not set or the grace period is 0, the deletion will be executed immediately.
+		defer c.graceMap.Delete(getPodGracePeriodKey(errPod))
 
-// Cache observations can schedule a check, but cannot authorize destruction.
-func (c *ModelServingController) recoverPodAfterGrace(ctx context.Context, ms *workloadv1alpha1.ModelServing, pod *corev1.Pod, started time.Time) (time.Duration, error) {
-	defer c.lifecycle.lock(ms.Namespace + "/" + ms.Name)()
-	episode, current := c.capturePodEpisode(ms, pod, started)
-	if !current {
-		return 0, nil
+		err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(context.TODO(), errPod.Name, *metav1.NewPreconditionDeleteOptions(string(errPod.UID)))
+		if err != nil {
+			klog.Errorf("cannot delete pod %s when it error, err: %v", errPod.Name, err)
+			return
+		}
+		klog.V(2).Infof("%s been deleted without grace time", errPod.Name)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	latestMS, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(ctx, ms.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	if latestMS.UID != ms.UID || latestMS.DeletionTimestamp != nil {
-		return 0, nil
-	}
-	if remaining := restartGraceRemaining(latestMS, started); remaining > 0 {
-		return min(remaining, time.Second), nil
-	}
-	latestPod, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	if latestPod.UID != pod.UID || latestPod.DeletionTimestamp != nil || podRecoveryDisabled(latestMS, latestPod) ||
-		!utils.IsOwnedByModelServingWithUID(latestPod, ms.UID) || utils.IsPodRunningAndReady(latestPod) ||
-		(!utils.IsPodFailed(latestPod) && !utils.ContainerRestarted(latestPod)) {
-		return 0, nil
-	}
-	if err := c.checkRolloutIntent(ctx, latestMS); err != nil {
-		return 0, err
-	}
-	if c.podDeletionPlanCoversPod(latestMS, latestPod) {
-		return time.Second, nil
-	}
-	options := metav1.NewPreconditionDeleteOptions(string(pod.UID))
-	if latestPod.ResourceVersion != "" {
-		options.Preconditions.ResourceVersion = &latestPod.ResourceVersion
-	}
-	invalidateRolloutPodSnapshot(ctx)
-	if !c.podEpisodeCurrent(ms, pod, started, episode) {
-		return 0, nil
-	}
-	err = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Delete(ctx, pod.Name, *options)
-	if apierrors.IsNotFound(err) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	// The Delete callback in this process handles the configured recovery scope.
-	return 0, nil
 }
 
 func (c *ModelServingController) handleDeletedPod(ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod) error {
-	return c.handlePodDeletionObservation(context.Background(), ms, servingGroupName, pod, true)
-}
-
-func (c *ModelServingController) handlePodDeletionObservation(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string, pod *corev1.Pod, requeue bool) error {
 	// pod is deleted due to failure or other reasons and needs to be rebuilt according to the RecoveryPolicy
 	switch ms.Spec.RecoveryPolicy {
 	case workloadv1alpha1.ServingGroupRecreate:
 		// Rebuild the entire ServingGroup directly
-		return c.deleteServingGroup(ctx, ms, servingGroupName)
+		if err := c.deleteServingGroup(context.TODO(), ms, servingGroupName); err != nil {
+			klog.Errorf("failed to delete ServingGroup %s: %v", servingGroupName, err)
+		}
 	case workloadv1alpha1.RoleRecreate:
 		// If Rolling update in RoleRecreate mode, requires re-entering the queue during the pod delete event.
 		if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting {
-			return c.deleteServingGroup(ctx, ms, servingGroupName)
+			if err := c.deleteServingGroup(context.TODO(), ms, servingGroupName); err != nil {
+				klog.Errorf("failed to delete ServingGroup %s: %v", servingGroupName, err)
+			}
+			return nil
 		} else if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupRunning {
 			// If the ServingGroup status is running when the pod fails, we need to set it to creating
 			err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName, datastore.ServingGroupCreating)
@@ -2448,7 +2441,7 @@ func (c *ModelServingController) handlePodDeletionObservation(ctx context.Contex
 				return fmt.Errorf("failed to set ServingGroup %s status: %v", servingGroupName, err)
 			}
 		}
-		if err := c.DeleteRole(ctx, ms, servingGroupName, utils.GetRoleName(pod), utils.GetRoleID(pod)); err != nil {
+		if err := c.DeleteRole(context.Background(), ms, servingGroupName, utils.GetRoleName(pod), utils.GetRoleID(pod)); err != nil {
 			return err
 		}
 	case workloadv1alpha1.NoneRestartPolicy:
@@ -2456,32 +2449,35 @@ func (c *ModelServingController) handlePodDeletionObservation(ctx context.Contex
 		if err := c.markPodUnavailable(ms, servingGroupName, pod); err != nil {
 			klog.Warningf("mark pod %s unavailable: %v", pod.Name, err)
 		}
-		if requeue {
-			c.enqueueModelServing(ms)
-		}
+		c.enqueueModelServing(ms)
 	}
 	return nil
 }
 
 func (c *ModelServingController) checkServingGroupReady(ms *workloadv1alpha1.ModelServing, servingGroupName string) (bool, error) {
+	return c.checkServingGroupReadyWithContext(c.withRevisionHistory(context.Background(), ms), ms, servingGroupName)
+}
+
+func (c *ModelServingController) checkServingGroupReadyWithContext(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string) (bool, error) {
 	klog.V(4).Infof("checkServingGroupReady: modelServing=%s/%s, servingGroup=%s", ms.Namespace, ms.Name, servingGroupName)
-	// Physical deletion still reserves capacity, even with zero desired Roles.
-	if c.rolloutDeletionPending(ms, servingGroupName, "", "") {
-		return false, nil
-	}
-	roles, err := c.rolesForServingGroupReadiness(ms, servingGroupName)
+	roles, err := c.rolesForServingGroupReadinessWithContext(ctx, ms, servingGroupName)
 	if err != nil {
 		return false, err
 	}
+	expectedPods := 0
 	for _, role := range roles {
+		replicas := roleReplicas(role)
+		if replicas == 0 {
+			continue // scaled to zero: no pods expected
+		}
+		expectedPods += replicas
 		roleList, err := c.store.GetRoleList(utils.GetNamespaceName(ms), servingGroupName, role.Name)
 		if err != nil {
 			return false, err
 		}
-		expectedReplicas := roleReplicas(role)
-		if len(roleList) != expectedReplicas {
+		if len(roleList) != replicas {
 			klog.V(4).Infof("checkServingGroupReady: role %s in group %s not ready: replica count mismatch (%d/%d)",
-				role.Name, servingGroupName, len(roleList), expectedReplicas)
+				role.Name, servingGroupName, len(roleList), replicas)
 			return false, nil
 		}
 		for _, r := range roleList {
@@ -2490,116 +2486,70 @@ func (c *ModelServingController) checkServingGroupReady(ms *workloadv1alpha1.Mod
 					role.Name, r.Name, servingGroupName, r.Status)
 				return false, nil
 			}
+			ready, err := c.checkRoleReadyInRound(ctx, ms, servingGroupName, role.Name, r.Name)
+			if err != nil || !ready {
+				return false, err
+			}
 		}
+	}
+	if expectedPods == 0 {
+		klog.V(4).Infof("checkServingGroupReady: servingGroup %s has no serving pods", servingGroupName)
+		return false, nil
 	}
 	klog.V(4).Infof("checkServingGroupReady: servingGroup %s is ready", servingGroupName)
 	return true, nil
 }
 
-func (c *ModelServingController) checkRoleReady(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) (bool, error) {
-	return c.checkRoleReadyWithContext(context.Background(), ms, servingGroupName, roleName, roleID)
-}
-
-func (c *ModelServingController) checkRoleReadyWithContext(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) (bool, error) {
-	// Readiness and template classification share the same physical snapshot.
-	pods, err := c.podsForRoleObservation(ctx, ms, servingGroupName, roleName, roleID)
+func (c *ModelServingController) checkRoleReadyInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName, roleName, roleID string) (bool, error) {
+	pods, err := c.getPodsByIndex(RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, groupName, roleName, roleID))
 	if err != nil {
-		return false, fmt.Errorf("failed to get pods for role %s/%s: %v", roleName, roleID, err)
-	}
-	if len(pods) == 0 {
-		return false, nil
-	}
-	observed := datastore.Role{Name: roleID}
-	instances, _ := c.store.GetRoleList(utils.GetNamespaceName(ms), servingGroupName, roleName)
-	for _, instance := range instances {
-		if instance.Name == roleID {
-			observed = instance
-			break
-		}
-	}
-	targetRole, revision, hash, err := c.roleTemplateForInstance(ctx, ms, servingGroupName, roleName, observed, pods)
-	if err != nil {
-		c.enqueueModelServingAfter(ms, enqueueAfter)
 		return false, err
 	}
-
-	// Calculate expected pod count for this role replica
-	// Each role replica has 1 entry pod + workerReplicas worker pods
-	expectedPods := 1 + int(targetRole.WorkerReplicas)
-
-	// Require the expected ordinals and one consistent instance template.
-	// An extra or mixed-version worker cannot hide a missing old worker.
-	runningPods := 0
-	readyNames := make(map[string]bool, len(pods))
-	for _, pod := range pods {
-		if pod.DeletionTimestamp == nil && utils.IsOwnedByModelServingWithUID(pod, ms.UID) &&
-			utils.IsPodRunningAndReady(pod) &&
-			(utils.ObjectRevision(pod) == revision || (hash != "" && utils.ObjectRoleTemplateHash(pod) == hash)) {
-			runningPods++
-			readyNames[pod.Name] = true
+	if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
+		pods, err = c.coordinatedPods(ctx, ms, labels.Set{workloadv1alpha1.GroupNameLabelKey: groupName, workloadv1alpha1.RoleLabelKey: roleName, workloadv1alpha1.RoleIDKey: roleID}.AsSelector())
+		if err != nil {
+			return false, err
 		}
 	}
-	if len(pods) != expectedPods {
-		klog.V(4).Infof("Role %s/%s: %d/%d pods present", roleName, roleID, len(pods), expectedPods)
-		return false, nil
+	instances, err := c.store.GetRoleList(utils.GetNamespaceName(ms), groupName, roleName)
+	if err != nil {
+		return false, err
 	}
-	for i := 0; i < expectedPods; i++ {
-		if !readyNames[utils.GeneratePodName(servingGroupName, roleID, i)] {
-			klog.V(4).Infof("Role %s/%s: pod ordinal %d is missing, not ready or has a different template", roleName, roleID, i)
+	for _, instance := range instances {
+		if instance.Name != roleID {
+			continue
+		}
+		if instance.Status == datastore.RoleDeleting {
 			return false, nil
 		}
+		if roleCoordination(ms) != nil && ms.ResourceVersion != "" {
+			live, pod, err := c.coordinatedLiveRole(ctx, ms, groupName, roleName, instance)
+			if err != nil || pod == nil {
+				return false, err
+			}
+			instance = live
+		}
+		role, revision, _, err := c.appliedRoleTemplate(ctx, ms, groupName, roleName, instance)
+		if err != nil {
+			return false, err
+		}
+		return rolePodsComplete(ms, groupName, roleID, role, revision, pods, true), nil
 	}
-
-	if runningPods != expectedPods {
-		// the number of running pods does not reach the expected number
-		klog.V(4).Infof("Role %s/%s: %d/%d pods running", roleName, roleID, runningPods, expectedPods)
-		return false, nil
-	}
-
-	klog.V(4).Infof("Role %s/%s: all %d pods are running", roleName, roleID, runningPods)
-	return true, nil
+	return false, nil
 }
 
-// rolesForServingGroupReadiness returns the Role templates that should be used
-// to evaluate the readiness of a ServingGroup. RoleRollingUpdate always uses
-// the current templates because Roles are updated independently. During a
-// ServingGroupRollingUpdate, a partition-protected ServingGroup may still run
-// an older revision whose pod layout differs from the current spec, so its
-// templates are loaded from the corresponding ControllerRevision and overlaid
-// with the latest independently scalable replica counts.
-func (c *ModelServingController) rolesForServingGroupReadiness(ms *workloadv1alpha1.ModelServing, servingGroupName string) ([]workloadv1alpha1.Role, error) {
-	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+// Role mode uses current instance counts; each instance's worker layout is
+// resolved separately. SG mode uses its applied snapshot with current counts.
+func (c *ModelServingController) rolesForServingGroupReadiness(ms *workloadv1alpha1.ModelServing, groupName string) ([]workloadv1alpha1.Role, error) {
+	return c.rolesForServingGroupReadinessWithContext(c.withRevisionHistory(context.Background(), ms), ms, groupName)
+}
 
+func (c *ModelServingController) rolesForServingGroupReadinessWithContext(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string) ([]workloadv1alpha1.Role, error) {
 	if ms.Spec.RolloutStrategy != nil && ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate {
 		return ms.Spec.Template.Roles, nil
 	}
-	partition, _, err := c.getPartition(modelServingPartition(ms), modelServingReplicas(ms))
-	if err != nil {
-		return nil, fmt.Errorf("failed to resolve partition for ServingGroup %s: %v", servingGroupName, err)
-	}
-	if partition <= 0 {
-		return ms.Spec.Template.Roles, nil
-	}
-	parentName, ordinal := utils.GetParentNameAndOrdinal(servingGroupName)
-	if ordinal < 0 || parentName != ms.Name {
-		return nil, fmt.Errorf("cannot parse ServingGroup ordinal from %s for ModelServing %s", servingGroupName, ms.Name)
-	}
-	if ordinal >= partition {
-		return ms.Spec.Template.Roles, nil
-	}
-	revision, ok := c.store.GetServingGroupRevision(utils.GetNamespaceName(ms), servingGroupName)
-	if ok {
-		revision = c.revisionForServingGroup(context.Background(), ms, datastore.ServingGroup{Name: servingGroupName, Revision: revision})
-	}
-	if !ok || revision == "" || revision == utils.ModelServingRevision(ms) {
-		return ms.Spec.Template.Roles, nil
-	}
-	roles, err := c.revisionHistory(lookupCtx, ms).roles(lookupCtx, revision)
-	if err != nil {
-		return nil, err
-	}
-	return mergeLatestRoleReplicas(roles, ms.Spec.Template.Roles), nil
+	revision, _ := c.store.GetServingGroupRevision(utils.GetNamespaceName(ms), groupName)
+	return c.revisionHistory(ctx, ms).roles(ctx, revision)
 }
 
 func (c *ModelServingController) isServingGroupOutdated(group datastore.ServingGroup, namespace, newRevision string) bool {
@@ -2632,7 +2582,8 @@ func (c *ModelServingController) getModelServingByChildResource(resource metav1.
 	return ms, servingGroupName, nil
 }
 
-// shouldSkipHandling checks if a pod should be skipped based on owner mismatch or revision mismatch
+// shouldSkipHandling checks if an object should be skipped because it is not
+// owned by the ModelServing or does not carry a controller-generated identity.
 func (c *ModelServingController) shouldSkipHandling(ms *workloadv1alpha1.ModelServing, servingGroupName string, obj metav1.Object) bool {
 	if !utils.IsOwnedByModelServingWithUID(obj, ms.UID) {
 		// If the pod is not owned by the ModelServing, we do not need to handle it.
@@ -2640,7 +2591,26 @@ func (c *ModelServingController) shouldSkipHandling(ms *workloadv1alpha1.ModelSe
 			obj.GetNamespace(), obj.GetName(), ms.Namespace, ms.Name)
 		return true
 	}
+	if !hasGeneratedIdentity(ms, servingGroupName, obj.GetLabels()) {
+		klog.Warningf("object %s/%s has a ServingGroup or Role identity not generated for ModelServing %s/%s, skip handling",
+			obj.GetNamespace(), obj.GetName(), ms.Namespace, ms.Name)
+		return true
+	}
 	return false
+}
+
+// hasGeneratedIdentity reports whether the ServingGroup and optional Role ID
+// have the "<parent>-<ordinal>" form generated by the controller.
+func hasGeneratedIdentity(ms *workloadv1alpha1.ModelServing, servingGroupName string, labels map[string]string) bool {
+	if parent, ordinal := utils.GetParentNameAndOrdinal(servingGroupName); parent != ms.Name || ordinal < 0 {
+		return false
+	}
+	roleID, ok := labels[workloadv1alpha1.RoleIDKey]
+	if !ok {
+		return true
+	}
+	parent, ordinal := utils.GetParentNameAndOrdinal(roleID)
+	return parent == labels[workloadv1alpha1.RoleLabelKey] && ordinal >= 0
 }
 
 func getMetaObject(obj interface{}) metav1.Object {
@@ -2667,80 +2637,17 @@ func isOwnedByModelServing(metaObj metav1.Object) bool {
 	return false
 }
 
-func isLabeledForModelServing(metaObj metav1.Object) bool {
-	modelServingName, servingGroupName, ok := utils.GetModelServingAndGroupByLabel(metaObj.GetLabels())
-	return ok && modelServingName != "" && servingGroupName != ""
-}
-
 // handleDeletionInProgress checks and handles deletion states for ServingGroup or Role.
 // Returns true if the resource deletion is already in progress and the caller should stop further handling.
 func (c *ModelServingController) handleDeletionInProgress(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) bool {
-	// check ServingGroup status
-	if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting {
-		// ServingGroup is already in the deletion process, only checking whether the deletion is completed
-		if c.isServingGroupDeleted(ms, servingGroupName) {
-			// ServingGroup has been deleted, so the storage needs to be updated and need to reconcile.
-			klog.V(2).Infof("servingGroup %s has been deleted", servingGroupName)
-
-			if err := c.runServingGroupDeletePlugins(context.TODO(), ms, servingGroupName); err != nil {
-				klog.Errorf("failed to execute OnServingGroupDelete hook: %v", err)
-			}
-
-			c.clearDeletionPlan(ms, deleteGroupScope, servingGroupName, "", "")
-			c.forgetKnownMemberScope(ms, servingGroupName, "", "")
-			c.store.DeleteServingGroup(utils.GetNamespaceName(ms), servingGroupName)
-			c.enqueueModelServing(ms)
-		}
+	// Informer callbacks must not discard the identities needed by cleanup. Only
+	// the workqueue finalizes deletion after all cleanup requests were accepted.
+	if c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName) == datastore.ServingGroupDeleting ||
+		(roleName != "" && roleID != "" && c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID) == datastore.RoleDeleting) {
+		c.enqueueModelServing(ms)
 		return true
 	}
-
-	if roleName != "" && roleID != "" {
-		// check role status
-		if c.store.GetRoleStatus(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID) == datastore.RoleDeleting {
-			if c.reconcileDeletingRole(context.TODO(), ms, servingGroupName, roleName, roleID) {
-				// This entry point is used only by deletion callbacks, outside
-				// the main reconcile's group/Role iteration and under its lock.
-				if err := c.forgetEmptyServingGroups(context.TODO(), ms, ""); err != nil {
-					klog.ErrorS(err, "Failed to retire empty ServingGroups after Role deletion", "modelServing", klog.KObj(ms))
-					c.enqueueModelServingAfter(ms, enqueueAfter)
-				}
-			}
-			return true
-		}
-	}
-
 	return false
-}
-
-func (c *ModelServingController) reconcileDeletingRole(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) bool {
-	if c.isRoleDeleted(ms, servingGroupName, roleName, roleID) {
-		return c.completeRoleDeletion(ctx, ms, servingGroupName, roleName, roleID, "cache")
-	}
-	if c.shouldLiveCheckRoleDeletion(ms, servingGroupName, roleName, roleID) {
-		deleted, err := c.isRoleDeletedLive(ctx, ms, servingGroupName, roleName, roleID)
-		if err != nil {
-			klog.Warningf("failed live check for deleting role %s/%s/%s in ModelServing %s/%s: %v", servingGroupName, roleName, roleID, ms.Namespace, ms.Name, err)
-		} else if deleted {
-			return c.completeRoleDeletion(ctx, ms, servingGroupName, roleName, roleID, "live check")
-		}
-	}
-	c.enqueueModelServingAfter(ms, roleDeletionRecheckDelay)
-	return false
-}
-
-func (c *ModelServingController) completeRoleDeletion(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID, source string) bool {
-	if err := c.runRoleDeletePlugins(ctx, ms, servingGroupName, roleName, roleID); err != nil {
-		klog.Errorf("failed to execute OnRoleDelete hook while completing role %s/%s/%s after %s: %v", servingGroupName, roleName, roleID, source, err)
-		c.enqueueModelServingAfter(ms, roleDeletionRecheckDelay)
-		return false
-	}
-	klog.V(2).Infof("role %s of servingGroup %s has been deleted after %s", roleID, servingGroupName, source)
-	c.clearDeletionPlan(ms, deleteRoleScope, servingGroupName, roleName, roleID)
-	c.forgetKnownMemberScope(ms, servingGroupName, roleName, roleID)
-	c.store.DeleteRole(utils.GetNamespaceName(ms), servingGroupName, roleName, roleID)
-	c.clearRoleDeletionProgress(ms, servingGroupName, roleName, roleID)
-	c.enqueueModelServing(ms)
-	return true
 }
 
 func (c *ModelServingController) isServingGroupDeleted(ms *workloadv1alpha1.ModelServing, servingGroupName string) bool {
@@ -2764,34 +2671,7 @@ func (c *ModelServingController) isServingGroupDeleted(ms *workloadv1alpha1.Mode
 			return false
 		}
 	}
-	return len(filterPodGroupsOwnedByModelServing(pgs, ms.UID)) == 0 && len(filterPodsOwnedByModelServing(pods, ms.UID)) == 0
-}
-
-func filterPodsOwnedByModelServing(pods []*corev1.Pod, uid types.UID) []*corev1.Pod {
-	owned := make([]*corev1.Pod, 0, len(pods))
-	for _, pod := range pods {
-		if isOwnedByCurrentModelServing(pod, uid) {
-			owned = append(owned, pod)
-		}
-	}
-	return owned
-}
-
-func filterPodGroupsOwnedByModelServing(podGroups []*schedulingv1beta1.PodGroup, uid types.UID) []*schedulingv1beta1.PodGroup {
-	owned := make([]*schedulingv1beta1.PodGroup, 0, len(podGroups))
-	for _, podGroup := range podGroups {
-		if isOwnedByCurrentModelServing(podGroup, uid) {
-			owned = append(owned, podGroup)
-		}
-	}
-	return owned
-}
-
-func isOwnedByCurrentModelServing(obj metav1.Object, uid types.UID) bool {
-	if uid == "" {
-		return true
-	}
-	return utils.IsOwnedByModelServingWithUID(obj, uid)
+	return len(pgs) == 0 && len(pods) == 0
 }
 
 func (c *ModelServingController) isRoleDeleted(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) bool {
@@ -2807,64 +2687,6 @@ func (c *ModelServingController) isRoleDeleted(ms *workloadv1alpha1.ModelServing
 		return false
 	}
 	return len(pods) == 0
-}
-
-func (c *ModelServingController) isRoleDeletedLive(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) (bool, error) {
-	selector := labels.SelectorFromSet(map[string]string{
-		workloadv1alpha1.GroupNameLabelKey: servingGroupName,
-		workloadv1alpha1.RoleLabelKey:      roleName,
-		workloadv1alpha1.RoleIDKey:         roleID,
-	}).String()
-	pods, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil {
-		return false, err
-	}
-	for i := range pods.Items {
-		if utils.IsOwnedByModelServingWithUID(&pods.Items[i], ms.UID) {
-			return false, nil
-		}
-	}
-	services, err := c.kubeClientSet.CoreV1().Services(ms.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil {
-		return false, err
-	}
-	for i := range services.Items {
-		if utils.IsOwnedByModelServingWithUID(&services.Items[i], ms.UID) {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-func (c *ModelServingController) shouldLiveCheckRoleDeletion(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) bool {
-	key := roleDeletionKey(ms, servingGroupName, roleName, roleID)
-	attempts := 1
-	if value, ok := c.roleDeleteMap.Load(key); ok {
-		if previous, ok := value.(int); ok {
-			attempts = previous + 1
-		}
-	}
-	c.roleDeleteMap.Store(key, attempts)
-	return attempts >= roleDeletionLiveCheckThreshold
-}
-
-func (c *ModelServingController) clearRoleDeletionProgress(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) {
-	c.roleDeleteMap.Delete(roleDeletionKey(ms, servingGroupName, roleName, roleID))
-}
-
-func roleDeletionKey(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) string {
-	return fmt.Sprintf("%s/%s/%s/%s/%s/%s", ms.Namespace, ms.Name, ms.UID, servingGroupName, roleName, roleID)
-}
-
-func modelServingKeyFromChildResource(obj metav1.Object) (string, bool) {
-	if obj == nil {
-		return "", false
-	}
-	modelServingName := obj.GetLabels()[workloadv1alpha1.ModelServingNameLabelKey]
-	if modelServingName == "" {
-		return "", false
-	}
-	return obj.GetNamespace() + "/" + modelServingName, true
 }
 
 // getPodsByIndex filter pods using the informer indexer.
@@ -2926,69 +2748,14 @@ func (c *ModelServingController) getPodGroupsByIndex(indexName, indexValue strin
 
 // UpdateModelServingStatus update replicas in modelServing status.
 func (c *ModelServingController) UpdateModelServingStatus(ms *workloadv1alpha1.ModelServing, revision string) error {
-	ctx := c.withRevisionHistory(context.Background(), ms)
-	rolloutPolicy, err := c.resolveRoleRolloutPolicy(ctx, ms, revision)
+	rolloutPolicy, err := c.resolveRoleRolloutPolicy(context.Background(), ms, revision)
 	if err != nil {
 		return err
 	}
-	return c.updateModelServingStatus(ctx, ms, revision, rolloutPolicy)
+	return c.updateModelServingStatus(ms, revision, rolloutPolicy)
 }
 
-// hasTemplateRolloutWork reports remaining updates in the active rollout scope.
-// A protected old Role keeps the group's full-revision accounting unchanged,
-// but does not keep UpdateInProgress active after the partition stop is reached.
-func (c *ModelServingController) hasTemplateRolloutWork(
-	ctx context.Context,
-	ms *workloadv1alpha1.ModelServing,
-	groups []datastore.ServingGroup,
-	revision string,
-	partition int,
-) (bool, error) {
-	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type != workloadv1alpha1.RoleRollingUpdate {
-		return c.hasUpdateableOutdatedServingGroup(ctx, ms, groups, revision, partition), nil
-	}
-	for _, group := range groups {
-		rolesByName, err := c.store.GetRolesByGroup(utils.GetNamespaceName(ms), group.Name)
-		if err != nil {
-			return false, err
-		}
-		for _, roleSpec := range ms.Spec.Template.Roles {
-			effectivePartition, _, err := c.getPartition(rolePartition(ms, roleSpec), roleReplicas(roleSpec))
-			if err != nil {
-				return false, fmt.Errorf("failed to resolve partition for role %s: %w", roleSpec.Name, err)
-			}
-			for _, role := range rolesByName[roleSpec.Name] {
-				_, ordinal := utils.GetParentNameAndOrdinal(role.Name)
-				if ordinal < effectivePartition {
-					continue
-				}
-				// Deleting old instances still represent unfinished work. Candidate
-				// selection's budget, readiness and coordination filters do not apply.
-				switch c.compareRoleTemplate(ctx, ms, group, roleSpec.Name, *role) {
-				case templateDifferent:
-					return true, nil
-				case templateUnknown:
-					// Unresolved history is not proof of a partition stop. Preserve
-					// the existing group classification until observations resolve.
-					if c.compareServingGroupTemplate(ctx, ms, group, revision) == templateDifferent {
-						return true, nil
-					}
-				}
-			}
-			delete(rolesByName, roleSpec.Name)
-		}
-		// Older objects may still be retiring a Role removed from the template.
-		for _, roles := range rolesByName {
-			if len(roles) > 0 {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-func (c *ModelServingController) updateModelServingStatus(
-	ctx context.Context,
+func (c *ModelServingController) updateModelServingStatusInRound(ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
 	revision string,
 	rolloutPolicy *roleRolloutPolicy,
@@ -3000,18 +2767,52 @@ func (c *ModelServingController) updateModelServingStatus(
 			return getErr
 		}
 
-		if latestMS.UID != ms.UID || latestMS.Generation != ms.Generation {
-			return fmt.Errorf("ModelServing changed during status update")
-		}
-		if _, protected := rolloutVersion(ms); protected {
-			// Keep fresh status and metadata, but calculate against this round's selected spec.
-			latestMS = latestMS.DeepCopy()
-			latestMS.Spec = ms.DeepCopy().Spec
-		}
-
 		// Calculate status based on latestMS
 		groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(latestMS))
-		if err != nil && !errors.Is(err, datastore.ErrServingGroupNotFound) {
+		if err != nil || (len(groups) == 0 && roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0) {
+			// If no groups exist, handle gracefully by setting revisions to the new revision
+			if err == nil || errors.Is(err, datastore.ErrServingGroupNotFound) {
+				copy := latestMS.DeepCopy()
+				selectorSet := labels.Set{
+					workloadv1alpha1.ModelServingNameLabelKey: latestMS.Name,
+					workloadv1alpha1.EntryLabelKey:            utils.Entry,
+				}
+				if len(latestMS.Spec.Template.Roles) > 0 {
+					roleName := latestMS.Spec.Template.Roles[0].Name
+					selectorSet[workloadv1alpha1.RoleLabelKey] = roleName
+					selectorSet[workloadv1alpha1.RoleIDKey] = utils.GenerateRoleID(roleName, 0)
+				}
+				selector := selectorSet.String()
+				conditionChanged, _ := rolloutPolicy.setCondition(copy)
+				currentRevision := revision
+				if roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0 {
+					// Removing all groups supplies no evidence that an unfinished
+					// target template completed. Retain the last completed baseline.
+					currentRevision = copy.Status.CurrentRevision
+				}
+				needsUpdate := copy.Status.CurrentRevision != currentRevision || copy.Status.UpdateRevision != revision || copy.Status.LabelSelector != selector || conditionChanged
+				// If previously there were unschedulable replicas or timestamp, we need to update the status accordingly.
+				needsUpdate = needsUpdate || copy.Status.UnschedulableReplicas != 0 || copy.Status.UnschedulableSince != nil
+				if roleCoordination(latestMS) != nil && modelServingReplicas(latestMS) == 0 {
+					needsUpdate = needsUpdate || copy.Status.Replicas != 0 || copy.Status.AvailableReplicas != 0 || copy.Status.CurrentReplicas != 0 || copy.Status.UpdatedReplicas != 0 || copy.Status.ObservedGeneration != latestMS.Generation
+					copy.Status.Replicas, copy.Status.AvailableReplicas = 0, 0
+					copy.Status.CurrentReplicas, copy.Status.UpdatedReplicas = 0, 0
+					copy.Status.ObservedGeneration = latestMS.Generation
+				}
+				if c.revisionHistory(ctx, ms).copyCollisionCount(copy) {
+					needsUpdate = true
+				}
+				if needsUpdate {
+					copy.Status.UnschedulableReplicas = 0
+					copy.Status.UnschedulableSince = nil
+					copy.Status.CurrentRevision = currentRevision
+					copy.Status.UpdateRevision = revision
+					copy.Status.LabelSelector = selector
+					_, updateErr := c.modelServingClient.WorkloadV1alpha1().ModelServings(copy.GetNamespace()).UpdateStatus(context.TODO(), copy, metav1.UpdateOptions{})
+					return updateErr
+				}
+				return nil
+			}
 			return err
 		}
 
@@ -3021,63 +2822,40 @@ func (c *ModelServingController) updateModelServingStatus(
 			return fmt.Errorf("failed to resolve rollout partition: %v", partitionErr)
 		}
 		available, updated := 0, 0
+		unschedulable := 0
+		// The time since which the oldest unschedulable group has been unschedulable.
+		var oldestUnschedulable *metav1.Time
 		progressingGroups, updatedGroups, currentGroups := []int{}, []int{}, []int{}
 		// Track revision counts to determine the most common non-updated revision (CurrentRevision)
 		revisionCount := make(map[string]int)
 		referencedRevisions := make([]string, 0, len(groups))
-		pendingSurge, err := c.hasPendingSurge(latestMS)
+		roleCountsComplete := true
+		// The last outdated unit can leave the store before its ordinal is
+		// recreated. The surge still to retire keeps the rollout open then.
+		pendingSurge, err := c.hasPendingSurge(ctx, latestMS, groups)
 		if err != nil {
-			return err
+			return fmt.Errorf("observe surge of %s: %w", utils.GetNamespaceName(latestMS), err)
 		}
-		rolloutActive, err := c.hasTemplateRolloutWork(ctx, latestMS, groups, revision, partition)
-		if err != nil {
-			return err
-		}
-		rolloutActive = pendingSurge || rolloutActive
-		// Empty logical capacity has no persistent per-group revision. Project
-		// it for counts/conditions only; subsequent nonempty creation uses the
-		// current partition and the normal historical-template resolver.
-		virtualGroups := sets.New[string]()
-		emptyGroups, err := c.emptyServingGroupStatus(latestMS, groups, revision, partition)
-		if err != nil {
-			return err
-		}
-		for _, group := range emptyGroups {
-			virtualGroups.Insert(group.Name)
-			groups = append(groups, group)
-		}
-		memberChangesPending := false
+		rolloutActive := pendingSurge || c.hasUpdateableOutdatedServingGroup(ctx, latestMS, groups, revision, partition)
 		for index := range groups {
 			group := groups[index]
 			_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-			if virtualGroups.Has(group.Name) {
-				if group.Status != datastore.ServingGroupRunning {
-					progressingGroups = append(progressingGroups, ordinal)
-					memberChangesPending = true
-					continue
-				}
-				available++
-				if group.Revision == revision {
-					updated++
-					updatedGroups = append(updatedGroups, ordinal)
-				} else {
-					currentGroups = append(currentGroups, ordinal)
-					revisionCount[group.Revision]++
-				}
-				continue
-			}
 			if group.Revision != "" {
 				referencedRevisions = append(referencedRevisions, group.Revision)
 			}
-			// Independent Role updates can leave multiple observed revisions in
-			// one group. Preserve every live snapshot for comparison and recovery.
-			rolesByName, rolesErr := c.store.GetRolesByGroup(utils.GetNamespaceName(latestMS), group.Name)
-			if rolesErr != nil {
-				return rolesErr
+			// Role mode can advance the group while unchanged Roles still use older history.
+			roles, err := c.store.GetRolesByGroup(utils.GetNamespaceName(latestMS), group.Name)
+			if err != nil {
+				return fmt.Errorf("collect Role revision references for %s: %w", group.Name, err)
 			}
-			for _, roles := range rolesByName {
-				for _, role := range roles {
-					if role.Revision != "" {
+			for _, desired := range latestMS.Spec.Template.Roles {
+				if len(roles[desired.Name]) != roleReplicas(desired) {
+					roleCountsComplete = false
+				}
+			}
+			for _, instances := range roles {
+				for _, role := range instances {
+					if role != nil && role.Revision != "" {
 						referencedRevisions = append(referencedRevisions, role.Revision)
 					}
 				}
@@ -3091,21 +2869,33 @@ func (c *ModelServingController) updateModelServingStatus(
 				continue
 			}
 
-			groupReady := false
-			if ok, err := c.checkServingGroupReady(latestMS, group.Name); ok && err == nil {
+			if group.Status == datastore.ServingGroupRunning && roleCoordination(latestMS) == nil {
+				available = available + 1
+			} else if ok, err := c.checkServingGroupReadyWithContext(ctx, latestMS, group.Name); ok && err == nil {
 				// some scenarios, pod events may not trigger group status updates, such as role scaling down.
 				err = c.store.UpdateServingGroupStatus(utils.GetNamespaceName(latestMS), group.Name, datastore.ServingGroupRunning)
 				if err != nil {
 					return fmt.Errorf("failed to set servingGroup %s status: %v", group.Name, err)
 				}
-				groupReady = true
-				available++
+				available = available + 1
 				klog.V(2).Infof("Update servingGroup %s status to Running", group.Name)
-			}
-			membersPending := c.groupMembersPending(latestMS, group.Name)
-			memberChangesPending = memberChangesPending || membersPending
-			if !groupReady || membersPending {
+			} else {
+				if roleCoordination(latestMS) != nil && group.Status == datastore.ServingGroupRunning {
+					if err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(latestMS), group.Name, datastore.ServingGroupCreating); err != nil {
+						return err
+					}
+				}
 				progressingGroups = append(progressingGroups, ordinal)
+				since, isUnschedulable, err := c.servingGroupUnschedulableSince(latestMS, group.Name)
+				if err != nil {
+					return fmt.Errorf("failed to check whether servingGroup %s is unschedulable: %v", group.Name, err)
+				}
+				if isUnschedulable {
+					unschedulable++
+					if since != nil && (oldestUnschedulable == nil || since.Before(oldestUnschedulable)) {
+						oldestUnschedulable = since
+					}
+				}
 			}
 
 			if c.compareServingGroupTemplate(ctx, latestMS, group, revision) == templateEquivalent {
@@ -3123,23 +2913,25 @@ func (c *ModelServingController) updateModelServingStatus(
 		shouldUpdate := utils.SetConditionWithRolloutAndProgressState(
 			copy, progressingGroups, updatedGroups, currentGroups, rolloutActive, progressActive,
 		)
-		coordinationConditionChanged, coordinationCondition := rolloutPolicy.setCondition(copy)
-		shouldUpdate = shouldUpdate || coordinationConditionChanged
-		if updateRolloutBlockedCondition(ctx, copy) {
+		if c.revisionHistory(ctx, ms).copyCollisionCount(copy) {
 			shouldUpdate = true
 		}
+		coordinationConditionChanged, coordinationCondition := rolloutPolicy.setCondition(copy)
+		shouldUpdate = shouldUpdate || coordinationConditionChanged
 
-		// CurrentRevision records the last completed baseline, even when no
-		// live group uses it. A protected intermediate revision becoming Ready
-		// or a temporary empty group set cannot establish a new baseline.
+		// A replacement gap must not discard the baseline used by protected slots.
 		updateRevision := revision
-		currentRevision := copy.Status.CurrentRevision
-		rolloutComplete := !allRolesZero(latestMS) && !pendingSurge && !memberChangesPending && updated == replicas && available == replicas && len(groups) == replicas
-		if rolloutComplete {
-			currentRevision = updateRevision
+		var currentRevision string
+		rolloutComplete := !pendingSurge && roleCountsComplete && updated == replicas && available == replicas && len(groups) == replicas
+
+		if copy.Status.CurrentRevision != "" {
+			currentRevision = copy.Status.CurrentRevision
+			if rolloutComplete {
+				currentRevision = updateRevision
+			}
 		}
 
-		// Bootstrap only when no completed baseline has been recorded.
+		// If CurrentRevision is absent, compute it from current groups.
 		if currentRevision == "" {
 			if rolloutComplete || len(revisionCount) == 0 {
 				// All groups are updated or no groups exist
@@ -3162,8 +2954,7 @@ func (c *ModelServingController) updateModelServingStatus(
 
 		current := 0
 		for _, group := range groups {
-			if (virtualGroups.Has(group.Name) && group.Revision == currentRevision) ||
-				(currentRevision == revision && !virtualGroups.Has(group.Name) && c.compareServingGroupTemplate(ctx, latestMS, group, revision) == templateEquivalent) ||
+			if (currentRevision == revision && c.compareServingGroupTemplate(ctx, latestMS, group, revision) == templateEquivalent) ||
 				(currentRevision != revision && group.Revision == currentRevision) {
 				current++
 			}
@@ -3175,19 +2966,26 @@ func (c *ModelServingController) updateModelServingStatus(
 			copy.Status.UpdatedReplicas = int32(updated)
 			copy.Status.CurrentReplicas = int32(current)
 		}
+		if copy.Status.UnschedulableReplicas != int32(unschedulable) || !oldestUnschedulable.Equal(copy.Status.UnschedulableSince) {
+			shouldUpdate = true
+			copy.Status.UnschedulableReplicas = int32(unschedulable)
+			copy.Status.UnschedulableSince = oldestUnschedulable
+		}
 
+		revisionUpdated := false
 		if copy.Status.CurrentRevision != currentRevision || copy.Status.UpdateRevision != updateRevision {
 			shouldUpdate = true
+			revisionUpdated = true
 			copy.Status.CurrentRevision = currentRevision
 			copy.Status.UpdateRevision = updateRevision
 		}
 
-		if modelServingPartition(copy) == nil {
+		if copy.Spec.RolloutStrategy == nil || copy.Spec.RolloutStrategy.RollingUpdateConfiguration == nil || copy.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition == nil {
 			// if not set spec.RolloutStrategy.RollingUpdateConfiguration.Partition,
 			// should set currentReplicas = updatedReplicas when rolling update is over.
-			if rolloutComplete && copy.Status.UpdatedReplicas == int32(replicas) &&
-				copy.Status.AvailableReplicas == int32(replicas) &&
-				copy.Status.Replicas == int32(replicas) && copy.Status.CurrentReplicas != copy.Status.UpdatedReplicas {
+			if copy.Status.UpdatedReplicas == *copy.Spec.Replicas &&
+				copy.Status.AvailableReplicas == *copy.Spec.Replicas &&
+				copy.Status.Replicas == *copy.Spec.Replicas {
 				shouldUpdate = true
 				copy.Status.CurrentReplicas = copy.Status.UpdatedReplicas
 			}
@@ -3231,18 +3029,30 @@ func (c *ModelServingController) updateModelServingStatus(
 				}
 				c.emitRoleStatusEvent(latestMS, eventType, coordinationCondition.Reason, coordinationCondition.Message)
 			}
+			// Clean up old revisions only after roles have been updated (revision status changed)
+			if revisionUpdated && !progressActive && !rolloutActive && !hasProtectedReplicas(latestMS) && c.revisionHistory(ctx, ms).errors() == nil {
+				if cleanupErr := utils.CleanupOldControllerRevisions(context.TODO(), c.kubeClientSet, copy, referencedRevisions...); cleanupErr != nil {
+					klog.Warningf("Failed to cleanup old ControllerRevisions after updating revision status for ModelServing %s/%s: %v", copy.Namespace, copy.Name, cleanupErr)
+				}
+			}
 		}
 
-		if memberChangesPending {
-			// Retry incomplete scaling even when empty groups or status-only
-			// updates provide no subsequent Pod event.
-			c.enqueueModelServingAfter(ms, enqueueAfter)
-		}
-
-		// Retry cleanup even when status has already converged. The last Pod
-		// reference may disappear later, or a previous cleanup may have failed.
-		return utils.CleanupOldControllerRevisions(ctx, c.kubeClientSet, copy, referencedRevisions...)
+		return nil
 	})
+}
+
+// Without a status schema extension, retain history conservatively while any
+// partition can require an absent ordinal's old revision after a restart.
+func hasProtectedReplicas(ms *workloadv1alpha1.ModelServing) bool {
+	if partition := modelServingPartition(ms); partition != nil && partition.String() != "0" && partition.String() != "0%" {
+		return true
+	}
+	for _, role := range ms.Spec.Template.Roles {
+		if partition := rolePartition(ms, role); partition != nil && partition.String() != "0" && partition.String() != "0%" {
+			return true
+		}
+	}
+	return false
 }
 
 // getPartition resolves an absolute partition from the configuration selected
@@ -3261,9 +3071,15 @@ func (c *ModelServingController) getPartition(partitionConfig *intstr.IntOrStrin
 	return partition, true, nil
 }
 
+// partitionProtected reports whether an instance's absolute ordinal is below
+// partition. Unparsable ordinals are filtered when objects are observed.
+func partitionProtected(name string, partition int) bool {
+	_, ordinal := utils.GetParentNameAndOrdinal(name)
+	return ordinal < partition
+}
+
 func modelServingPartition(ms *workloadv1alpha1.ModelServing) *intstr.IntOrString {
-	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate ||
-		ms.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
+	if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.Type == workloadv1alpha1.RoleRollingUpdate || ms.Spec.RolloutStrategy.RollingUpdateConfiguration == nil {
 		return nil
 	}
 	return ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition
@@ -3318,50 +3134,121 @@ func forEachMissingOrdinal(expectedCount int, existingOrdinals []int, limit int,
 	}
 }
 
-// scaleDownServingGroups applies explicit replica reduction to the supplied
-// population. Partition protects template rollout, never scale-down selection.
+// scaleDownServingGroups scales down the ServingGroups to the expected count with two-level priority-based selection:
+// 1. Primary: Unschedulable groups are deleted first, then the other not-ready groups (Creating, NotFound)
+// 2. Secondary: Among groups with same status, lower deletion cost = delete first
+// Partition protects templates, not explicit replica-count decreases.
 func (c *ModelServingController) scaleDownServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupList []datastore.ServingGroup, expectedCount int) error {
-	scores := make([]ServingGroupWithScore, 0, len(servingGroupList))
+	// Calculate scores for all servingGroups first
+	allScores := make([]ServingGroupWithScore, 0, len(servingGroupList))
 	for _, group := range servingGroupList {
-		if group.Status == datastore.ServingGroupDeleting || c.rolloutDeletionPending(ms, group.Name, "", "") {
+		if group.Status == datastore.ServingGroupDeleting {
 			continue
 		}
-		scores = append(scores, c.calculateServingGroupScore(ms, group.Name))
+		scoreInfo := c.calculateServingGroupScore(ms, group.Name)
+		allScores = append(allScores, scoreInfo)
 	}
-	slices.SortFunc(scores, func(a, b ServingGroupWithScore) int {
+
+	// Sort by priority tuple: (priority, deletionCost, index).
+	// Lower priority value = higher deletion priority (delete first)
+	// Lower deletion cost = higher deletion priority
+	// Higher index = higher deletion priority (backward compatibility)
+	sortGroups := func(a, b ServingGroupWithScore) int {
+		// Primary: Sort by priority (not-ready first)
 		if a.Priority != b.Priority {
-			return cmp.Compare(a.Priority, b.Priority)
+			return cmp.Compare(a.Priority, b.Priority) // Ascending: lower priority (not-ready) first
 		}
+
+		// Secondary: Among groups with same priority, lower deletion cost comes first
 		if a.DeletionCost != b.DeletionCost {
-			return cmp.Compare(a.DeletionCost, b.DeletionCost)
+			return cmp.Compare(a.DeletionCost, b.DeletionCost) // Ascending: lower cost first
 		}
-		return cmp.Compare(b.Index, a.Index)
-	})
-	for _, target := range scores[:max(0, len(scores)-expectedCount)] {
-		if err := c.deleteServingGroup(ctx, ms, target.Name); err != nil {
-			return err
+
+		// Tertiary: Higher index comes first (backward compatibility)
+		return cmp.Compare(b.Index, a.Index) // Descending: higher indices first
+	}
+
+	slices.SortFunc(allScores, sortGroups)
+
+	totalToDelete := max(0, len(allScores)-expectedCount)
+
+	var err []error
+	for i := 0; i < totalToDelete; i++ {
+		targetGroup := allScores[i]
+		klog.V(2).Infof("Scaling down serving group %s (priority: %d, deletion cost: %d, index: %d)",
+			targetGroup.Name, targetGroup.Priority, targetGroup.DeletionCost, targetGroup.Index)
+		if e := c.deleteServingGroup(ctx, ms, targetGroup.Name); e != nil {
+			err = append(err, e)
 		}
 	}
+
+	if len(err) > 0 {
+		return errors.Join(err...)
+	}
+
 	return nil
 }
 
 func (c *ModelServingController) buildPluginChain(ms *workloadv1alpha1.ModelServing) (*plugins.Chain, error) {
-	if ms == nil || len(ms.Spec.Plugins) == 0 {
+	if ms == nil {
 		return nil, nil
 	}
-	if c.pluginsRegistry == nil {
-		return nil, fmt.Errorf("plugin registry is not initialized")
+	var chain *plugins.Chain
+	if len(ms.Spec.Plugins) > 0 {
+		if c.pluginsRegistry == nil {
+			return nil, fmt.Errorf("plugin registry is not initialized")
+		}
+		var err error
+		chain, err = plugins.NewChain(c.pluginsRegistry, ms.Spec.Plugins)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return plugins.NewChain(c.pluginsRegistry, ms.Spec.Plugins)
+	// Managed plugins run after the configured ones so they observe user plugin output.
+	if drainPlugin := plugins.NewDrainPlugin(ms); drainPlugin != nil {
+		chain = chain.WithManagedPlugin(drainPlugin, nil)
+	}
+	// The managed ModelExpress plugin runs last.
+	if mxPlugin := plugins.NewModelExpressPlugin(ms, c.modelExpressServerAddress); mxPlugin != nil {
+		chain = chain.WithManagedPlugin(mxPlugin, plugins.ModelExpressPluginScope(ms))
+	}
+	return chain, nil
+}
+
+func (c *ModelServingController) runModelServingSyncPlugins(ctx context.Context, ms *workloadv1alpha1.ModelServing) error {
+	chain, err := c.buildPluginChain(ms)
+	if err != nil {
+		return fmt.Errorf("build plugin chain: %w", err)
+	}
+	if chain == nil {
+		return nil
+	}
+	res := chain.OnModelServingSync(ctx, &plugins.HookRequest{
+		ModelServing:  ms,
+		KubeClient:    c.kubeClientSet,
+		ServiceLister: c.servicesLister,
+	})
+
+	if res.Err != nil {
+		if !res.Continue {
+			return fmt.Errorf("run OnModelServingSync for ModelServing %s/%s: %w", ms.Namespace, ms.Name, res.Err)
+		}
+		klog.Errorf("ModelServing %s/%s OnModelServingSync failed (continuing reconcile): %v", ms.Namespace, ms.Name, res.Err)
+	}
+
+	if res.RequeueAfter > 0 {
+		c.enqueueModelServingAfter(ms, res.RequeueAfter)
+	}
+	return nil
 }
 
 func (c *ModelServingController) runRoleDeletePlugins(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName, roleName, roleID string) error {
-	if c.pluginsRegistry == nil {
-		return fmt.Errorf("plugin registry is not initialized")
-	}
-	chain, err := plugins.NewRoleDeleteChain(c.pluginsRegistry, ms.Spec.Plugins)
+	chain, err := c.buildPluginChain(ms)
 	if err != nil {
 		return fmt.Errorf("build Role delete plugin chain: %w", err)
+	}
+	if chain == nil {
+		return nil
 	}
 	_, roleIndex := utils.GetParentNameAndOrdinal(roleID)
 	var role *workloadv1alpha1.Role
@@ -3371,57 +3258,38 @@ func (c *ModelServingController) runRoleDeletePlugins(ctx context.Context, ms *w
 			break
 		}
 	}
+	cleanup, _ := c.roleCleanups.LoadOrStore(auxiliaryCleanupKey{ms.UID, groupName, roleName, roleID}, &plugins.RoleCleanup{})
 	return chain.OnRoleDelete(ctx, &plugins.HookRequest{
-		ModelServing:    ms,
-		ServingGroup:    groupName,
-		RoleName:        roleName,
-		RoleID:          roleID,
-		RoleIndex:       roleIndex,
-		Role:            role,
-		KubeClient:      c.kubeClientSet,
-		PodLister:       c.podsLister,
-		ConfigMapLister: c.configMapsLister,
-		ServiceLister:   c.servicesLister,
-	})
-}
-
-func (c *ModelServingController) runServingGroupDeletePlugins(ctx context.Context, ms *workloadv1alpha1.ModelServing, groupName string) error {
-	chain, err := c.buildPluginChain(ms)
-	if err != nil {
-		return fmt.Errorf("build ServingGroup delete plugin chain: %w", err)
-	}
-	if chain == nil {
-		return nil
-	}
-	return chain.OnServingGroupDelete(ctx, &plugins.HookRequest{
-		ModelServing:    ms,
-		ServingGroup:    groupName,
-		KubeClient:      c.kubeClientSet,
-		ConfigMapLister: c.configMapsLister,
-		ServiceLister:   c.servicesLister,
+		Cleanup:       cleanup.(*plugins.RoleCleanup),
+		ModelServing:  ms,
+		ServingGroup:  groupName,
+		RoleName:      roleName,
+		RoleID:        roleID,
+		RoleIndex:     roleIndex,
+		Role:          role,
+		KubeClient:    c.kubeClientSet,
+		ServiceLister: c.servicesLister,
 	})
 }
 
 func (c *ModelServingController) CreatePodsForServingGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupIndex int, revision string, roles []workloadv1alpha1.Role) error {
 	servingGroupName := utils.GenerateServingGroupName(ms.Name, servingGroupIndex)
+	if cfg := utils.ParseDrainConfig(ms); cfg.Invalid {
+		c.recorder.Event(ms, corev1.EventTypeWarning, "InvalidDrainTimeout", cfg.Reason)
+	}
 	for _, role := range roles {
-		surgeScope := ""
-		if servingGroupIndex >= modelServingReplicas(ms) {
-			surgeScope = surgeServingGroup
+		roleTemplateHash, err := utils.RoleRevisionHash(ms, role.Name)
+		if err != nil {
+			return err
 		}
-		replicas := roleReplicas(role)
+		replicas := int(*role.Replicas)
 		for i := 0; i < replicas; i++ {
-			applied, roleRevision, err := c.roleTemplateForNewReplica(ctx, ms, role, i, revision)
-			if err != nil {
-				return err
-			}
-			roleTemplateHash := utils.CalRoleTemplateHash(applied)
-			err = c.CreatePodsByRole(ctx, *applied.DeepCopy(), ms, i, servingGroupIndex, roleRevision, roleTemplateHash, surgeScope)
+			appliedHash, err := c.createPodsByRole(ctx, *role.DeepCopy(), ms, i, servingGroupIndex, revision, roleTemplateHash)
 			if err != nil {
 				return err
 			}
 			roleID := utils.GenerateRoleID(role.Name, i)
-			c.store.AddRole(utils.GetNamespaceName(ms), servingGroupName, role.Name, roleID, roleRevision, roleTemplateHash)
+			c.store.AddRole(utils.GetNamespaceName(ms), servingGroupName, role.Name, roleID, revision, appliedHash)
 			// Emit event for new role entering Creating state
 			message := fmt.Sprintf("Role %s/%s in ServingGroup %s is now Creating", role.Name, roleID, servingGroupName)
 			c.emitRoleStatusEvent(ms, corev1.EventTypeNormal, "RoleCreating", message)
@@ -3430,31 +3298,82 @@ func (c *ModelServingController) CreatePodsForServingGroup(ctx context.Context, 
 	return nil
 }
 
-func (c *ModelServingController) CreatePodsByRole(ctx context.Context, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing, roleIndex int, servingGroupOrdinal int, revision string, roleTemplateHash string, surgeScope string) error {
-	servingGroupName := utils.GenerateServingGroupName(ms.Name, servingGroupOrdinal)
-	// TODO(hzxuzhonghu): build the plugin chain only once per ModelServing
-	// This is not critical now, so we leave it for future optimization.
-	// Scheduler/plugins are fixed for this owner. The caller separately resolves
-	// the Role template from history when recovering a protected replica.
-	chain, err := c.buildPluginChain(ms)
-	if err != nil {
-		return fmt.Errorf("build plugin chain: %w", err)
+func (c *ModelServingController) CreatePodsByRole(ctx context.Context, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing, roleIndex int, servingGroupOrdinal int, revision string, roleTemplateHash string) error {
+	_, err := c.createPodsByRole(ctx, role, ms, roleIndex, servingGroupOrdinal, revision, roleTemplateHash)
+	return err
+}
+
+// Return the hash actually rendered so new Role store records and Pod identity
+// agree even when a v1 snapshot normalizes an otherwise equivalent template.
+func (c *ModelServingController) createPodsByRole(ctx context.Context, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing, roleIndex int, servingGroupOrdinal int, revision string, _ string) (string, error) {
+	if revision == c.revisionTarget(ctx, ms) {
+		if err := c.ensureTargetRevision(ctx, ms, revision); err != nil {
+			return "", err
+		}
 	}
+	applicable, err := c.modelServingForRevision(ctx, ms, revision)
+	if err != nil {
+		return "", err
+	}
+	role, err = historicalRole(applicable, role.Name, revision)
+	if err != nil {
+		return "", err
+	}
+	hash, err := utils.RoleRevisionHash(applicable, role.Name)
+	if err != nil {
+		return "", err
+	}
+	chain, err := c.buildPluginChain(applicable)
+	if err != nil {
+		return "", err
+	}
+	servingGroupName := utils.GenerateServingGroupName(applicable.Name, servingGroupOrdinal)
 	roleID := utils.GenerateRoleID(role.Name, roleIndex)
-	if err := c.checkPendingPodDeletion(ms, servingGroupName, role.Name, roleID); err != nil {
+	if err := c.runRoleSyncPlugins(ctx, chain, applicable, servingGroupName, &role, roleID); err != nil {
+		return "", fmt.Errorf("sync plugins for Role %s/%s in ServingGroup %s: %w", role.Name, roleID, servingGroupName, err)
+	}
+	return hash, c.createPodsByRoleWithContext(ctx, role, applicable, roleIndex, servingGroupOrdinal, revision, hash, chain)
+}
+
+// runRoleSyncPlugins ensures Role-scoped resources, such as headless Services,
+// exist before any Pod of the Role is created or recreated.
+func (c *ModelServingController) runRoleSyncPlugins(ctx context.Context, chain *plugins.Chain, ms *workloadv1alpha1.ModelServing, servingGroupName string, role *workloadv1alpha1.Role, roleID string) error {
+	if chain == nil {
+		return nil
+	}
+	_, roleIndex := utils.GetParentNameAndOrdinal(roleID)
+	if err := chain.OnRoleSync(ctx, &plugins.HookRequest{
+		ModelServing:  ms,
+		ServingGroup:  servingGroupName,
+		RoleName:      role.Name,
+		RoleID:        roleID,
+		RoleIndex:     roleIndex,
+		Role:          role.DeepCopy(),
+		KubeClient:    c.kubeClientSet,
+		ServiceLister: c.servicesLister,
+	}); err != nil {
+		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "PluginError", err.Error())
 		return err
 	}
-	instance, err := c.instanceAnnotations(ctx, ms, servingGroupName, role.Name, roleID)
-	if err != nil {
-		return err
-	}
+	return nil
+}
+
+func (c *ModelServingController) createPodsByRoleWithContext(ctx context.Context, role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServing, roleIndex, servingGroupOrdinal int, revision, roleTemplateHash string, chain *plugins.Chain) error {
+	// Pod rendering mutates nested container fields; never alter revision inputs.
+	role = *role.DeepCopy()
+	servingGroupName := utils.GenerateServingGroupName(ms.Name, servingGroupOrdinal)
+	roleID := utils.GenerateRoleID(role.Name, roleIndex)
 	entryPod := utils.GenerateEntryPod(role, ms, servingGroupName, roleID, revision, roleTemplateHash)
-	setInstanceAnnotations(entryPod, instance)
-	setSurgeScope(entryPod, surgeScope)
 	taskName := c.podGroupManager.GenerateTaskName(role.Name, roleIndex)
 	c.podGroupManager.AnnotatePodWithPodGroup(entryPod, ms, servingGroupName, taskName)
 	if err := c.createPod(ctx, ms, servingGroupName, role.Name, roleID, role.DeepCopy(), entryPod, true, chain, "entry"); err != nil {
 		return err
+	}
+	if roleCoordination(ms) != nil {
+		// The accepted entry has already started this Role, even if a worker
+		// creation fails. Keep it in the rollout ledger and retry its missing
+		// members rather than issuing another start or skipping its ordinal.
+		c.store.AddRole(utils.GetNamespaceName(ms), servingGroupName, role.Name, roleID, revision, roleTemplateHash)
 	}
 	if role.WorkerReplicas > 0 && role.WorkerTemplate == nil {
 		klog.Errorf("WorkerTemplate is required when workerReplicas > 0 for role %s. This should have been caught by webhook validation.", role.Name)
@@ -3463,14 +3382,12 @@ func (c *ModelServingController) CreatePodsByRole(ctx context.Context, role work
 
 	for i := 1; i <= int(role.WorkerReplicas); i++ {
 		workerPod := utils.GenerateWorkerPod(role, ms, servingGroupName, roleID, i, revision, roleTemplateHash)
-		setInstanceAnnotations(workerPod, instance)
-		setSurgeScope(workerPod, surgeScope)
 		c.podGroupManager.AnnotatePodWithPodGroup(workerPod, ms, servingGroupName, taskName)
 		if err := c.createPod(ctx, ms, servingGroupName, role.Name, roleID, role.DeepCopy(), workerPod, false, chain, "worker"); err != nil {
 			return err
 		}
 	}
-	return c.markRoleCreated(ctx, ms, servingGroupName, role.Name, roleID)
+	return nil
 }
 
 func (c *ModelServingController) createPod(
@@ -3485,103 +3402,87 @@ func (c *ModelServingController) createPod(
 	chain *plugins.Chain,
 	roleKind string,
 ) error {
-	// Preserve controller-issued identity across plugin mutation. In particular,
-	// an annotation in user input is not an accepted deletion operation.
-	instance := map[string]string{
-		groupInstanceAnnotation: pod.Annotations[groupInstanceAnnotation],
-		roleInstanceAnnotation:  pod.Annotations[roleInstanceAnnotation],
-	}
-	surgeScope := pod.Annotations[surgeAnnotation]
 	if chain != nil {
 		req := &plugins.HookRequest{
-			ModelServing:    ms,
-			ServingGroup:    servingGroupName,
-			RoleName:        roleName,
-			RoleID:          roleID,
-			Role:            role,
-			IsEntry:         isEntry,
-			Pod:             pod,
-			PodLister:       c.podsLister,
-			ConfigMapLister: c.configMapsLister,
-			KubeClient:      c.kubeClientSet,
-			ServiceLister:   c.servicesLister,
+			ModelServing:  ms,
+			ServingGroup:  servingGroupName,
+			RoleName:      roleName,
+			RoleID:        roleID,
+			Role:          role,
+			IsEntry:       isEntry,
+			Pod:           pod,
+			KubeClient:    c.kubeClientSet,
+			ServiceLister: c.servicesLister,
 		}
 		if err := chain.OnPodCreate(ctx, req); err != nil {
+			c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "PluginError", err.Error())
 			return fmt.Errorf("execute OnPodCreate failed for %s pod %s: %v", roleKind, pod.Name, err)
 		}
 	}
-	setInstanceAnnotations(pod, instance)
-	setSurgeScope(pod, surgeScope)
 
-	if err := c.checkRolloutIntent(ctx, ms); err != nil {
-		return err
+	if roleCoordination(ms) != nil {
+		delete(pod.Annotations, surgeAnnotation)
+		temporary, _ := ctx.Value(coordinatedSurgeKey{}).(bool)
+		if !temporary && c.podsInformer != nil {
+			existing, err := c.getPodsByIndex(RoleIDKey, fmt.Sprintf("%s/%s/%s/%s", ms.Namespace, servingGroupName, roleName, roleID))
+			if err != nil {
+				return err
+			}
+			for _, sibling := range existing {
+				if utils.IsOwnedByModelServingWithUID(sibling, ms.UID) && sibling.Annotations[surgeAnnotation] == surgeRole {
+					temporary = true
+				}
+			}
+		}
+		if temporary {
+			setSurgeScope(pod, surgeRole)
+		}
+	} else if scope, ok := ctx.Value(surgeScopeKey{}).(string); ok {
+		setSurgeScope(pod, scope)
 	}
-	if err := c.checkPendingPodDeletion(ms, servingGroupName, roleName, roleID); err != nil {
-		return err
-	}
-	if err := c.checkKnownMembersBeforeCreate(ctx, ms, pod); err != nil {
-		return err
-	}
-	if err := c.prepareMemberCreate(ms, pod); err != nil {
-		return err
-	}
-	// Invalidate before the request: AlreadyExists and ambiguous write errors
-	// also require a fresh observation before any subsequent rollout decision.
-	invalidateRolloutPodSnapshot(ctx)
-	created, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})
-	if err == nil {
-		c.observeKnownMember(ms, created)
-	}
+	_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			existing, getErr := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			existing, getErr := c.podsLister.Pods(ms.Namespace).Get(pod.Name)
+			if getErr != nil || (roleCoordination(ms) != nil && ms.ResourceVersion != "") {
+				// A stale lister may still contain the previous owned incarnation.
+				// AlreadyExists describes the API object, which must be verified.
+				existing, getErr = c.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			}
 			if getErr != nil {
 				return fmt.Errorf("failed to verify existing %s pod %s: %v", roleKind, pod.Name, getErr)
 			}
-			ownedByCurrentModelServing := utils.IsOwnedByModelServingWithUID(existing, ms.UID)
-			if ownedByCurrentModelServing && existing.DeletionTimestamp != nil {
-				klog.V(4).Infof("%s pod %s already exists but is deleting, enqueueing to reconcile", roleKind, pod.Name)
-				c.enqueueModelServingAfter(ms, enqueueAfter)
-				return fmt.Errorf("Pod %s is still deleting", existing.Name)
-			}
-
 			existingRoleTemplateHash := utils.ObjectRoleTemplateHash(existing)
 			expectedRoleTemplateHash := utils.ObjectRoleTemplateHash(pod)
-			roleTemplateHashMatches := false
-			if ownedByCurrentModelServing && role != nil {
-				matches, matchErr := c.revisionHistory(ctx, ms).podMatchesTemplate(ctx, existing, *role, utils.ObjectRevision(pod))
-				if matchErr != nil {
-					return fmt.Errorf("verify existing %s Pod %s template: %w", roleKind, pod.Name, matchErr)
+			roleTemplateHashMatches := existingRoleTemplateHash == "" || expectedRoleTemplateHash == "" || existingRoleTemplateHash == expectedRoleTemplateHash
+			if !roleTemplateHashMatches {
+				historical, historyErr := c.revisionHistory(ctx, ms).workload(ctx, utils.ObjectRevision(existing))
+				if historyErr == nil {
+					// ms can be a protected historical workload. Do not use the
+					// reconcile cache's comparisons against the current desired spec.
+					equal, compareErr := utils.EqualRoleRevisions(existingRoleTemplateHash, expectedRoleTemplateHash, historical, ms, roleName)
+					roleTemplateHashMatches = compareErr == nil && equal
 				}
-				roleTemplateHashMatches = matches
 			}
-			identityMatches := ownedByCurrentModelServing &&
-				existing.Labels[workloadv1alpha1.ModelServingNameLabelKey] == ms.Name &&
+			state := inplace.StateOf(existing)
+			completedTarget := state != nil && state.Done && state.Revision != "" && state.Revision == c.revisionTarget(ctx, ms) && utils.ObjectRevision(existing) == state.Revision
+			inProgressTarget := state != nil && !state.Done && state.Revision != "" && state.Revision == utils.ObjectRevision(pod)
+			identityMatches := utils.IsOwnedByModelServingWithUID(existing, ms.UID) &&
 				existing.Labels[workloadv1alpha1.GroupNameLabelKey] == servingGroupName &&
 				existing.Labels[workloadv1alpha1.RoleLabelKey] == roleName &&
 				existing.Labels[workloadv1alpha1.RoleIDKey] == roleID &&
-				roleTemplateHashMatches
+				((utils.ObjectRevision(existing) == utils.ObjectRevision(pod) && roleTemplateHashMatches) || completedTarget || inProgressTarget)
 			if !identityMatches {
-				labelsMatch := existing.Labels[workloadv1alpha1.ModelServingNameLabelKey] == ms.Name &&
-					existing.Labels[workloadv1alpha1.GroupNameLabelKey] == servingGroupName &&
-					existing.Labels[workloadv1alpha1.RoleLabelKey] == roleName &&
-					existing.Labels[workloadv1alpha1.RoleIDKey] == roleID
-				if labelsMatch && !ownedByCurrentModelServing {
-					if deleteErr := c.deleteConflictingPod(ctx, ms, existing); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
-						return fmt.Errorf("failed to delete conflicting %s pod %s: %v", roleKind, pod.Name, deleteErr)
-					}
-				}
 				c.enqueueModelServingAfter(ms, enqueueAfter)
 				return fmt.Errorf("existing %s pod %s does not match expected identity: owner=%t group=%q/%q role=%q/%q roleID=%q/%q revision=%q/%q roleTemplateHash=%q/%q",
 					roleKind, pod.Name,
-					ownedByCurrentModelServing,
+					utils.IsOwnedByModelServingWithUID(existing, ms.UID),
 					existing.Labels[workloadv1alpha1.GroupNameLabelKey], servingGroupName,
 					existing.Labels[workloadv1alpha1.RoleLabelKey], roleName,
 					existing.Labels[workloadv1alpha1.RoleIDKey], roleID,
 					utils.ObjectRevision(existing), utils.ObjectRevision(pod),
 					existingRoleTemplateHash, expectedRoleTemplateHash)
 			}
-			c.observeKnownMember(ms, existing)
 		} else {
 			return fmt.Errorf("failed to create %s pod %s: %v", roleKind, pod.Name, err)
 		}
@@ -3590,71 +3491,57 @@ func (c *ModelServingController) createPod(
 	return nil
 }
 
-func (c *ModelServingController) deleteConflictingPod(ctx context.Context, ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) error {
-	if c.podDeletionPlanCoversPod(ms, pod) {
-		return fmt.Errorf("Pod %s is covered by an active Pod deletion plan", pod.Name)
-	}
-	invalidateRolloutPodSnapshot(ctx)
-	deleteOptions := metav1.DeleteOptions{}
-	if pod.UID != "" {
-		uid := pod.UID
-		deleteOptions.Preconditions = &metav1.Preconditions{UID: &uid}
-	}
-	return c.kubeClientSet.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOptions)
-}
-
 func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string) error {
-	var plan *podDeletionPlan
-	if err := c.checkRolloutIntent(ctx, ms); err != nil {
-		return err
-	}
-	c.registerObservedDeletionScope(ctx, ms, deleteGroupScope, servingGroupName, "", "")
 	status := c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName)
 	if status == datastore.ServingGroupNotFound {
 		return nil
-	}
-	// Mark the ServingGroup deleting before deleting its Role resources so
-	// active-role reconciliation cannot recreate them during teardown.
-	err := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName, datastore.ServingGroupDeleting)
-	if err != nil {
-		klog.ErrorS(err, "Failed to update ServingGroup status", "namespace", ms.Namespace, "servingGroup", servingGroupName)
-		return err
-	}
-	defer func() {
-		if err == nil {
-			return
-		}
-		if plan == nil || !plan.Started.Load() {
-			if rollbackErr := c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName, status); rollbackErr != nil {
-				klog.ErrorS(rollbackErr, "Failed to rollback ServingGroup status", "group", servingGroupName)
-			}
-		}
-		c.enqueueModelServing(ms)
-	}()
-
-	selector := labels.SelectorFromSet(map[string]string{workloadv1alpha1.GroupNameLabelKey: servingGroupName})
-	plan, err = c.preparePodDeletionPlan(ctx, ms, selector, deleteGroupScope)
-	if err != nil {
-		return err
-	}
-	_ = c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName, datastore.ServingGroupDeleting)
-	if err = c.deletePlannedPods(ctx, ms, plan); err != nil {
-		return err
-	}
-	if handled, finishErr := c.finishDeletionWithReplacement(ctx, ms, plan); finishErr != nil {
-		err = finishErr
-		return err
-	} else if handled {
-		return nil
-	}
-	if err = c.podGroupManager.DeletePodGroup(ctx, ms, servingGroupName); err != nil {
-		return err
 	}
 
 	rolesByName, err := c.store.GetRolesByGroup(utils.GetNamespaceName(ms), servingGroupName)
 	if err != nil {
 		return fmt.Errorf("get Roles for ServingGroup %s during deletion: %w", servingGroupName, err)
 	}
+	// Mark the ServingGroup deleting before deleting its Role resources so
+	// active-role reconciliation cannot recreate them during teardown.
+	err = c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), servingGroupName, datastore.ServingGroupDeleting)
+	if err != nil {
+		klog.ErrorS(err, "Failed to update ServingGroup status", "namespace", ms.Namespace, "servingGroup", servingGroupName)
+		return err
+	}
+	defer func() {
+		if err != nil {
+			c.enqueueModelServing(ms)
+		}
+	}()
+
+	for roleName, roles := range rolesByName {
+		for roleID := range roles {
+			if err = c.prepareRoleCleanup(ctx, ms, servingGroupName, roleName, roleID); err != nil {
+				return err
+			}
+		}
+	}
+	err = c.podGroupManager.DeletePodGroup(ctx, ms, servingGroupName)
+	if err != nil {
+		return fmt.Errorf("failed to delete PodGroup for ServingGroup %s: %v", servingGroupName, err)
+	}
+
+	selector := labels.SelectorFromSet(map[string]string{
+		workloadv1alpha1.GroupNameLabelKey: servingGroupName,
+	})
+	podTargets, _ := c.podDeletions.LoadOrStore(auxiliaryCleanupKey{uid: ms.UID, group: servingGroupName}, &podDeletionTargets{})
+	err = podTargets.(*podDeletionTargets).Delete(ctx, c.kubeClientSet, ms, selector)
+	if err != nil {
+		return fmt.Errorf("failed to delete pods of ServingGroup %s: %v", servingGroupName, err)
+	}
+
+	if names, getErr := podTargets.(*podDeletionTargets).replacements(ctx, c.kubeClientSet, ms.Namespace, selector); getErr != nil {
+		return getErr
+	} else if len(names) > 0 {
+		c.emitRoleStatusEvent(ms, corev1.EventTypeWarning, "DeletionIdentityChanged", fmt.Sprintf("Preserving replacement Pods %v; waiting for ServingGroup identity reconciliation", names))
+		return nil
+	}
+
 	for roleName, roles := range rolesByName {
 		for roleID := range roles {
 			if err = c.runRoleDeletePlugins(ctx, ms, servingGroupName, roleName, roleID); err != nil {
@@ -3662,15 +3549,12 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 			}
 		}
 	}
-	if err = c.runServingGroupDeletePlugins(ctx, ms, servingGroupName); err != nil {
-		return err
-	}
 
 	if c.isServingGroupDeleted(ms, servingGroupName) {
 		klog.V(2).Infof("ServingGroup %s has been deleted", servingGroupName)
-		c.clearDeletionPlan(ms, deleteGroupScope, servingGroupName, "", "")
-		c.forgetKnownMemberScope(ms, servingGroupName, "", "")
+		c.forgetGroupCleanup(ms.UID, servingGroupName)
 		c.store.DeleteServingGroup(utils.GetNamespaceName(ms), servingGroupName)
+		c.podDeletions.Delete(auxiliaryCleanupKey{uid: ms.UID, group: servingGroupName})
 		// this is needed when a pod is deleted accidentally, and the ServingGroup is deleted completely
 		// and the controller has no chance to supplement it.
 		c.enqueueModelServing(ms)
@@ -3679,44 +3563,18 @@ func (c *ModelServingController) deleteServingGroup(ctx context.Context, ms *wor
 }
 
 func (c *ModelServingController) createOrUpdatePodGroupByServingGroup(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroupName string) error {
-	projected, err := c.modelServingForPodGroup(ctx, ms, servingGroupName)
-	if err != nil {
-		return fmt.Errorf("failed to resolve PodGroup requirements for ServingGroup %s: %w", servingGroupName, err)
-	}
-	return c.createOrUpdatePodGroupByServingGroupWithRoles(ctx, ms, servingGroupName, projected.Spec.Template.Roles)
-}
-
-// createOrUpdatePodGroupByServingGroupWithRoles keeps the PodGroup gang size
-// aligned with the exact Role layout used to create pods for this ServingGroup.
-// In particular, partition-protected groups keep historical worker topology
-// while independently scalable Role replicas come from the latest spec.
-func (c *ModelServingController) createOrUpdatePodGroupByServingGroupWithRoles(
-	ctx context.Context,
-	ms *workloadv1alpha1.ModelServing,
-	servingGroupName string,
-	roles []workloadv1alpha1.Role,
-) error {
-	podGroupMS := ms.DeepCopy()
-	podGroupMS.Spec.Template.Roles = roles
+	podGroupMS := ms
 	if roleCoordination(ms) != nil {
+		var err error
+		podGroupMS, err = c.coordinatedPodGroupLayoutInRound(ctx, ms, servingGroupName)
+		if err != nil {
+			return err
+		}
 		if err := c.stageCoordinatedExpansionGang(ctx, ms, podGroupMS, servingGroupName); err != nil {
 			return err
 		}
 	}
-	if err := c.checkRolloutIntent(ctx, ms); err != nil {
-		return err
-	}
 	if err, retryAfter := c.podGroupManager.CreateOrUpdatePodGroup(ctx, podGroupMS, servingGroupName); err != nil {
-		if c.recorder != nil {
-			c.recorder.Eventf(
-				ms,
-				corev1.EventTypeWarning,
-				"PodGroupSyncFailed",
-				"Failed to reconcile PodGroup %s: %v",
-				servingGroupName,
-				err,
-			)
-		}
 		if retryAfter > 0 {
 			klog.V(2).Infof("Retry syncing modelserving %s after %v: %v", servingGroupName, retryAfter, err)
 			c.enqueueModelServingAfter(ms, retryAfter)
@@ -3774,41 +3632,57 @@ func (c *ModelServingController) resolveRoleTemplateHashFromRevision(ms *workloa
 		klog.Warningf("failed to get ControllerRevision %s for ModelServing %s/%s: %v", revision, ms.Namespace, ms.Name, err)
 		return "", false
 	}
-	if cr == nil || !metav1.IsControlledBy(cr, ms) {
+	if cr == nil {
 		return "", false
 	}
 
-	roles, err := utils.GetRolesFromControllerRevision(cr)
+	workload, err := utils.ModelServingForControllerRevision(ms, cr)
 	if err != nil {
 		klog.Warningf("failed to parse roles from ControllerRevision %s for ModelServing %s/%s: %v", revision, ms.Namespace, ms.Name, err)
 		return "", false
 	}
+	hash, err := utils.RoleRevisionHash(workload, roleName)
+	return hash, err == nil
+}
 
-	for _, role := range roles {
-		if role.Name == roleName {
-			return utils.CalRoleTemplateHash(role), true
-		}
-	}
-
-	return "", false
+// resolveRoleTemplateHashForComparison is retained for callers outside a
+// reconcile context. Production reconciliation passes its shared history cache
+// directly to roleTemplateHashForComparison.
+func (c *ModelServingController) resolveRoleTemplateHashForComparison(
+	ms *workloadv1alpha1.ModelServing,
+	servingGroup datastore.ServingGroup,
+	roleName string,
+	role datastore.Role,
+) (string, bool) {
+	ctx := c.withRevisionHistory(context.Background(), ms)
+	return c.roleTemplateHashForComparison(ctx, ms, servingGroup, roleName, role)
 }
 
 // findOutdatedRolesInServingGroups finds outdated roles in serving groups and returns a map of serving group names to outdated role names
-// This is a read-only classification; observed revisions remain unchanged.
-func (c *ModelServingController) findOutdatedRolesInServingGroups(ctx context.Context, ms *workloadv1alpha1.ModelServing, servingGroups []datastore.ServingGroup, revision string) map[string][]string {
+// If a serving group has no outdated roles, it updates the serving group's revision in the store
+func (c *ModelServingController) findOutdatedRolesInServingGroups(ms *workloadv1alpha1.ModelServing, servingGroups []datastore.ServingGroup, revision string) map[string][]string {
 	outdatedRolesMap := make(map[string][]string)
+	ctx := c.withRevisionHistory(context.Background(), ms)
 
-	// Track desired Role names; template comparisons use the instance history.
+	// Create a mapping of role name to expected role revision based on current spec
+	expectedroleTemplateHashs := make(map[string]string)
 	newRoleNames := make(map[string]bool)
 	for _, role := range ms.Spec.Template.Roles {
+		hash, err := c.revisionHistory(ctx, ms).roleHash(role.Name)
+		if err != nil {
+			klog.Errorf("cannot calculate Role revision: %v", err)
+			return outdatedRolesMap
+		}
+		expectedroleTemplateHashs[role.Name] = hash
 		newRoleNames[role.Name] = true
 	}
 
 	for _, sg := range servingGroups {
 		var outdatedRoleNames []string
+		unresolved := false
 
 		// Check each role in the current serving group
-		for roleName := range newRoleNames {
+		for roleName, roleTemplateHash := range expectedroleTemplateHashs {
 			// Get a safe copy of the roles list from the store to avoid concurrent map iteration/write.
 			roles, err := c.store.GetRoleList(utils.GetNamespaceName(ms), sg.Name, roleName)
 			if err != nil {
@@ -3818,21 +3692,25 @@ func (c *ModelServingController) findOutdatedRolesInServingGroups(ctx context.Co
 
 			// Check if any instance of this role type is outdated
 			hasOutdatedRole := false
+			roleUnresolved := false
 			for _, role := range roles {
-				comparison := c.compareRoleTemplate(ctx, ms, sg, roleName, role)
-				if comparison == templateUnknown {
-					// Unknown history cannot authorize template-driven deletion.
-					klog.Warningf("skip outdated check for role %s/%s in ServingGroup %s because its historical template is unresolved", roleName, role.Name, sg.Name)
+				observedRoleTemplateHash, ok := c.roleTemplateHashForComparison(ctx, ms, sg, roleName, role)
+				if !ok {
+					// Legacy upgrade compatibility: missing roleTemplateHash should not trigger forced restart
+					// when we cannot safely infer historical template.
+					klog.Warningf("skip outdated check for role %s/%s in ServingGroup %s because roleTemplateHash is missing and cannot be inferred", roleName, role.Name, sg.Name)
+					unresolved, roleUnresolved = true, true
 					continue
 				}
-				// Only a proven template difference makes an active Role outdated.
-				if comparison == templateDifferent && role.Status != datastore.RoleDeleting {
+				// If the role revision in the store is different from the expected revision and
+				// the role is not already being deleted, it's outdated
+				if observedRoleTemplateHash != roleTemplateHash && role.Status != datastore.RoleDeleting {
 					hasOutdatedRole = true
 					break
 				}
 			}
 
-			if hasOutdatedRole {
+			if hasOutdatedRole && !roleUnresolved {
 				outdatedRoleNames = append(outdatedRoleNames, roleName)
 			}
 		}
@@ -3854,6 +3732,14 @@ func (c *ModelServingController) findOutdatedRolesInServingGroups(ctx context.Co
 		if len(outdatedRoleNames) > 0 {
 			// There are outdated roles in this serving group
 			outdatedRolesMap[sg.Name] = outdatedRoleNames
+		} else if !unresolved {
+			// No outdated roles in this serving group, update its revision in the store
+			err := c.store.UpdateServingGroupRevision(utils.GetNamespaceName(ms), sg.Name, revision)
+			if err != nil {
+				klog.Errorf("failed to update ServingGroup %s revision: %v", sg.Name, err)
+			} else {
+				klog.V(2).Infof("Updated ServingGroup %s revision to latest: %s", sg.Name, revision)
+			}
 		}
 	}
 
@@ -3884,19 +3770,43 @@ func (c *ModelServingController) RegisterModelServingDebugEndpoints(mux *http.Se
 	mux.HandleFunc("/debug/modelserving/cache", c.handleModelServingDatastoreCacheDump)
 }
 
-func roleRolloutBudget(role workloadv1alpha1.Role, instances []datastore.Role, unavailable int) (rolloutBudget, error) {
-	maxUnavailable, configured, err := utils.GetMaxUnavailableForRole(role)
+func (c *ModelServingController) hasUpdateableOutdatedRole(
+	ms *workloadv1alpha1.ModelServing,
+	groupName string,
+	targetRole workloadv1alpha1.Role,
+	roleList []datastore.Role,
+) bool {
+	return c.hasUpdateableOutdatedRoleInRound(context.Background(), ms, groupName, targetRole, roleList)
+}
+
+func (c *ModelServingController) updateModelServingStatus(
+	ms *workloadv1alpha1.ModelServing,
+	revision string,
+	rolloutPolicy *roleRolloutPolicy,
+) error {
+	return c.updateModelServingStatusInRound(context.Background(), ms, revision, rolloutPolicy)
+}
+
+func (c *ModelServingController) checkRoleReady(ms *workloadv1alpha1.ModelServing, servingGroupName, roleName, roleID string) (bool, error) {
+	return c.checkRoleReadyInRound(context.Background(), ms, servingGroupName, roleName, roleID)
+}
+
+func (c *ModelServingController) outdatedRoles(ms *workloadv1alpha1.ModelServing, sg datastore.ServingGroup, roleSpec workloadv1alpha1.Role, roleList []datastore.Role) ([]datastore.Role, int) {
+	return c.outdatedRolesInRound(context.Background(), ms, sg, roleSpec, roleList)
+}
+
+func (c *ModelServingController) rolesToDeleteForRoleRollingUpdate(
+	ms *workloadv1alpha1.ModelServing,
+	sg datastore.ServingGroup,
+	groupPolicy *roleRolloutGroupPolicy,
+) ([]roleToDelete, bool, error) {
+	return c.rolesToDeleteForRoleRollingUpdateInRound(context.Background(), ms, sg, groupPolicy)
+}
+
+func (c *ModelServingController) manageRollingUpdate(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) error {
+	policy, err := c.resolveRoleRolloutPolicy(ctx, ms, revision)
 	if err != nil {
-		return rolloutBudget{}, fmt.Errorf("failed to calculate maxUnavailable for role %s: %v", role.Name, err)
+		return err
 	}
-	if !configured {
-		maxUnavailable = roleReplicas(role)
-	}
-	ready := 0
-	for _, instance := range instances {
-		if instance.Status == datastore.RoleRunning {
-			ready++
-		}
-	}
-	return newRolloutBudget(roleReplicas(role), maxUnavailable, len(instances), ready, unavailable), nil
+	return c.manageRollingUpdateWithPolicy(ctx, ms, revision, policy)
 }

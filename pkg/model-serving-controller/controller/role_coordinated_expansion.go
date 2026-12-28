@@ -24,8 +24,56 @@ import (
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
+
+// One Volcano subgroup cannot express different worker counts within a Role.
+// While revisions coexist, project its smallest applied layout so a budgeted
+// replacement can schedule. Readiness still requires each instance's full
+// historical layout; desired counts and explicit Gang minima remain unchanged.
+func (c *ModelServingController) coordinatedPodGroupLayoutInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, group string) (*workloadv1alpha1.ModelServing, error) {
+	projected := ms.DeepCopy()
+	if _, exists := c.store.GetServingGroupRevision(utils.GetNamespaceName(ms), group); !exists {
+		return projected, nil
+	}
+	history := map[string]map[string]workloadv1alpha1.Role{}
+	for i, desired := range ms.Spec.Template.Roles {
+		instances, err := c.store.GetRoleList(utils.GetNamespaceName(ms), group, desired.Name)
+		if err != nil {
+			return nil, err
+		}
+		found := false
+		for _, instance := range instances {
+			if instance.Status == datastore.RoleDeleting {
+				continue
+			}
+			observed, _, err := c.coordinatedLiveRole(ctx, ms, group, desired.Name, instance)
+			if err != nil {
+				return nil, err
+			}
+			instance = observed
+			roles, ok := history[instance.Revision]
+			if !ok {
+				roles, err = c.roleSpecsFromRevisionInRound(ctx, ms, instance.Revision)
+				if err != nil {
+					return nil, err
+				}
+				history[instance.Revision] = roles
+			}
+			applied, ok := roles[desired.Name]
+			if !ok {
+				return nil, fmt.Errorf("Role %s absent from applied revision %s", desired.Name, instance.Revision)
+			}
+			if !found || applied.WorkerReplicas < projected.Spec.Template.Roles[i].WorkerReplicas {
+				projected.Spec.Template.Roles[i] = *applied.DeepCopy()
+				projected.Spec.Template.Roles[i].Replicas = desired.Replicas
+			}
+			found = true
+		}
+	}
+	return projected, nil
+}
 
 // stageCoordinatedExpansionGang only changes the transient scheduling input.
 // Replica accounting, rollout budgets and Pod creation always use the real spec.
@@ -75,14 +123,7 @@ func (c *ModelServingController) stageCoordinatedExpansionGang(
 	if len(deferred) == 0 {
 		return nil
 	}
-	history := c.revisionHistory(ctx, ms)
-	revision := history.target
-	if revision == "" {
-		revision, err = history.desiredRevision(ctx)
-		if err != nil {
-			return err
-		}
-	}
+	revision := c.revisionTarget(ctx, ms)
 	policy, err := c.resolveRoleRolloutPolicy(ctx, ms, revision)
 	if err != nil {
 		return fmt.Errorf("resolve coordinated expansion for PodGroup %s: %w", groupName, err)
@@ -102,4 +143,8 @@ func (c *ModelServingController) stageCoordinatedExpansionGang(
 			"modelServing", klog.KObj(ms), "servingGroup", groupName, "role", roleName, "minimum", minimum)
 	}
 	return nil
+}
+
+func (c *ModelServingController) coordinatedPodGroupLayout(ms *workloadv1alpha1.ModelServing, group string) (*workloadv1alpha1.ModelServing, error) {
+	return c.coordinatedPodGroupLayoutInRound(context.Background(), ms, group)
 }

@@ -15,9 +15,11 @@ package utils
 
 import (
 	"hash/fnv"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -69,6 +71,64 @@ func TestRevision(t *testing.T) {
 	}
 	if hash1 != hash3 {
 		t.Errorf("Hash should be equal for identical objects, got %s and %s", hash1, hash2)
+	}
+}
+
+func TestSerializedRevisionIgnoresOmittedNilFields(t *testing.T) {
+	type roleBeforeDependencyUpgrade struct {
+		Name string `json:"name"`
+	}
+	type roleAfterDependencyUpgrade struct {
+		Name        string  `json:"name"`
+		WorkloadRef *string `json:"workloadRef,omitempty"`
+	}
+
+	before := roleBeforeDependencyUpgrade{Name: "decode"}
+	afterWithNilField := roleAfterDependencyUpgrade{Name: "decode"}
+	if Revision(before) == Revision(afterWithNilField) {
+		t.Fatal("test requires direct Go-struct hashing to observe the added field")
+	}
+	if serializedRevision(before) != serializedRevision(afterWithNilField) {
+		t.Fatal("an added nil field omitted from JSON changed the serialized revision")
+	}
+
+	workloadRef := "inference.example.com/workload"
+	afterWithValue := roleAfterDependencyUpgrade{Name: "decode", WorkloadRef: &workloadRef}
+	if serializedRevision(before) == serializedRevision(afterWithValue) {
+		t.Fatal("a non-nil field included in JSON did not change the serialized revision")
+	}
+}
+
+func TestRevisionEntryPointsAreStableAndPreserveSpec(t *testing.T) {
+	role := workloadv1alpha1.Role{
+		Name:     "decode",
+		Replicas: int32Ptr(2),
+		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "image:v1"}},
+		}},
+	}
+	ms := newModelServing([]workloadv1alpha1.Role{role})
+	original := ms.DeepCopy()
+
+	const (
+		wantModelServingRevision = "8566755bc6"
+		wantRoleTemplateHash     = "77c9446dc4"
+		wantRoleRevisionHash     = "67cd749666"
+	)
+	for i := 0; i < 2; i++ {
+		if got := ModelServingRevision(ms); got != wantModelServingRevision {
+			t.Fatalf("ModelServingRevision() call %d = %q, want %q", i+1, got, wantModelServingRevision)
+		}
+		if got := CalRoleTemplateHash(ms.Spec.Template.Roles[0]); got != wantRoleTemplateHash {
+			t.Fatalf("CalRoleTemplateHash() call %d = %q, want %q", i+1, got, wantRoleTemplateHash)
+		}
+		if got, err := RoleRevisionHash(ms, "decode"); err != nil || got != wantRoleRevisionHash {
+			t.Fatalf("RoleRevisionHash() call %d = %q, %v; want %q", i+1, got, err, wantRoleRevisionHash)
+		}
+	}
+
+	if !reflect.DeepEqual(ms.Spec, original.Spec) {
+		t.Fatal("revision entry points mutated the ModelServing spec")
 	}
 }
 
@@ -187,20 +247,29 @@ func TestMaxSurgeDoesNotChangeRevisionOrRoleTemplateHash(t *testing.T) {
 		ModelServingRevision(newModelServing([]workloadv1alpha1.Role{withSurge})) {
 		t.Fatal("rolling update policy must not change ModelServing revision")
 	}
+}
 
-	baseModelServing := newModelServing([]workloadv1alpha1.Role{withoutSurge})
-	withGroupPolicy := baseModelServing.DeepCopy()
-	withGroupPolicy.Spec.Replicas = int32Ptr(7)
-	withGroupPolicy.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{
-		Type: workloadv1alpha1.ServingGroupRollingUpdate,
-		RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{
-			MaxUnavailable: withSurge.MaxUnavailable,
-			MaxSurge:       withSurge.MaxSurge,
-			Partition:      withSurge.Partition,
-		},
+func TestEqualRoleTemplatesForRevisionUsesKubernetesSemantics(t *testing.T) {
+	left := newRole("decode", int32Ptr(1), 0)
+	left.EntryTemplate.Spec.Containers[0].Resources.Requests = corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("1"),
 	}
-	if ModelServingRevision(baseModelServing) != ModelServingRevision(withGroupPolicy) {
-		t.Fatal("ServingGroup replica and rolling-update policy must not change ModelServing revision")
+	right := *left.DeepCopy()
+	right.Replicas = int32Ptr(5)
+	right.MaxUnavailable = func() *intstr.IntOrString { value := intstr.FromInt(0); return &value }()
+	right.MaxSurge = func() *intstr.IntOrString { value := intstr.FromInt(1); return &value }()
+	right.EntryTemplate.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("1000m")
+
+	if !EqualRoleTemplatesForRevision([]workloadv1alpha1.Role{left}, []workloadv1alpha1.Role{right}) {
+		t.Fatal("semantically equal templates with replica, rollout, and Quantity representation differences were not equal")
+	}
+	if !EqualRoleTemplateForRevision(left, right) {
+		t.Fatal("single-Role semantic comparison was not equal")
+	}
+
+	right.EntryTemplate.Spec.Containers[0].Image = "different-image"
+	if EqualRoleTemplatesForRevision([]workloadv1alpha1.Role{left}, []workloadv1alpha1.Role{right}) {
+		t.Fatal("real Pod template change was treated as equal")
 	}
 }
 
@@ -285,105 +354,5 @@ func TestCalRoleTemplateHashDoesNotMutateInput(t *testing.T) {
 	}
 	if *role.Replicas != replicaVal {
 		t.Errorf("role.Replicas = %d, want %d", *role.Replicas, replicaVal)
-	}
-}
-
-func TestEqualRoleTemplatesForRevision(t *testing.T) {
-	base := []workloadv1alpha1.Role{
-		newRole("prefill", int32Ptr(1), 0),
-		newRole("decode", int32Ptr(2), 1),
-	}
-	operationalChange := make([]workloadv1alpha1.Role, len(base))
-	for i := range base {
-		operationalChange[i] = *base[i].DeepCopy()
-	}
-	operationalChange[0].Replicas = int32Ptr(4)
-	maxUnavailable := intstr.FromInt(0)
-	maxSurge := intstr.FromString("25%")
-	partition := intstr.FromInt(1)
-	operationalChange[0].MaxUnavailable = &maxUnavailable
-	operationalChange[0].MaxSurge = &maxSurge
-	operationalChange[0].Partition = &partition
-	if !EqualRoleTemplatesForRevision(base, operationalChange) {
-		t.Fatal("replica and rolling-update policy changes must be revision-equivalent")
-	}
-
-	templateChange := make([]workloadv1alpha1.Role, len(base))
-	for i := range base {
-		templateChange[i] = *base[i].DeepCopy()
-	}
-	templateChange[0].EntryTemplate.Spec.Containers[0].Image = "nginx:changed"
-	if EqualRoleTemplatesForRevision(base, templateChange) {
-		t.Fatal("an entry Pod template change must not be revision-equivalent")
-	}
-
-	topologyChange := make([]workloadv1alpha1.Role, len(base))
-	for i := range base {
-		topologyChange[i] = *base[i].DeepCopy()
-	}
-	topologyChange[1].WorkerReplicas++
-	if EqualRoleTemplatesForRevision(base, topologyChange) {
-		t.Fatal("a worker topology change must not be revision-equivalent")
-	}
-}
-
-func TestSerializedRevisionIgnoresOmittedNilFields(t *testing.T) {
-	type roleBeforeDependencyUpgrade struct {
-		Name string `json:"name"`
-	}
-	type roleAfterDependencyUpgrade struct {
-		Name        string  `json:"name"`
-		WorkloadRef *string `json:"workloadRef,omitempty"`
-	}
-
-	before := roleBeforeDependencyUpgrade{Name: "decode"}
-	afterWithNilField := roleAfterDependencyUpgrade{Name: "decode"}
-	if Revision(before) == Revision(afterWithNilField) {
-		t.Fatal("test requires direct Go-struct hashing to observe the added field")
-	}
-	if serializedRevision(before) != serializedRevision(afterWithNilField) {
-		t.Fatal("an added nil field omitted from JSON changed the serialized revision")
-	}
-
-	workloadRef := "inference.example.com/workload"
-	afterWithValue := roleAfterDependencyUpgrade{Name: "decode", WorkloadRef: &workloadRef}
-	if serializedRevision(before) == serializedRevision(afterWithValue) {
-		t.Fatal("a non-nil field included in JSON did not change the serialized revision")
-	}
-}
-
-func TestRevisionComparisonUsesHashProjection(t *testing.T) {
-	original := newRole("prefill", int32Ptr(1), 0)
-	for _, change := range []struct {
-		name   string
-		mutate func(*workloadv1alpha1.Role)
-		equal  bool
-	}{
-		{"replicas", func(r *workloadv1alpha1.Role) { r.Replicas = int32Ptr(3) }, true},
-		{"rollout policy", func(r *workloadv1alpha1.Role) { p := intstr.FromInt(1); r.Partition = &p }, true},
-		{"entry template", func(r *workloadv1alpha1.Role) { r.EntryTemplate.Spec.Containers[0].Image = "new:v2" }, false},
-		{"worker count", func(r *workloadv1alpha1.Role) { r.WorkerReplicas = 2 }, false},
-		{"worker template", func(r *workloadv1alpha1.Role) { r.WorkerTemplate = r.EntryTemplate.DeepCopy() }, false},
-	} {
-		t.Run(change.name, func(t *testing.T) {
-			before := original.DeepCopy()
-			changed := original.DeepCopy()
-			change.mutate(changed)
-			if got := EqualRoleTemplateForRevision(original, *changed); got != change.equal {
-				t.Fatalf("single comparison = %v", got)
-			}
-			if got := EqualRoleTemplatesForRevision([]workloadv1alpha1.Role{original}, []workloadv1alpha1.Role{*changed}); got != change.equal {
-				t.Fatalf("collection comparison = %v", got)
-			}
-			if got := CalRoleTemplateHash(original) == CalRoleTemplateHash(*changed); got != change.equal {
-				t.Fatalf("Role hash equality = %v", got)
-			}
-			if got := ModelServingRevision(newModelServing([]workloadv1alpha1.Role{original})) == ModelServingRevision(newModelServing([]workloadv1alpha1.Role{*changed})); got != change.equal {
-				t.Fatalf("ModelServing hash equality = %v", got)
-			}
-			if !EqualRoleTemplateForRevision(original, *before) || *original.Replicas != *before.Replicas {
-				t.Fatal("comparison mutated input")
-			}
-		})
 	}
 }

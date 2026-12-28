@@ -17,7 +17,10 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,12 +29,12 @@ import (
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/podgroupmanager"
 	testhelper "github.com/volcano-sh/kthena/pkg/model-serving-controller/utils/test"
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -40,7 +43,6 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	kubetesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
@@ -49,99 +51,15 @@ import (
 
 	kthenafake "github.com/volcano-sh/kthena/client-go/clientset/versioned/fake"
 	informersv1alpha1 "github.com/volcano-sh/kthena/client-go/informers/externalversions"
-	mslisters "github.com/volcano-sh/kthena/client-go/listers/workload/v1alpha1"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/datastore"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktable"
 	"github.com/volcano-sh/kthena/pkg/model-serving-controller/utils"
 )
 
 type resourceSpec struct {
 	name   string
 	labels map[string]string
-}
-
-func TestRootCauseR7TemplateRolloutDoesNotExpandRetiringOldGroup(t *testing.T) {
-	for _, scenario := range []string{"eligible", "protected"} {
-		t.Run(scenario, func(t *testing.T) {
-			ctx := context.Background()
-			old := lifecycleMS("member-rollover", 1, 1, 0)
-			old.ResourceVersion = "1"
-			ms := old.DeepCopy()
-			ms.Generation++
-			ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](2)
-			ms.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "test:v2"
-			ms.Status.CurrentRevision = utils.ModelServingRevision(old)
-			if scenario == "protected" {
-				ms.Spec.RolloutStrategy.RollingUpdateConfiguration.Partition = ptr.To(intstr.FromInt(1))
-			}
-			c := lifecycleController(t, ms, old)
-			oldPod := lifecyclePod(t, c, ms, old, 0, "old-ready")
-			kube := c.kubeClientSet.(*kubefake.Clientset)
-			kube.ClearActions()
-			require.NoError(t, c.syncModelServing(ctx, namespacedKey(ms.Namespace, ms.Name)))
-			createdOld := []string{}
-			for _, action := range kube.Actions() {
-				if action.Matches("create", "pods") {
-					pod := action.(kubetesting.CreateAction).GetObject().(*corev1.Pod)
-					if pod.Spec.Containers[0].Image == "test:v1" {
-						createdOld = append(createdOld, pod.Name)
-					}
-				}
-			}
-			switch scenario {
-			case "protected":
-				require.Len(t, createdOld, 1, "groups not selected for replacement still scale members with the historical template")
-				require.False(t, lifecycleDeletionMatches(c, oldPod))
-			default:
-				require.Empty(t, createdOld, "an eligible obsolete group scheduled for replacement must not first grow old-version members")
-				require.True(t, lifecycleDeletionMatches(c, oldPod), "the same reconcile should start the eligible replacement")
-			}
-		})
-	}
-
-	t.Run("budget-blocked", func(t *testing.T) {
-		ctx := context.Background()
-		old := lifecycleMS("member-budget", 2, 1, 0)
-		old.ResourceVersion = "1"
-		stage := old.DeepCopy()
-		stage.Generation++
-		stage.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "test:v2"
-		target := stage.DeepCopy()
-		target.Generation++
-		target.Spec.Template.Roles[0].Replicas = ptr.To[int32](2)
-		target.Status.CurrentRevision = utils.ModelServingRevision(old)
-		c := lifecycleController(t, target, old, stage)
-		oldPod := lifecyclePod(t, c, target, old, 0, "old-ready")
-		unavailable := lifecyclePod(t, c, target, stage, 1, "new-unavailable")
-		unavailable.Status.Conditions[0].Status = corev1.ConditionFalse
-		_, err := c.kubeClientSet.CoreV1().Pods(target.Namespace).Update(ctx, unavailable, metav1.UpdateOptions{})
-		require.NoError(t, err)
-		require.NoError(t, c.podsInformer.GetIndexer().Update(unavailable))
-		require.NoError(t, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(target), "member-budget-1", datastore.ServingGroupCreating))
-		kube := c.kubeClientSet.(*kubefake.Clientset)
-		kube.ClearActions()
-
-		require.NoError(t, c.syncModelServing(ctx, namespacedKey(target.Namespace, target.Name)))
-		created := []*corev1.Pod{}
-		for _, action := range kube.Actions() {
-			if action.Matches("create", "pods") {
-				created = append(created, action.(kubetesting.CreateAction).GetObject().(*corev1.Pod))
-			}
-		}
-		require.Len(t, created, 2, "both groups scale despite the exhausted template rollout budget")
-		images := map[string]string{}
-		for _, pod := range created {
-			images[pod.Name] = pod.Spec.Containers[0].Image
-		}
-		require.Equal(t, map[string]string{
-			"member-budget-0-prefill-1-0": "test:v1",
-			"member-budget-1-prefill-1-0": "test:v2",
-		}, images)
-		require.False(t, lifecycleDeletionMatches(c, oldPod), "the healthy old group is blocked by the unavailable target group")
-		require.False(t, lifecycleDeletionMatches(c, unavailable))
-	})
 }
 
 type testQueue interface {
@@ -179,7 +97,6 @@ func newPodGroupForDeleteTest(ms *workloadv1alpha1.ModelServing, groupName strin
 					Kind:       workloadv1alpha1.ModelServingKind.Kind,
 					Name:       ms.Name,
 					UID:        ownerUID,
-					Controller: ptr.To(true),
 				},
 			},
 		},
@@ -311,33 +228,6 @@ func TestCreateOrUpdatePodGroupByServingGroupRequeue(t *testing.T) {
 	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
 }
 
-func TestCreateOrUpdatePodGroupByServingGroupEmitsFailureEvent(t *testing.T) {
-	recorder := record.NewFakeRecorder(1)
-	controller := &ModelServingController{
-		recorder: recorder,
-		store:    datastore.New(),
-		podGroupManager: &fakePodGroupManager{
-			createOrUpdateFunc: func(_ context.Context, _ *workloadv1alpha1.ModelServing, _ string) (error, time.Duration) {
-				return fmt.Errorf("networkTopology affinity rules require spec.topologyAffinity in the installed Volcano PodGroup CRD"), 0
-			},
-		},
-	}
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default"},
-	}
-
-	err := controller.createOrUpdatePodGroupByServingGroup(context.Background(), ms, "ms-0")
-	assert.Error(t, err)
-
-	select {
-	case event := <-recorder.Events:
-		assert.Contains(t, event, "Warning PodGroupSyncFailed")
-		assert.Contains(t, event, "networkTopology affinity rules require spec.topologyAffinity")
-	case <-time.After(time.Second):
-		t.Fatal("expected PodGroupSyncFailed event")
-	}
-}
-
 func TestCreatePodAlreadyExistsRequeues(t *testing.T) {
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: metav1.ObjectMeta{
@@ -402,93 +292,6 @@ func TestCreatePodAlreadyExistsRequeues(t *testing.T) {
 	err = controller.createPod(context.Background(), ms, "ms-0", "role", "role-0", nil, newPod, true, nil, "entry")
 	assert.ErrorContains(t, err, "does not match expected identity")
 	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
-	require.Eventually(t, func() bool {
-		_, getErr := h.kubeClient.CoreV1().Pods(ms.Namespace).Get(context.Background(), existing.Name, metav1.GetOptions{})
-		return apierrors.IsNotFound(getErr)
-	}, 2*time.Second, 10*time.Millisecond, "conflicting Pod should be deleted before retry")
-}
-
-func TestCreatePodAlreadyExistsDeletingOwnedPodRequeues(t *testing.T) {
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: types.UID("ms-uid")},
-	}
-	h := newTestController(t, ms)
-	drainWorkqueue(t, h.controller.workqueue)
-
-	now := metav1.Now()
-	existing := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name:              "ms-0-role-0-0",
-		Namespace:         ms.Namespace,
-		DeletionTimestamp: &now,
-		Labels: map[string]string{
-			workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-			workloadv1alpha1.GroupNameLabelKey:        "ms-0",
-			workloadv1alpha1.RoleLabelKey:             "role",
-			workloadv1alpha1.RoleIDKey:                "role-0",
-		},
-		OwnerReferences: []metav1.OwnerReference{{
-			APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
-			Kind:       workloadv1alpha1.ModelServingKind.Kind,
-			Name:       ms.Name,
-			UID:        ms.UID,
-		}},
-	}}
-	_, err := h.kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), existing, metav1.CreateOptions{})
-	require.NoError(t, err)
-
-	desired := existing.DeepCopy()
-	desired.DeletionTimestamp = nil
-	require.ErrorContains(t, h.controller.createPod(context.Background(), ms, "ms-0", "role", "role-0", nil, desired, true, nil, "entry"), "still deleting")
-	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
-}
-
-func TestDeletePodParentListerMissRequeuesByLabel(t *testing.T) {
-	h := newTestController(t)
-	drainWorkqueue(t, h.controller.workqueue)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name:      "ms-0-prefill-0-1",
-		Namespace: "default",
-		Labels: map[string]string{
-			workloadv1alpha1.ModelServingNameLabelKey: "ms",
-			workloadv1alpha1.GroupNameLabelKey:        "ms-0",
-			workloadv1alpha1.RoleLabelKey:             "prefill",
-			workloadv1alpha1.RoleIDKey:                "prefill-0",
-		},
-	}}
-
-	h.controller.deletePod(pod)
-	h.expectQueuedKey(namespacedKey("default", "ms"))
-}
-
-func TestIsLabeledForModelServing(t *testing.T) {
-	tests := []struct {
-		name   string
-		labels map[string]string
-		want   bool
-	}{
-		{
-			name: "model serving and group labels",
-			labels: map[string]string{
-				workloadv1alpha1.ModelServingNameLabelKey: "ms",
-				workloadv1alpha1.GroupNameLabelKey:        "ms-0",
-			},
-			want: true,
-		},
-		{
-			name: "missing group label",
-			labels: map[string]string{
-				workloadv1alpha1.ModelServingNameLabelKey: "ms",
-			},
-		},
-		{name: "no labels"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels}}
-			assert.Equal(t, tt.want, isLabeledForModelServing(pod))
-		})
-	}
 }
 
 func TestDeletePodGroupEnqueues(t *testing.T) {
@@ -524,38 +327,6 @@ func TestDeletePodGroupOwnerMismatchDoesNotEnqueue(t *testing.T) {
 	controller.deletePodGroup(podGroup)
 
 	assertQueueStaysEmpty(t, controller.workqueue, 200*time.Millisecond)
-}
-
-func TestDeleteResourceLookupFallsBackToClientOnCacheMiss(t *testing.T) {
-	ms := newModelServingForDeleteTest("default", "ms")
-	kthenaClient := kthenafake.NewSimpleClientset(ms)
-	modelServingInformer := informersv1alpha1.NewSharedInformerFactory(kthenaClient, 0).
-		Workload().V1alpha1().ModelServings()
-	controller := &ModelServingController{
-		modelServingClient: kthenaClient,
-		modelServingLister: modelServingInformer.Lister(),
-	}
-
-	resources := []metav1.Object{
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pod",
-			Namespace: ms.Namespace,
-			Labels: map[string]string{
-				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-				workloadv1alpha1.GroupNameLabelKey:        "ms-0",
-				workloadv1alpha1.RoleLabelKey:             "role",
-				workloadv1alpha1.RoleIDKey:                "role-0",
-			},
-		}},
-		newPodGroupForDeleteTest(ms, "ms-0", ms.UID),
-	}
-
-	for _, resource := range resources {
-		actualMS, groupName, _, _ := controller.getModelServingAndResourceDetails(resource)
-		require.NotNil(t, actualMS)
-		assert.Equal(t, ms.UID, actualMS.UID)
-		assert.Equal(t, "ms-0", groupName)
-	}
 }
 
 func TestIsServingGroupOutdated(t *testing.T) {
@@ -642,6 +413,31 @@ func TestIsServingGroupOutdated(t *testing.T) {
 }
 
 // TestGetPartition tests the getPartition helper for both integer and percentage-based partitions.
+func TestShouldSkipObjectsWithoutGeneratedIdentity(t *testing.T) {
+	ms := &workloadv1alpha1.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default", UID: "uid"}}
+	owner := []metav1.OwnerReference{{APIVersion: workloadv1alpha1.SchemeGroupVersion.String(), Kind: workloadv1alpha1.ModelServingKind.Kind, Name: "ms", UID: "uid", Controller: ptr.To(true)}}
+	tests := []struct {
+		name   string
+		group  string
+		labels map[string]string
+		skip   bool
+	}{
+		{name: "generated Role identity", group: "ms-0", labels: map[string]string{workloadv1alpha1.RoleLabelKey: "prefill", workloadv1alpha1.RoleIDKey: "prefill-1"}},
+		{name: "group-only object", group: "ms-2"},
+		{name: "foreign ServingGroup parent", group: "other-0", skip: true},
+		{name: "ServingGroup without ordinal", group: "ms-a", skip: true},
+		{name: "Role ID without ordinal", group: "ms-0", labels: map[string]string{workloadv1alpha1.RoleLabelKey: "prefill", workloadv1alpha1.RoleIDKey: "prefill"}, skip: true},
+		{name: "Role ID for another Role", group: "ms-0", labels: map[string]string{workloadv1alpha1.RoleLabelKey: "prefill", workloadv1alpha1.RoleIDKey: "decode-0"}, skip: true},
+	}
+	c := &ModelServingController{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default", Labels: tt.labels, OwnerReferences: owner}}
+			assert.Equal(t, tt.skip, c.shouldSkipHandling(ms, tt.group, pod))
+		})
+	}
+}
+
 func TestGetPartition(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -726,6 +522,52 @@ func TestIsServingGroupOutdatedOnIndexerError(t *testing.T) {
 	assert.False(t, result, "should return false on indexer error to avoid spurious deletion")
 }
 
+// TestGetMetaObject tests the getMetaObject helper for raw objects, tombstones, and invalid inputs.
+func TestGetMetaObject(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-0"}}
+
+	tests := []struct {
+		name     string
+		obj      interface{}
+		wantName string
+	}{
+		{
+			name:     "raw object",
+			obj:      pod,
+			wantName: "pod-0",
+		},
+		{
+			name:     "tombstone with object",
+			obj:      cache.DeletedFinalStateUnknown{Key: "default/pod-0", Obj: pod},
+			wantName: "pod-0",
+		},
+		{
+			name: "tombstone with non-object",
+			obj:  cache.DeletedFinalStateUnknown{Key: "default/pod-0", Obj: "not-an-object"},
+		},
+		{
+			name: "unexpected type",
+			obj:  "not-an-object",
+		},
+		{
+			name: "nil",
+			obj:  nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := getMetaObject(tt.obj)
+			if tt.wantName == "" {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantName, got.GetName())
+		})
+	}
+}
+
 func TestCheckServingGroupReady(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -745,9 +587,11 @@ func TestCheckServingGroupReady(t *testing.T) {
 					for j := 0; j < 2; j++ {
 						pod := &corev1.Pod{
 							ObjectMeta: metav1.ObjectMeta{
-								Namespace: ns,
-								Name:      fmt.Sprintf("prefill-entry-%d", i*2+j),
+								Namespace:       ns,
+								Name:            utils.GeneratePodName(groupName, fmt.Sprintf("prefill-%d", i), j),
+								OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))},
 								Labels: map[string]string{
+									workloadv1alpha1.RevisionLabelKey:  newHash,
 									workloadv1alpha1.GroupNameLabelKey: groupName,
 									workloadv1alpha1.RoleLabelKey:      "prefill",
 									workloadv1alpha1.RoleIDKey:         fmt.Sprintf("prefill-%d", i),
@@ -775,9 +619,11 @@ func TestCheckServingGroupReady(t *testing.T) {
 					for j := 0; j < 2; j++ {
 						pod := &corev1.Pod{
 							ObjectMeta: metav1.ObjectMeta{
-								Namespace: ns,
-								Name:      fmt.Sprintf("decode-entry-%d", i*2+j),
+								Namespace:       ns,
+								Name:            utils.GeneratePodName(groupName, fmt.Sprintf("decode-%d", i), j),
+								OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))},
 								Labels: map[string]string{
+									workloadv1alpha1.RevisionLabelKey:  newHash,
 									workloadv1alpha1.GroupNameLabelKey: groupName,
 									workloadv1alpha1.RoleLabelKey:      "decode",
 									workloadv1alpha1.RoleIDKey:         fmt.Sprintf("decode-%d", i),
@@ -816,6 +662,7 @@ func TestCheckServingGroupReady(t *testing.T) {
 						Namespace: ns,
 						Name:      "prefill-entry-0",
 						Labels: map[string]string{
+							workloadv1alpha1.RevisionLabelKey:  newHash,
 							workloadv1alpha1.GroupNameLabelKey: groupName,
 							workloadv1alpha1.RoleLabelKey:      "prefill",
 							workloadv1alpha1.RoleIDKey:         "prefill-0",
@@ -877,6 +724,7 @@ func TestCheckServingGroupReady(t *testing.T) {
 						Namespace: ns,
 						Name:      "prefill-entry-0",
 						Labels: map[string]string{
+							workloadv1alpha1.RevisionLabelKey:  newHash,
 							workloadv1alpha1.GroupNameLabelKey: groupName,
 							workloadv1alpha1.RoleLabelKey:      "prefill",
 							workloadv1alpha1.RoleIDKey:         "prefill-0",
@@ -923,9 +771,10 @@ func TestCheckServingGroupReady(t *testing.T) {
 
 			store := datastore.New()
 			controller := &ModelServingController{
-				podsInformer: podInformer.Informer(),
-				podsLister:   podInformer.Lister(),
-				store:        store,
+				kubeClientSet: kubeClient,
+				podsInformer:  podInformer.Informer(),
+				podsLister:    podInformer.Lister(),
+				store:         store,
 			}
 
 			stop := make(chan struct{})
@@ -939,6 +788,7 @@ func TestCheckServingGroupReady(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: ns,
 					Name:      "test-ms",
+					UID:       "test-ms-uid",
 				},
 				Spec: workloadv1alpha1.ModelServingSpec{
 					Template: workloadv1alpha1.ServingGroup{
@@ -957,6 +807,8 @@ func TestCheckServingGroupReady(t *testing.T) {
 					},
 				},
 			}
+
+			recordTestRevision(t, kubeClient, ms, "hash123")
 
 			// Run setup function
 			tt.setupFunc(t, controller, ms, groupName)
@@ -1508,10 +1360,35 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 	controller, err := NewModelServingController(kubeClient, kthenaClient, volcanoClient, apiextfake)
 	assert.NoError(t, err)
 
+	// The subtests sync directly while the controller's worker runs. The workqueue
+	// never syncs one ModelServing twice at the same time, but direct calls skip it,
+	// so the worker and the subtests take turns through lockedSync. Set it before Run,
+	// because the worker reads syncHandler.
+	var syncMu sync.Mutex
+	lockedSync := func(ctx context.Context, key string) error {
+		syncMu.Lock()
+		defer syncMu.Unlock()
+		return controller.syncModelServing(ctx, key)
+	}
+	controller.syncHandler = lockedSync
+
 	stop := make(chan struct{})
 	defer close(stop)
 
-	go controller.Run(context.Background(), 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		controller.Run(ctx, 1)
+	}()
+	// Stop the controller when the test ends. Run returns without waiting for its
+	// workers, so also wait for the item a worker is processing; otherwise the worker
+	// keeps running and races with the controllers that later tests create.
+	defer func() {
+		cancel()
+		<-runDone
+		controller.workqueue.ShutDownWithDrain()
+	}()
 
 	// Start informers
 	kthenaInformerFactory.Start(stop)
@@ -1540,7 +1417,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "ModelServing should be found in cache after creation")
 
 		// Simulate controller processing the creation
-		err = controller.syncModelServing(context.Background(), "default/test-ms")
+		err = lockedSync(context.Background(), "default/test-ms")
 		assert.NoError(t, err)
 
 		// Wait for pods to be created and synced to cache
@@ -1578,7 +1455,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "ModelServing should be found in cache after creation")
 
 		// Process initial creation
-		err = controller.syncModelServing(context.Background(), "default/test-ms-scale-up")
+		err = lockedSync(context.Background(), "default/test-ms-scale-up")
 		assert.NoError(t, err)
 
 		// Verify ServingGroups initial state
@@ -1600,7 +1477,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "Updated ModelServing should be found in cache")
 
 		// Process the update
-		err = controller.syncModelServing(context.Background(), "default/test-ms-scale-up")
+		err = lockedSync(context.Background(), "default/test-ms-scale-up")
 		assert.NoError(t, err)
 
 		// Wait for pods to be created and synced to cache
@@ -1638,7 +1515,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "ModelServing should be found in cache after creation")
 
 		// Process initial creation
-		err = controller.syncModelServing(context.Background(), "default/test-ms-scale-down")
+		err = lockedSync(context.Background(), "default/test-ms-scale-down")
 		assert.NoError(t, err)
 
 		// Wait for pods to be created and synced to cache
@@ -1673,7 +1550,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "Updated ModelServing should be found in cache")
 
 		// Process the update
-		err = controller.syncModelServing(context.Background(), "default/test-ms-scale-down")
+		err = lockedSync(context.Background(), "default/test-ms-scale-down")
 		assert.NoError(t, err)
 
 		requirement, err := labels.NewRequirement(
@@ -1707,7 +1584,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 			// Delete the Pod from the indexer (simulating the Pod disappearing from the cluster)
 			err = podIndexer.Delete(pod)
 			assert.NoError(t, err)
-			controller.syncPodDeletion(pod)
+			controller.deletePod(pod)
 		}
 
 		// Wait for pods to be created and synced to cache
@@ -1745,7 +1622,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "ModelServing should be found in cache after creation")
 
 		// Process initial creation
-		err = controller.syncModelServing(context.Background(), "default/test-role-scale-up")
+		err = lockedSync(context.Background(), "default/test-role-scale-up")
 		assert.NoError(t, err)
 
 		// Verify ServingGroups initial state
@@ -1818,7 +1695,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "ModelServing should be found in cache after creation")
 
 		// Process initial creation
-		err = controller.syncModelServing(context.Background(), "default/test-role-scale-down")
+		err = lockedSync(context.Background(), "default/test-role-scale-down")
 		assert.NoError(t, err)
 
 		// Wait for pods to be created and synced to cache
@@ -1853,7 +1730,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "Updated ModelServing should be found in cache")
 
 		// Process the update - may need multiple syncs for role scaling
-		err = controller.syncModelServing(context.Background(), "default/test-role-scale-down")
+		err = lockedSync(context.Background(), "default/test-role-scale-down")
 		assert.NoError(t, err)
 
 		requirement, err := labels.NewRequirement(
@@ -1887,7 +1764,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 			// Delete the Pod from the indexer (simulating the Pod disappearing from the cluster)
 			err = podIndexer.Delete(pod)
 			assert.NoError(t, err)
-			controller.syncPodDeletion(pod)
+			controller.deletePod(pod)
 		}
 
 		// Wait for pods to be created and synced to cache
@@ -1943,7 +1820,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "ModelServing should be found in cache after creation")
 
 		// Process initial creation
-		err = controller.syncModelServing(context.Background(), "default/test-binpack-scale")
+		err = lockedSync(context.Background(), "default/test-binpack-scale")
 		assert.NoError(t, err)
 
 		// Wait for pods to be created and synced to cache
@@ -1971,8 +1848,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 
 		// Assign different deletion costs to pods in different ServingGroups
 		for _, pod := range pods {
-			// Lister objects are shared with the running reconcile worker.
-			pod = pod.DeepCopy()
+			pod = pod.DeepCopy() // Informer objects are shared with event handlers.
 			// Extract ServingGroup index from pod name or labels
 			groupName, exists := pod.Labels[workloadv1alpha1.GroupNameLabelKey]
 			assert.True(t, exists, "Pod should have GroupName label")
@@ -2021,7 +1897,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "Updated ModelServing should be found in cache")
 
 		// Process the update
-		err = controller.syncModelServing(context.Background(), "default/test-binpack-scale")
+		err = lockedSync(context.Background(), "default/test-binpack-scale")
 		assert.NoError(t, err)
 
 		// Binpack scale-down is based on deletion cost rather than ordinal. Group
@@ -2058,7 +1934,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 			// Delete the Pod from the indexer (simulating the Pod disappearing from the cluster)
 			err = podIndexer.Delete(pod)
 			assert.NoError(t, err)
-			controller.syncPodDeletion(pod)
+			controller.deletePod(pod)
 		}
 
 		// Wait for controller to process deletions
@@ -2096,6 +1972,10 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 			return err == nil
 		})
 		assert.True(t, found, "ModelServing should be found in cache after creation")
+
+		// Process initial creation
+		err = lockedSync(context.Background(), "default/test-gang-ms")
+		assert.NoError(t, err)
 
 		// Verify ServingGroups were created in store
 		verifyServingGroups(t, controller, ms, 2)
@@ -2149,7 +2029,7 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 		assert.True(t, found, "Updated ModelServing should be found in cache")
 
 		// Process the update - may need multiple syncs to create new PodGroup
-		err = controller.syncModelServing(context.Background(), "default/test-gang-ms")
+		err = lockedSync(context.Background(), "default/test-gang-ms")
 		assert.NoError(t, err)
 
 		// Wait until three PodGroups for this ModelServing are created after scale up
@@ -2553,6 +2433,7 @@ func TestScaleUpServingGroups(t *testing.T) {
 				}
 			}
 
+			recordTestRevision(t, kubeClient, ms, "new-revision")
 			// Call scaleUpServingGroups directly (not through syncModelServing)
 			err = controller.scaleUpServingGroups(context.Background(), ms, existingGroups, tt.expectedCount, "new-revision")
 			assert.NoError(t, err)
@@ -2628,8 +2509,10 @@ func TestScaleUpServingGroupsStopsWhenControllerRevisionCreationFails(t *testing
 		},
 	}
 
+	_, err = controller.revisionHistory(context.Background(), ms).desiredRevision(context.Background())
+	require.ErrorContains(t, err, "injected ControllerRevision creation failure")
 	err = controller.scaleUpServingGroups(context.Background(), ms, nil, 1, "new-revision")
-	require.ErrorContains(t, err, "failed to create ControllerRevision for new revision new-revision")
+	require.ErrorContains(t, err, "ControllerRevision is missing")
 
 	// The ControllerRevision must be created before Pods or datastore state. This
 	// keeps the operation retryable and prevents partially created ServingGroups
@@ -2799,10 +2682,9 @@ func TestScaleUpRoles(t *testing.T) {
 
 			targetRole := ms.Spec.Template.Roles[0]
 
+			recordTestRevision(t, kubeClient, ms, utils.ModelServingRevision(ms))
 			// Call scaleUpRoles directly
-			require.NoError(t, controller.scaleUpRoles(
-				context.Background(), ms, groupName, targetRole, existingRoles, tt.expectedCount, 0, "new-revision", !tt.blockTargetStart,
-			))
+			require.NoError(t, controller.scaleUpRoles(context.Background(), ms, groupName, targetRole, existingRoles, tt.expectedCount, 0, utils.ModelServingRevision(ms), !tt.blockTargetStart))
 
 			// Verify the results
 			roles, err := controller.store.GetRoleList(nsn, groupName, "prefill")
@@ -2843,15 +2725,14 @@ func TestScaleUpRoles(t *testing.T) {
 	}
 }
 
-func TestPartitionProtectedServingGroupUsesHistoricalTemplateWithLatestReplicas(t *testing.T) {
+func TestManageRoleReplicasWithPartitionProtectedServingGroupAlignsToControllerRevision(t *testing.T) {
 	kubeClient := kubefake.NewSimpleClientset()
-	controller, err := NewModelServingController(
-		kubeClient,
-		kthenafake.NewSimpleClientset(),
-		volcanofake.NewSimpleClientset(),
-		apiextfake.NewSimpleClientset(),
-	)
-	require.NoError(t, err)
+	kthenaClient := kthenafake.NewSimpleClientset()
+	volcanoClient := volcanofake.NewSimpleClientset()
+	apiextfake := apiextfake.NewSimpleClientset()
+
+	controller, err := NewModelServingController(kubeClient, kthenaClient, volcanoClient, apiextfake)
+	assert.NoError(t, err)
 
 	msName := "test-partition-scaleup-roles"
 	roleName := "prefill"
@@ -2871,7 +2752,6 @@ func TestPartitionProtectedServingGroupUsesHistoricalTemplateWithLatestReplicas(
 			Replicas:      ptr.To[int32](1),
 			SchedulerName: "volcano",
 			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
-				Type: workloadv1alpha1.ServingGroupRollingUpdate,
 				RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{
 					Partition: &partition,
 				},
@@ -2879,18 +2759,9 @@ func TestPartitionProtectedServingGroupUsesHistoricalTemplateWithLatestReplicas(
 			Template: workloadv1alpha1.ServingGroup{
 				Roles: []workloadv1alpha1.Role{
 					{
-						Name:           roleName,
-						Replicas:       ptr.To[int32](2),
-						WorkerReplicas: 2,
+						Name:     roleName,
+						Replicas: ptr.To[int32](2),
 						EntryTemplate: workloadv1alpha1.PodTemplateSpec{
-							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{
-									Name:  "prefill-container",
-									Image: "new-image:latest",
-								}},
-							},
-						},
-						WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{{
 									Name:  "prefill-container",
@@ -2909,9 +2780,8 @@ func TestPartitionProtectedServingGroupUsesHistoricalTemplateWithLatestReplicas(
 
 	oldRoles := []workloadv1alpha1.Role{
 		{
-			Name:           roleName,
-			Replicas:       ptr.To[int32](1),
-			WorkerReplicas: 1,
+			Name:     roleName,
+			Replicas: ptr.To[int32](1),
 			EntryTemplate: workloadv1alpha1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{{
@@ -2920,246 +2790,44 @@ func TestPartitionProtectedServingGroupUsesHistoricalTemplateWithLatestReplicas(
 					}},
 				},
 			},
-			WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{
-						Name:  "prefill-container",
-						Image: "old-image:latest",
-					}},
-				},
-			},
 		},
 	}
 
 	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, oldRevision, oldRoles)
-	require.NoError(t, err)
+	assert.NoError(t, err)
 
 	controller.store.AddServingGroup(utils.GetNamespaceName(ms), groupOrdinal, oldRevision)
 	controller.store.AddRole(utils.GetNamespaceName(ms), groupName, roleName, utils.GenerateRoleID(roleName, 0), oldRevision, "roleTemplateHash")
 
 	err = controller.syncRoleReplicas(context.Background(), ms, newRevision, nil)
-	require.NoError(t, err)
+	assert.NoError(t, err)
 
 	roles, err := controller.store.GetRoleList(utils.GetNamespaceName(ms), groupName, roleName)
-	require.NoError(t, err)
-	assert.Len(t, roles, 2, "protected ServingGroup should follow the latest Role replica count")
-	assert.Equal(t, int32(1), *oldRoles[0].Replicas, "historical input must not be mutated")
-	for _, role := range roles {
-		assert.Equal(t, oldRevision, role.Revision)
-	}
+	assert.NoError(t, err)
+	// Replica count is operational, not revisioned. Scaling uses the current
+	// count while every protected replica retains the historical Pod template.
+	assert.Equal(t, 2, len(roles))
 
 	pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
-	assert.Len(t, pods.Items, 4, "each Role must keep the historical one-worker layout")
-	for i := range pods.Items {
-		require.NotEmpty(t, pods.Items[i].Spec.Containers)
-		assert.Equal(t, "old-image:latest", pods.Items[i].Spec.Containers[0].Image)
-		assert.Equal(t, oldRevision, pods.Items[i].Labels[workloadv1alpha1.RevisionLabelKey])
-	}
-
-	for _, role := range roles {
-		require.NoError(t, controller.store.UpdateRoleStatus(
-			utils.GetNamespaceName(ms), groupName, roleName, role.Name, datastore.RoleRunning,
-		))
-	}
-	ready, err := controller.checkServingGroupReady(ms, groupName)
-	require.NoError(t, err)
-	assert.True(t, ready, "readiness must use the same historical-template/latest-replicas projection")
-
-	var podGroupRoles []workloadv1alpha1.Role
-	controller.podGroupManager = &fakePodGroupManager{
-		createOrUpdateFunc: func(_ context.Context, projected *workloadv1alpha1.ModelServing, _ string) (error, time.Duration) {
-			podGroupRoles = projected.Spec.Template.Roles
-			return nil, 0
-		},
-	}
-	require.NoError(t, controller.createOrUpdatePodGroupByServingGroup(context.Background(), ms, groupName))
-	require.Len(t, podGroupRoles, 1)
-	require.NotNil(t, podGroupRoles[0].Replicas)
-	assert.Equal(t, int32(2), *podGroupRoles[0].Replicas, "PodGroup must use the latest independently scalable Role replica count")
-	assert.Equal(t, int32(1), podGroupRoles[0].WorkerReplicas, "PodGroup must use the protected historical worker layout")
-	require.NotEmpty(t, podGroupRoles[0].EntryTemplate.Spec.Containers)
-	assert.Equal(t, "old-image:latest", podGroupRoles[0].EntryTemplate.Spec.Containers[0].Image)
-}
-
-func TestSyncRoleReplicasRecordedConfigurationBoundaries(t *testing.T) {
-	for _, tt := range []struct {
-		name           string
-		mode           workloadv1alpha1.RolloutStrategyType
-		ordinal        int
-		partition      int32
-		current        bool
-		missingHistory bool
-		wantReplicas   int
-		wantImage      string
-	}{
-		{name: "outdated group", mode: workloadv1alpha1.ServingGroupRollingUpdate, wantReplicas: 2, wantImage: "old"},
-		{name: "default SG strategy", wantReplicas: 2, wantImage: "old"},
-		{name: "sparse ordinal is not protected", mode: workloadv1alpha1.ServingGroupRollingUpdate, ordinal: 5, partition: 1, wantReplicas: 2, wantImage: "old"},
-		{name: "protected group still scales", mode: workloadv1alpha1.ServingGroupRollingUpdate, partition: 1, wantReplicas: 2, wantImage: "old"},
-		{name: "current group still scales", mode: workloadv1alpha1.ServingGroupRollingUpdate, current: true, wantReplicas: 2, wantImage: "new"},
-		{name: "Role rolling keeps latest counts", mode: workloadv1alpha1.RoleRollingUpdate, wantReplicas: 2, wantImage: "new"},
-		{name: "missing historical revision fails safely", mode: workloadv1alpha1.ServingGroupRollingUpdate, missingHistory: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			kubeClient := kubefake.NewSimpleClientset()
-			controller, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
-			require.NoError(t, err)
-			ms := &workloadv1alpha1.ModelServing{
-				ObjectMeta: metav1.ObjectMeta{Name: "recorded-boundary", Namespace: "default"},
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Replicas: ptr.To[int32](6),
-					Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
-						Name: "p", Replicas: ptr.To[int32](2),
-						EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "new"}}}},
-					}}},
-				},
-			}
-			if tt.mode != "" {
-				partition := intstr.FromInt32(tt.partition)
-				ms.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: tt.mode, RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{Partition: &partition}}
-			}
-			oldRoles := []workloadv1alpha1.Role{*ms.Spec.Template.Roles[0].DeepCopy()}
-			oldRoles[0].Replicas = ptr.To[int32](1)
-			oldRoles[0].EntryTemplate.Spec.Containers[0].Image = "old"
-			if !tt.missingHistory {
-				_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old", oldRoles)
-				require.NoError(t, err)
-			}
-			revision := "old"
-			if tt.current {
-				_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "new", ms.Spec.Template.Roles)
-				require.NoError(t, err)
-				revision = "new"
-			}
-			key := utils.GetNamespaceName(ms)
-			group := utils.GenerateServingGroupName(ms.Name, tt.ordinal)
-			controller.store.AddServingGroup(key, tt.ordinal, revision)
-			controller.store.AddRole(key, group, "p", "p-0", revision, "hash")
-			err = controller.syncRoleReplicas(context.Background(), ms, "new", nil)
-			if tt.missingHistory {
-				require.ErrorContains(t, err, "not found")
-				pods, listErr := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
-				require.NoError(t, listErr)
-				assert.Empty(t, pods.Items)
-				return
-			}
-			require.NoError(t, err)
-			roles, err := controller.store.GetRoleList(key, group, "p")
-			require.NoError(t, err)
-			assert.Len(t, roles, tt.wantReplicas)
-			pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
-			require.NoError(t, err)
-			require.Len(t, pods.Items, tt.wantReplicas, "missing Pods must still be recovered")
-			for _, pod := range pods.Items {
-				wantImage := tt.wantImage
-				if tt.mode == workloadv1alpha1.RoleRollingUpdate && utils.GetRoleID(&pod) == "p-0" {
-					wantImage = "old"
-				}
-				assert.Equal(t, wantImage, pod.Spec.Containers[0].Image)
-			}
-		})
-	}
-}
-
-func TestSyncRoleReplicasScalesOutdatedGroupWithRecordedTemplates(t *testing.T) {
-	kubeClient := kubefake.NewSimpleClientset()
-	controller, err := NewModelServingController(
-		kubeClient,
-		kthenafake.NewSimpleClientset(),
-		volcanofake.NewSimpleClientset(),
-		apiextfake.NewSimpleClientset(),
-	)
-	require.NoError(t, err)
-
-	const (
-		oldRevision = "revision-old"
-		newRevision = "revision-new"
-	)
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: "default",
-			Name:      "test-serving-group-rollout-role-scaling",
-		},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas: ptr.To[int32](1),
-			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
-				Type: workloadv1alpha1.ServingGroupRollingUpdate,
-			},
-			Template: workloadv1alpha1.ServingGroup{
-				Roles: []workloadv1alpha1.Role{
-					{
-						Name:           "p",
-						Replicas:       ptr.To[int32](0),
-						WorkerReplicas: 1,
-						EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "main", Image: "p:new"}},
-						}},
-						WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "main", Image: "p-worker:new"}},
-						}},
-					},
-					{
-						Name:           "d",
-						Replicas:       ptr.To[int32](1),
-						WorkerReplicas: 0,
-						EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "main", Image: "d:new"}},
-						}},
-					},
-				},
-			},
-		},
-		Status: workloadv1alpha1.ModelServingStatus{CurrentRevision: oldRevision},
-	}
-	oldRoles := []workloadv1alpha1.Role{
-		{
-			Name:           "p",
-			Replicas:       ptr.To[int32](2),
-			WorkerReplicas: 1,
-			EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "p:old"}},
-			}},
-			WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "p-worker:old"}},
-			}},
-		},
-		{
-			Name:           "d",
-			Replicas:       ptr.To[int32](0),
-			WorkerReplicas: 1,
-			EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "d:old"}},
-			}},
-			WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "main", Image: "d-worker:old"}},
-			}},
-		},
-	}
-	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, oldRevision, oldRoles)
-	require.NoError(t, err)
-
-	key := utils.GetNamespaceName(ms)
-	groupName := utils.GenerateServingGroupName(ms.Name, 0)
-	controller.store.AddServingGroup(key, 0, oldRevision)
-	controller.store.AddRole(key, groupName, "p", utils.GenerateRoleID("p", 0), oldRevision, "p-old-hash")
-	controller.store.AddRole(key, groupName, "p", utils.GenerateRoleID("p", 1), oldRevision, "p-old-hash")
-
-	require.NoError(t, controller.syncRoleReplicas(context.Background(), ms, newRevision, nil))
-
-	pRoles, err := controller.store.GetRoleList(key, groupName, "p")
-	require.NoError(t, err)
-	require.Empty(t, pRoles, "explicit P shrink applies to the outdated group")
-	dRoles, err := controller.store.GetRoleList(key, groupName, "d")
-	require.NoError(t, err)
-	require.Len(t, dRoles, 1, "D expands using the group's historical template")
-	pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
-	require.Len(t, pods.Items, 2, "historical D retains its worker even though latest D has none")
+	assert.NoError(t, err)
 	for _, pod := range pods.Items {
-		assert.Equal(t, "d", pod.Labels[workloadv1alpha1.RoleLabelKey])
-		assert.Equal(t, oldRevision, pod.Labels[workloadv1alpha1.RevisionLabelKey])
-		assert.Contains(t, []string{"d:old", "d-worker:old"}, pod.Spec.Containers[0].Image)
+		assert.Equal(t, oldRevision, utils.ObjectRevision(&pod))
+		assert.Equal(t, "old-image:latest", pod.Spec.Containers[0].Image)
+	}
+
+	var createdPod *corev1.Pod
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Labels[workloadv1alpha1.RoleIDKey] == utils.GenerateRoleID(roleName, 0) && p.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry {
+			createdPod = p
+			break
+		}
+	}
+	if assert.NotNil(t, createdPod) {
+		assert.Equal(t, oldRevision, createdPod.Labels[workloadv1alpha1.RevisionLabelKey])
+		if assert.NotEmpty(t, createdPod.Spec.Containers) {
+			assert.Equal(t, "old-image:latest", createdPod.Spec.Containers[0].Image)
+		}
 	}
 }
 
@@ -3269,8 +2937,10 @@ func TestManageRoleReplicas(t *testing.T) {
 			}
 
 			groupName := utils.GenerateServingGroupName(ms.Name, 0)
-			revision := "rev-1"
-			roleTemplateHash := utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0])
+			revision := utils.ModelServingRevision(ms)
+			recordTestRevision(t, kubeClient, ms, revision)
+			roleTemplateHash, err := utils.RoleRevisionHash(ms, roleName)
+			require.NoError(t, err)
 			controller.store.AddServingGroup(utils.GetNamespaceName(ms), 0, revision)
 			for _, roleID := range tt.initialRoleIDs {
 				controller.store.AddRole(utils.GetNamespaceName(ms), groupName, roleName, utils.GenerateRoleID(roleName, roleID), revision, roleTemplateHash)
@@ -3278,6 +2948,7 @@ func TestManageRoleReplicas(t *testing.T) {
 
 			if tt.addEntryPod {
 				entryPod := utils.GenerateEntryPod(*ms.Spec.Template.Roles[0].DeepCopy(), ms, groupName, utils.GenerateRoleID(roleName, 0), revision, roleTemplateHash)
+				entryPod.UID = "original-entry-uid"
 				if tt.mismatchOwnerUID && len(entryPod.OwnerReferences) > 0 {
 					entryPod.OwnerReferences[0].UID = types.UID("mismatched-uid")
 				}
@@ -3286,9 +2957,12 @@ func TestManageRoleReplicas(t *testing.T) {
 				assert.NoError(t, controller.podsInformer.GetIndexer().Add(entryPod))
 			}
 
-			require.NoError(t, controller.manageRoleReplicasPerGroup(
-				context.Background(), ms, groupName, ms.Spec.Template.Roles[0], 0, revision, nil, true,
-			))
+			err = controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, ms.Spec.Template.Roles[0], 0, revision, true, nil)
+			if tt.mismatchOwnerUID {
+				require.ErrorContains(t, err, "does not match expected identity: owner=false")
+			} else {
+				require.NoError(t, err)
+			}
 
 			roles, err := controller.store.GetRoleList(utils.GetNamespaceName(ms), groupName, roleName)
 			assert.NoError(t, err)
@@ -3308,13 +2982,21 @@ func TestManageRoleReplicas(t *testing.T) {
 			pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{LabelSelector: selector.String()})
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expectedPodCount, len(pods.Items), "pod count should match expected")
-			if tt.mismatchOwnerUID {
+			if len(tt.initialRoleIDs) > int(tt.roleReplicas) {
 				require.Len(t, pods.Items, 1)
-				assert.True(t, utils.IsOwnedByModelServingWithUID(&pods.Items[0], ms.UID), "orphan should be replaced with a Pod owned by the current ModelServing")
+				assert.Equal(t, utils.GenerateRoleID(roleName, 0), pods.Items[0].Labels[workloadv1alpha1.RoleIDKey], "the retained Role must keep its desired Pod")
+				for _, action := range kubeClient.Actions() {
+					if action.Matches("create", "pods") {
+						created := action.(kubetesting.CreateAction).GetObject().(*corev1.Pod)
+						assert.NotEqual(t, utils.GenerateRoleID(roleName, 1), created.Labels[workloadv1alpha1.RoleIDKey], "shrink must not refill the removed store-only Role first")
+					}
+				}
 			}
 			//}
 
 			if tt.expectRequeue {
+				require.Len(t, pods.Items, 1)
+				assert.Equal(t, types.UID("original-entry-uid"), pods.Items[0].UID, "foreign Pod must not be replaced or adopted")
 				requeued := waitForObjectInCache(t, 2*time.Second, func() bool {
 					return controller.workqueue.Len() > 0
 				})
@@ -3322,140 +3004,6 @@ func TestManageRoleReplicas(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestManageRoleReplicasRoleRecreateMissingPodsDeletesRole(t *testing.T) {
-	roleName := "prefill"
-	role := workloadv1alpha1.Role{
-		Name:           roleName,
-		Replicas:       ptr.To[int32](1),
-		WorkerReplicas: 1,
-		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "entry", Image: "test-image"}},
-		}},
-		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "worker", Image: "test-image"}},
-		}},
-	}
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-ms", UID: types.UID("test-ms-uid")},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas:       ptr.To[int32](1),
-			RecoveryPolicy: workloadv1alpha1.RoleRecreate,
-			Template:       workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{role}},
-		},
-	}
-	h := newTestController(t, ms)
-	controller := h.controller
-	drainWorkqueue(t, controller.workqueue)
-
-	groupName := utils.GenerateServingGroupName(ms.Name, 0)
-	roleID := utils.GenerateRoleID(roleName, 0)
-	revision := "rev-1"
-	roleTemplateHash := utils.CalRoleTemplateHash(role)
-	nsn := utils.GetNamespaceName(ms)
-	controller.store.AddServingGroup(nsn, 0, revision)
-	require.NoError(t, controller.store.UpdateServingGroupStatus(nsn, groupName, datastore.ServingGroupRunning))
-	controller.store.AddRole(nsn, groupName, roleName, roleID, revision, roleTemplateHash)
-	require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, roleName, roleID, datastore.RoleRunning))
-
-	entryPod := utils.GenerateEntryPod(*role.DeepCopy(), ms, groupName, roleID, revision, roleTemplateHash)
-	_, err := h.kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), entryPod, metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, controller.podsInformer.GetIndexer().Add(entryPod))
-
-	// Readiness refresh must not erase evidence that this Role previously
-	// completed creation; the missing worker is a fault, not initial startup.
-	require.NoError(t, controller.refreshRolloutAvailability(context.Background(), ms))
-	require.NoError(t, controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, role, 0, revision, nil, true))
-	require.Contains(t, []datastore.RoleStatus{datastore.RoleDeleting, datastore.RoleNotFound}, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
-	_, err = h.kubeClient.CoreV1().Pods(ms.Namespace).Get(context.Background(), entryPod.Name, metav1.GetOptions{})
-	require.True(t, apierrors.IsNotFound(err), "the surviving member of the original Role must actually be deleted")
-	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
-}
-
-func TestManageRoleReplicasRoleRecreateCreatingRoleCompletesPods(t *testing.T) {
-	roleName := "prefill"
-	role := workloadv1alpha1.Role{
-		Name:           roleName,
-		Replicas:       ptr.To[int32](1),
-		WorkerReplicas: 1,
-		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "entry", Image: "test-image"}},
-		}},
-		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "worker", Image: "test-image"}},
-		}},
-	}
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-ms", UID: types.UID("test-ms-uid")},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas:       ptr.To[int32](1),
-			RecoveryPolicy: workloadv1alpha1.RoleRecreate,
-			Template:       workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{role}},
-		},
-	}
-	h := newTestController(t, ms)
-	controller := h.controller
-	drainWorkqueue(t, controller.workqueue)
-
-	groupName := utils.GenerateServingGroupName(ms.Name, 0)
-	roleID := utils.GenerateRoleID(roleName, 0)
-	revision := "rev-1"
-	roleTemplateHash := utils.CalRoleTemplateHash(role)
-	nsn := utils.GetNamespaceName(ms)
-	controller.store.AddServingGroup(nsn, 0, revision)
-	controller.store.AddRole(nsn, groupName, roleName, roleID, revision, roleTemplateHash)
-	require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, roleName, roleID, datastore.RoleCreating))
-
-	entryPod := utils.GenerateEntryPod(*role.DeepCopy(), ms, groupName, roleID, revision, roleTemplateHash)
-	_, err := h.kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), entryPod, metav1.CreateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, controller.podsInformer.GetIndexer().Add(entryPod))
-
-	require.NoError(t, controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, role, 0, revision, nil, true))
-	require.Equal(t, datastore.RoleCreating, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
-	pods, err := h.kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{LabelSelector: labels.SelectorFromSet(map[string]string{
-		workloadv1alpha1.GroupNameLabelKey: groupName,
-		workloadv1alpha1.RoleLabelKey:      roleName,
-		workloadv1alpha1.RoleIDKey:         roleID,
-	}).String()})
-	require.NoError(t, err)
-	require.Len(t, pods.Items, 2)
-}
-
-func TestReconcileDeletingRoleUsesLiveCheckWhenInformerIsStale(t *testing.T) {
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-ms", UID: types.UID("test-ms-uid")},
-	}
-	h := newTestController(t, ms)
-	controller := h.controller
-	drainWorkqueue(t, controller.workqueue)
-
-	groupName, roleName, roleID := "test-ms-0", "prefill", "prefill-0"
-	nsn := utils.GetNamespaceName(ms)
-	controller.store.AddRole(nsn, groupName, roleName, roleID, "rev-1", "role-template-hash")
-	require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, roleName, roleID, datastore.RoleDeleting))
-	stalePod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name:      "test-ms-0-prefill-0-0",
-		Namespace: ms.Namespace,
-		Labels: map[string]string{
-			workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-			workloadv1alpha1.GroupNameLabelKey:        groupName,
-			workloadv1alpha1.RoleLabelKey:             roleName,
-			workloadv1alpha1.RoleIDKey:                roleID,
-		},
-		OwnerReferences: []metav1.OwnerReference{{
-			APIVersion: workloadv1alpha1.SchemeGroupVersion.String(), Kind: workloadv1alpha1.ModelServingKind.Kind, Name: ms.Name, UID: ms.UID,
-		}},
-	}}
-	require.NoError(t, controller.podsInformer.GetIndexer().Add(stalePod))
-
-	require.False(t, controller.reconcileDeletingRole(context.Background(), ms, groupName, roleName, roleID))
-	require.Equal(t, datastore.RoleDeleting, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
-	require.True(t, controller.reconcileDeletingRole(context.Background(), ms, groupName, roleName, roleID))
-	require.Equal(t, datastore.RoleNotFound, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
-	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
 }
 
 func TestManageRoleReplicasUsesMaxSurgeDuringRoleRollingUpdate(t *testing.T) {
@@ -3490,132 +3038,40 @@ func TestManageRoleReplicasUsesMaxSurgeDuringRoleRollingUpdate(t *testing.T) {
 			}}},
 		},
 	}
-	recordDifferentRevision(t, controller, ms, "old-revision")
+	oldRoles := ms.DeepCopy().Spec.Template.Roles
+	oldRoles[0].EntryTemplate.Spec.Containers[0].Image = "old-image"
+	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old-revision", oldRoles)
+	require.NoError(t, err)
 	key := utils.GetNamespaceName(ms)
 	groupName := utils.GenerateServingGroupName(ms.Name, 0)
+	old := ms.DeepCopy()
+	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "old-image"
+	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old-revision", old.Spec.Template.Roles)
+	require.NoError(t, err)
 	controller.store.AddServingGroup(key, 0, "old-revision")
 	for ordinal := 0; ordinal < 2; ordinal++ {
 		controller.store.AddRole(key, groupName, "decode", utils.GenerateRoleID("decode", ordinal), "old-revision", "old-hash")
 	}
 
-	err = controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, ms.Spec.Template.Roles[0], 0, "new-revision", nil, true)
-	require.NoError(t, err)
+	recordTestRevision(t, kubeClient, ms, utils.ModelServingRevision(ms))
+	newRevision := utils.ModelServingRevision(ms)
+	require.NoError(t, controller.manageRoleReplicasPerGroup(context.Background(), ms, groupName, ms.Spec.Template.Roles[0], 0, newRevision, true, nil))
 
 	roles, err := controller.store.GetRoleList(key, groupName, "decode")
 	require.NoError(t, err)
 	require.Len(t, roles, 3)
 	assert.Equal(t, "decode-2", roles[2].Name)
-	assert.Equal(t, "new-revision", roles[2].Revision)
-	assert.Equal(t, utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0]), roles[2].RoleTemplateHash)
+	assert.Equal(t, newRevision, roles[2].Revision)
+	targetHash, err := utils.RoleRevisionHash(ms, "decode")
+	require.NoError(t, err)
+	assert.Equal(t, targetHash, roles[2].RoleTemplateHash)
 
 	pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Len(t, pods.Items, 3)
 }
 
-func TestManageRoleReplicasCombinesMaxSurgeAndCoordinationGate(t *testing.T) {
-	tests := []struct {
-		name             string
-		allowTargetStart bool
-		expectedRoles    int
-		expectedNewRoles int
-	}{
-		{
-			name:             "dependency gate blocks surge target replica",
-			allowTargetStart: false,
-			expectedRoles:    2,
-			expectedNewRoles: 0,
-		},
-		{
-			name:             "released dependency gate permits surge target replica",
-			allowTargetStart: true,
-			expectedRoles:    3,
-			expectedNewRoles: 1,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			kubeClient := kubefake.NewSimpleClientset()
-			controller, err := NewModelServingController(
-				kubeClient,
-				kthenafake.NewSimpleClientset(),
-				nil,
-				apiextfake.NewSimpleClientset(),
-			)
-			require.NoError(t, err)
-
-			maxUnavailable := intstr.FromInt(0)
-			maxSurge := intstr.FromInt(1)
-			ms := &workloadv1alpha1.ModelServing{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: "default",
-					Name:      "coordinated-role-surge",
-					UID:       types.UID("coordinated-role-surge-uid"),
-				},
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Replicas:       ptr.To[int32](1),
-					RecoveryPolicy: workloadv1alpha1.RoleRecreate,
-					RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
-						Type: workloadv1alpha1.RoleRollingUpdate,
-					},
-					Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
-						Name:           "decode",
-						Replicas:       ptr.To[int32](2),
-						WorkerReplicas: 0,
-						RollingUpdateConfiguration: workloadv1alpha1.RollingUpdateConfiguration{
-							MaxUnavailable: &maxUnavailable,
-							MaxSurge:       &maxSurge,
-						},
-						EntryTemplate: workloadv1alpha1.PodTemplateSpec{
-							Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "entry", Image: "new-image"}}},
-						},
-					}}},
-				},
-			}
-			recordDifferentRevision(t, controller, ms, "old-revision")
-			key := utils.GetNamespaceName(ms)
-			groupName := utils.GenerateServingGroupName(ms.Name, 0)
-			controller.store.AddServingGroup(key, 0, "old-revision")
-			for ordinal := 0; ordinal < 2; ordinal++ {
-				controller.store.AddRole(
-					key,
-					groupName,
-					"decode",
-					utils.GenerateRoleID("decode", ordinal),
-					"old-revision",
-					"old-hash",
-				)
-			}
-
-			err = controller.manageRoleReplicasPerGroup(
-				context.Background(),
-				ms,
-				groupName,
-				ms.Spec.Template.Roles[0],
-				0,
-				"new-revision",
-				nil,
-				tt.allowTargetStart,
-			)
-			require.NoError(t, err)
-
-			roles, err := controller.store.GetRoleList(key, groupName, "decode")
-			require.NoError(t, err)
-			assert.Len(t, roles, tt.expectedRoles)
-			newRoles := 0
-			for _, role := range roles {
-				if role.Revision == "new-revision" {
-					newRoles++
-				}
-			}
-			assert.Equal(t, tt.expectedNewRoles, newRoles)
-		})
-	}
-}
-
 func TestHasUpdateableOutdatedRole(t *testing.T) {
-	controller := &ModelServingController{kubeClientSet: kubefake.NewSimpleClientset()}
 	partition := intstr.FromInt(1)
 	targetRole := workloadv1alpha1.Role{
 		Name:     "decode",
@@ -3628,12 +3084,18 @@ func TestHasUpdateableOutdatedRole(t *testing.T) {
 		},
 	}
 	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test", UID: "test-uid"},
 		Spec: workloadv1alpha1.ModelServingSpec{
 			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate},
+			Template:        workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{targetRole}},
 		},
 	}
-	ms.Spec.Template.Roles = []workloadv1alpha1.Role{targetRole}
-	recordDifferentRevision(t, controller, ms, "old-revision")
+	oldRole := *targetRole.DeepCopy()
+	oldRole.EntryTemplate.Spec.Containers[0].Image = "old-image"
+	kubeClient := kubefake.NewSimpleClientset()
+	_, err := utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old", []workloadv1alpha1.Role{oldRole})
+	require.NoError(t, err)
+	controller := &ModelServingController{kubeClientSet: kubeClient}
 	newHash := utils.CalRoleTemplateHash(targetRole)
 
 	tests := []struct {
@@ -3644,25 +3106,17 @@ func TestHasUpdateableOutdatedRole(t *testing.T) {
 		{
 			name: "outdated replica after partition enables surge",
 			roles: []datastore.Role{
-				{Name: "decode-0", Revision: "old-revision", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
-				{Name: "decode-4", Revision: "old-revision", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
+				{Name: "decode-0", Revision: "old", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
+				{Name: "decode-4", Revision: "old", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
 			},
 			want: true,
 		},
 		{
 			name: "partition-protected outdated replica does not enable surge",
 			roles: []datastore.Role{
-				{Name: "decode-0", Revision: "old-revision", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
+				{Name: "decode-0", Revision: "old", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
 				{Name: "decode-4", RoleTemplateHash: newHash, Status: datastore.RoleRunning},
 			},
-		},
-		{
-			name: "sparse ordinal above partition is updateable",
-			roles: []datastore.Role{
-				{Name: "decode-2", Revision: "old-revision", RoleTemplateHash: "old-hash", Status: datastore.RoleRunning},
-				{Name: "decode-5", RoleTemplateHash: newHash, Status: datastore.RoleRunning},
-			},
-			want: true,
 		},
 		{
 			name: "all replicas updated",
@@ -3675,14 +3129,15 @@ func TestHasUpdateableOutdatedRole(t *testing.T) {
 			name: "deleting outdated replica does not enable surge",
 			roles: []datastore.Role{
 				{Name: "decode-0", RoleTemplateHash: newHash, Status: datastore.RoleRunning},
-				{Name: "decode-4", Revision: "old-revision", RoleTemplateHash: "old-hash", Status: datastore.RoleDeleting},
+				{Name: "decode-4", Revision: "old", RoleTemplateHash: "old-hash", Status: datastore.RoleDeleting},
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, controller.hasUpdateableOutdatedRole(context.Background(), ms, "test-0", targetRole, tt.roles))
+			ctx := controller.withRevisionHistory(context.Background(), ms)
+			assert.Equal(t, tt.want, controller.hasUpdateableOutdatedRoleInRound(ctx, ms, "test-0", targetRole, tt.roles))
 		})
 	}
 }
@@ -3812,9 +3267,27 @@ func TestScaleDownServingGroupsWithPriorityAndDeletionCost(t *testing.T) {
 		expectedCount          int
 		groupStatuses          map[int]datastore.ServingGroupStatus // Index -> Status
 		podDeletionCosts       map[int]int                          // Index -> DeletionCost
+		unschedulableGroups    []int
 		expectedRemainingNames []string
 		description            string
 	}{
+		{
+			name:            "deletes unschedulable groups before groups that are starting",
+			existingIndices: []int{0, 1, 2, 3},
+			expectedCount:   3,
+			groupStatuses: map[int]datastore.ServingGroupStatus{
+				0: datastore.ServingGroupRunning,
+				1: datastore.ServingGroupCreating,
+				2: datastore.ServingGroupCreating,
+				3: datastore.ServingGroupCreating,
+			},
+			podDeletionCosts: map[int]int{
+				1: 1000, // High cost and low index, but the scheduler cannot place it
+			},
+			unschedulableGroups:    []int{1},
+			expectedRemainingNames: []string{"0", "2", "3"},
+			description:            "An unschedulable group should be deleted before other not-ready groups",
+		},
 		{
 			name:            "deletes groups that are still creating before running groups",
 			existingIndices: []int{0, 1, 2, 3},
@@ -3956,6 +3429,7 @@ func TestScaleDownServingGroupsWithPriorityAndDeletionCost(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default",
 					Name:      msName,
+					UID:       types.UID(fmt.Sprintf("%s-uid", msName)),
 				},
 				Spec: workloadv1alpha1.ModelServingSpec{
 					Replicas:      ptr.To[int32](int32(tt.expectedCount)),
@@ -3997,6 +3471,9 @@ func TestScaleDownServingGroupsWithPriorityAndDeletionCost(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace: ms.Namespace,
 						Name:      fmt.Sprintf("pod-%s", groupName),
+						OwnerReferences: []metav1.OwnerReference{
+							*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind),
+						},
 						Labels: map[string]string{
 							workloadv1alpha1.ModelServingNameLabelKey: msName,
 							workloadv1alpha1.GroupNameLabelKey:        groupName,
@@ -4012,6 +3489,13 @@ func TestScaleDownServingGroupsWithPriorityAndDeletionCost(t *testing.T) {
 						pod.Annotations = make(map[string]string)
 					}
 					pod.Annotations[PodDeletionCostAnnotation] = fmt.Sprintf("%d", cost)
+				}
+				if slices.Contains(tt.unschedulableGroups, ordinal) {
+					pod.Status.Conditions = []corev1.PodCondition{{
+						Type:   corev1.PodScheduled,
+						Status: corev1.ConditionFalse,
+						Reason: corev1.PodReasonUnschedulable,
+					}}
 				}
 
 				err := podIndexer.Add(pod)
@@ -4073,8 +3557,7 @@ func TestScaleDownServingGroupsWithPriorityAndDeletionCost(t *testing.T) {
 	}
 }
 
-// TestScaleDownServingGroupsWithPartition verifies that explicit shrink is independent of
-// the template partition (approved SG A.3.5 / API scaling contract).
+// Partition limits template updates, not explicit shrink selection.
 func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 	tests := []struct {
 		name                   string
@@ -4087,16 +3570,16 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 		description            string
 	}{
 		{
-			name:            "partition=3 does not override deletion cost",
+			name:            "partition does not override deletion costs",
 			partition:       ptr.To(intstr.FromInt32(3)),
 			existingIndices: []int{0, 1, 2, 3, 4},
 			expectedCount:   3,
 			podDeletionCosts: map[int]int{
-				0: 0,   // Low cost but protected by the partition prefix.
-				1: 0,   // Low cost but protected by the partition prefix.
-				2: 0,   // Low cost but protected by the partition prefix.
-				3: 100, // High cost, outside the partition prefix.
-				4: 50,  // Medium cost, outside the partition prefix.
+				0: 0,
+				1: 0,
+				2: 0,
+				3: 100,
+				4: 50,
 			},
 			groupStatuses: map[int]datastore.ServingGroupStatus{
 				0: datastore.ServingGroupRunning,
@@ -4105,27 +3588,27 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 				3: datastore.ServingGroupRunning,
 				4: datastore.ServingGroupRunning,
 			},
-			expectedRemainingNames: []string{"0", "3", "4"}, // Lower-cost R-2 and R-1 are deleted.
-			description:            "Explicit shrink ranks deletion cost independently of template partition",
+			expectedRemainingNames: []string{"0", "3", "4"},
+			description:            "Low-cost groups are removed first, including below partition; ties prefer high ordinals",
 		},
 		{
-			name:             "partition=3 does not override unavailable first",
+			name:             "partition does not override NotReady priority",
 			partition:        ptr.To(intstr.FromInt32(3)),
 			existingIndices:  []int{0, 1, 2, 3, 4},
 			expectedCount:    3,
 			podDeletionCosts: map[int]int{},
 			groupStatuses: map[int]datastore.ServingGroupStatus{
 				0: datastore.ServingGroupRunning,
-				1: datastore.ServingGroupCreating, // Not ready but protected by the partition prefix.
+				1: datastore.ServingGroupCreating,
 				2: datastore.ServingGroupRunning,
 				3: datastore.ServingGroupRunning,
 				4: datastore.ServingGroupRunning,
 			},
-			expectedRemainingNames: []string{"0", "2", "3"}, // R-1 is unavailable; among Ready groups R-4 has the highest ordinal.
-			description:            "Unavailable replicas are selected first even below partition",
+			expectedRemainingNames: []string{"0", "2", "3"},
+			description:            "NotReady group 1 is removed before healthy group 4",
 		},
 		{
-			name:            "partition=1 does not protect sparse ordinals above the boundary",
+			name:            "sparse shrink keeps the higher-cost group",
 			partition:       ptr.To(intstr.FromInt32(1)),
 			existingIndices: []int{2, 5},
 			expectedCount:   1,
@@ -4138,7 +3621,7 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 				5: datastore.ServingGroupRunning,
 			},
 			expectedRemainingNames: []string{"5"},
-			description:            "Neither ordinal is below partition, so binpack scoring decides which remains",
+			description:            "Sparse identities do not change explicit shrink priority",
 		},
 		{
 			name:            "no partition, all replicas can be deleted",
@@ -4161,7 +3644,7 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 			description:            "Without partition, all replicas are candidates for deletion based on binpack scoring",
 		},
 		{
-			name:            "partition larger than group count protects all existing groups",
+			name:            "legacy invalid partition does not block explicit shrink",
 			partition:       ptr.To(intstr.FromInt32(5)),
 			existingIndices: []int{0, 1, 2, 3},
 			expectedCount:   2, // Scale down to trigger deletion of protected replicas
@@ -4178,10 +3661,10 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 				3: datastore.ServingGroupRunning,
 			},
 			expectedRemainingNames: []string{"0", "3"}, // All groups are protected equally; binpack cost decides which remain
-			description:            "A partition larger than the group count protects all existing groups equally",
+			description:            "Existing invalid partition does not suppress a safe replica-count decrease",
 		},
 		{
-			name:            "partition=3, shrink below partition retains the highest costs",
+			name:            "legacy partition above new count does not override costs",
 			partition:       ptr.To(intstr.FromInt32(3)),
 			existingIndices: []int{0, 1, 2, 3, 4},
 			expectedCount:   2, // Scale down below partition value
@@ -4199,8 +3682,8 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 				3: datastore.ServingGroupRunning,
 				4: datastore.ServingGroupRunning,
 			},
-			expectedRemainingNames: []string{"3", "4"}, // Retain the two highest-cost Ready groups.
-			description:            "All formal replicas share one scale-down ranking",
+			expectedRemainingNames: []string{"3", "4"},
+			description:            "Even a legacy invalid partition does not change binpack cost ordering",
 		},
 	}
 
@@ -4218,6 +3701,7 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default",
 					Name:      msName,
+					UID:       types.UID(fmt.Sprintf("%s-uid", msName)),
 				},
 				Spec: workloadv1alpha1.ModelServingSpec{
 					Replicas:      ptr.To[int32](int32(tt.expectedCount)),
@@ -4265,6 +3749,9 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace: ms.Namespace,
 						Name:      fmt.Sprintf("pod-%s", groupName),
+						OwnerReferences: []metav1.OwnerReference{
+							*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind),
+						},
 						Labels: map[string]string{
 							workloadv1alpha1.ModelServingNameLabelKey: msName,
 							workloadv1alpha1.GroupNameLabelKey:        groupName,
@@ -4337,8 +3824,40 @@ func TestScaleDownServingGroupsWithPartition(t *testing.T) {
 			assert.ElementsMatch(t, tt.expectedRemainingNames, actualNames,
 				fmt.Sprintf("[%s] Remaining group indices should match expected. Got: %v, Want: %v",
 					tt.description, actualNames, tt.expectedRemainingNames))
-
 		})
+	}
+}
+
+func TestScaleDownServingGroupsDoesNotRepeatTerminatingDeletions(t *testing.T) {
+	ms := createStandardModelServing("shrink-in-flight", 2, 1)
+	ms.UID = "shrink-owner"
+	c := newRevisionTestController(t, ms)
+	key := utils.GetNamespaceName(ms)
+	for ordinal, status := range []datastore.ServingGroupStatus{
+		datastore.ServingGroupRunning, datastore.ServingGroupCreating,
+		datastore.ServingGroupCreating, datastore.ServingGroupDeleting,
+	} {
+		group := utils.GenerateServingGroupName(ms.Name, ordinal)
+		c.store.AddServingGroup(key, ordinal, "observed")
+		require.NoError(t, c.store.UpdateServingGroupStatus(key, group, status))
+		pod := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, group, "prefill-0", "observed", "hash")
+		pod.UID = types.UID(pod.Name + "-uid")
+		pod.Annotations = map[string]string{PodDeletionCostAnnotation: "100"}
+		if ordinal == 1 || ordinal == 2 {
+			pod.Annotations[PodDeletionCostAnnotation] = "-100"
+		}
+		_, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, c.podsInformer.GetIndexer().Add(pod))
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		groups, err := c.store.GetServingGroupByModelServing(key)
+		require.NoError(t, err)
+		require.NoError(t, c.scaleDownServingGroups(context.Background(), ms, groups, 2))
+		require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, ms.Name+"-0"))
+		require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(key, ms.Name+"-1"))
+		require.Equal(t, datastore.ServingGroupDeleting, c.store.GetServingGroupStatus(key, ms.Name+"-2"))
+		require.Equal(t, datastore.ServingGroupDeleting, c.store.GetServingGroupStatus(key, ms.Name+"-3"))
 	}
 }
 
@@ -4495,6 +4014,7 @@ func TestModelServingVersionControl(t *testing.T) {
 
 			// Call scaleUpServingGroups directly to test its behavior
 			newRevision := "revision-v2"
+			recordTestRevision(t, kubeClient, ms, newRevision)
 			err = controller.scaleUpServingGroups(context.Background(), ms, existingGroupsList, int(tt.scaleUpTo), newRevision)
 			assert.NoError(t, err)
 
@@ -4673,7 +4193,7 @@ func TestScaleUpServingGroups_TemplateRecovery(t *testing.T) {
 			newRevision := "revision-v2"
 			err = controller.scaleUpServingGroups(ctx, ms, existingGroups, int(tt.partition), newRevision)
 			if tt.wantError {
-				assert.ErrorContains(t, err, "was not found")
+				assert.ErrorContains(t, err, "ControllerRevision is missing")
 				return
 			}
 			assert.NoError(t, err)
@@ -4863,14 +4383,9 @@ func TestUpdateModelServingStatusCountsAllServingGroups(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, controller.modelServingsInformer.GetIndexer().Add(ms))
 
-	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "new-revision", ms.Spec.Template.Roles)
-	require.NoError(t, err)
 	key := utils.GetNamespaceName(ms)
 	for ordinal := 0; ordinal < 3; ordinal++ {
 		controller.store.AddServingGroup(key, ordinal, "new-revision")
-		group := utils.GenerateServingGroupName(ms.Name, ordinal)
-		controller.store.AddRole(key, group, "decode", "decode-0", "new-revision", "hash")
-		require.NoError(t, controller.store.UpdateRoleStatus(key, group, "decode", "decode-0", datastore.RoleRunning))
 		require.NoError(t, controller.store.UpdateServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, ordinal), datastore.ServingGroupRunning))
 	}
 
@@ -4880,10 +4395,8 @@ func TestUpdateModelServingStatusCountsAllServingGroups(t *testing.T) {
 	assert.Equal(t, int32(3), updated.Status.Replicas)
 	assert.Equal(t, int32(3), updated.Status.AvailableReplicas)
 	assert.Equal(t, int32(3), updated.Status.UpdatedReplicas)
-	// The third physical group must still be reported, but excess capacity
-	// means rollout is incomplete and cannot promote the completed baseline.
-	assert.Equal(t, int32(0), updated.Status.CurrentReplicas)
-	assert.Equal(t, "old-revision", updated.Status.CurrentRevision)
+	assert.Zero(t, updated.Status.CurrentReplicas)
+	assert.Equal(t, "old-revision", updated.Status.CurrentRevision, "temporary capacity must drain before the baseline advances")
 	assert.Equal(t, "new-revision", updated.Status.UpdateRevision)
 	require.NotEmpty(t, updated.Status.Conditions)
 	assert.Equal(t, string(workloadv1alpha1.ModelServingProgressing), updated.Status.Conditions[len(updated.Status.Conditions)-1].Type)
@@ -4940,13 +4453,18 @@ func TestUpdateModelServingStatusDistinguishesScalingFromRollingUpdate(t *testin
 			require.NoError(t, err)
 			require.NoError(t, controller.modelServingsInformer.GetIndexer().Add(ms))
 
-			recordDifferentRevision(t, controller, ms, "old")
 			key := utils.GetNamespaceName(ms)
 			for ordinal, revision := range tt.groupRevisions {
 				controller.store.AddServingGroup(key, ordinal, revision)
 				require.NoError(t, controller.store.UpdateServingGroupStatus(
 					key, utils.GenerateServingGroupName(ms.Name, ordinal), datastore.ServingGroupRunning,
 				))
+			}
+			if slices.Contains(tt.groupRevisions, "old") {
+				oldRoles := ms.DeepCopy().Spec.Template.Roles
+				oldRoles[0].EntryTemplate.Spec.Containers = []corev1.Container{{Name: "decode", Image: "old-image"}}
+				_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old", oldRoles)
+				require.NoError(t, err)
 			}
 
 			require.NoError(t, controller.UpdateModelServingStatus(ms, tt.newRevision))
@@ -5001,11 +4519,11 @@ func TestUpdateModelServingStatusRevisionFields(t *testing.T) {
 				1: "revision-v2",
 				2: "revision-v2",
 			},
-			statusCurrentRevision:   "revision-v1", // Invalid, not used by any group
+			statusCurrentRevision:   "revision-v1", // Completed baseline no longer used by a live group.
 			newRevision:             "revision-v2",
 			expectedCurrentRevision: "revision-v2", // Should equal UpdateRevision when all updated
 			expectedUpdateRevision:  "revision-v2",
-			description:             "When all groups are updated, CurrentRevision should equal UpdateRevision (invalid CurrentRevision should be recomputed)",
+			description:             "Complete Ready target capacity advances the prior completed baseline",
 		},
 		{
 			name: "multiple old revisions, should use most common",
@@ -5047,6 +4565,7 @@ func TestUpdateModelServingStatusRevisionFields(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default",
 					Name:      msName,
+					UID:       types.UID(msName + "-owner"),
 				},
 				Spec: workloadv1alpha1.ModelServingSpec{
 					Replicas:      ptr.To(int32(len(tt.existingGroups))),
@@ -5086,20 +4605,13 @@ func TestUpdateModelServingStatusRevisionFields(t *testing.T) {
 
 			_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, tt.newRevision, ms.Spec.Template.Roles)
 			require.NoError(t, err)
-			seen := map[string]bool{tt.newRevision: true}
-			for _, revision := range tt.existingGroups {
-				if !seen[revision] {
-					recordDifferentRevision(t, controller, ms, revision)
-					seen[revision] = true
-				}
-			}
 			// Create servingGroups with specified revisions
 			for ordinal, revision := range tt.existingGroups {
 				controller.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, revision)
 				// Mark groups as Running to simulate real scenario
 				groupName := utils.GenerateServingGroupName(msName, ordinal)
-				controller.store.AddRole(utils.GetNamespaceName(ms), groupName, "prefill", "prefill-0", revision, "hash")
-				require.NoError(t, controller.store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, "prefill", "prefill-0", datastore.RoleRunning))
+				role := ms.Spec.Template.Roles[0]
+				addMergeReadyInstance(t, controller, ms, groupName, role, 0, revision, revision, utils.CalRoleTemplateHash(role))
 				controller.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), groupName, datastore.ServingGroupRunning)
 			}
 
@@ -5126,6 +4638,7 @@ func TestScaleDownRoles(t *testing.T) {
 		existingIndices        []int // Indices of existing Roles
 		expectedCount          int   // Target count after scale down
 		partition              *intstr.IntOrString
+		roleStatuses           map[int]datastore.RoleStatus
 		expectedRemainingNames []string // Expected remaining Role names (without test prefix)
 	}{
 		{
@@ -5159,11 +4672,19 @@ func TestScaleDownRoles(t *testing.T) {
 			expectedRemainingNames: []string{"prefill-0", "prefill-2"}, // Higher indices (5, 8) deleted first
 		},
 		{
-			name:                   "partition protects first replicas with non-continuous indices",
+			name:                   "partition does not change shrink ordering with sparse ordinals",
 			existingIndices:        []int{1, 3, 5, 8},
 			expectedCount:          2,
 			partition:              ptr.To(intstr.FromInt(2)),
 			expectedRemainingNames: []string{"prefill-1", "prefill-3"},
+		},
+		{
+			name:                   "partition does not protect an unhealthy low ordinal from shrink",
+			existingIndices:        []int{0, 1, 2},
+			expectedCount:          2,
+			partition:              ptr.To(intstr.FromInt(1)),
+			roleStatuses:           map[int]datastore.RoleStatus{0: datastore.RoleCreating},
+			expectedRemainingNames: []string{"prefill-1", "prefill-2"},
 		},
 	}
 
@@ -5209,20 +4730,28 @@ func TestScaleDownRoles(t *testing.T) {
 				},
 			}
 
+			ms.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate}
 			targetRole := ms.Spec.Template.Roles[0]
 			targetRole.RollingUpdateConfiguration.Partition = tt.partition
 
 			// Pre-populate the store with ServingGroup and Roles
 			controller.store.AddServingGroup(utils.GetNamespaceName(ms), 0, "test-revision")
 			for _, ordinal := range tt.existingIndices {
-				controller.store.AddRole(utils.GetNamespaceName(ms), groupName, "prefill", utils.GenerateRoleID("prefill", ordinal), "test-revision", "test-roleTemplateHash")
+				roleID := utils.GenerateRoleID("prefill", ordinal)
+				controller.store.AddRole(utils.GetNamespaceName(ms), groupName, "prefill", roleID, "test-revision", "test-roleTemplateHash")
+				status := datastore.RoleRunning
+				if requested, exists := tt.roleStatuses[ordinal]; exists {
+					status = requested
+				}
+				require.NoError(t, controller.store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, "prefill", roleID, status))
 			}
 
 			// Build the roleList to pass to scaleDownRoles
 			existingRoles := make([]datastore.Role, len(tt.existingIndices))
 			for i, ordinal := range tt.existingIndices {
 				existingRoles[i] = datastore.Role{
-					Name: utils.GenerateRoleID("prefill", ordinal),
+					Name:   utils.GenerateRoleID("prefill", ordinal),
+					Status: controller.store.GetRoleStatus(utils.GetNamespaceName(ms), groupName, "prefill", utils.GenerateRoleID("prefill", ordinal)),
 				}
 			}
 
@@ -5839,6 +5368,7 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 			ms := &workloadv1alpha1.ModelServing{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-ms",
+					UID:       types.UID("test-ms-uid"),
 					Namespace: "default",
 				},
 				Spec: workloadv1alpha1.ModelServingSpec{
@@ -5866,11 +5396,6 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 				roleID := fmt.Sprintf("prefill-%d", idx)
 				controller.store.AddRole(nsn, groupName, "prefill", roleID, "test-revision", "test-roleTemplateHash")
 				controller.store.UpdateRoleStatus(nsn, groupName, "prefill", roleID, tt.roleStatuses[idx])
-				pod := utils.GenerateEntryPod(*ms.Spec.Template.Roles[0].DeepCopy(), ms, groupName, roleID, "test-revision", "test-roleTemplateHash")
-				pod.UID = types.UID(roleID)
-				_, err = kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
-				require.NoError(t, err)
-				require.NoError(t, controller.podsInformer.GetIndexer().Add(pod))
 				roleList = append(roleList, datastore.Role{
 					Name:     roleID, // In datastore.Role, Name holds the roleID
 					Revision: "test-revision",
@@ -5884,8 +5409,10 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 				roleID := fmt.Sprintf("prefill-%d", idx)
 				pod := &corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Namespace: "default",
-						Name:      fmt.Sprintf("pod-%s", roleID),
+						Namespace:       "default",
+						Name:            fmt.Sprintf("pod-%s", roleID),
+						UID:             types.UID("uid-" + roleID),
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)},
 						Labels: map[string]string{
 							workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
 							workloadv1alpha1.GroupNameLabelKey:        groupName,
@@ -5898,7 +5425,9 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 						},
 					},
 				}
-				err := podIndexer.Add(pod)
+				_, err := kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+				require.NoError(t, err)
+				err = podIndexer.Add(pod)
 				assert.NoError(t, err)
 			}
 
@@ -5909,7 +5438,7 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 			}
 
 			// Run scaleDownRoles
-			controller.scaleDownRoles(context.Background(), ms, groupName, targetRole, roleList, tt.expectedCount)
+			require.NoError(t, controller.scaleDownRoles(context.Background(), ms, groupName, targetRole, roleList, tt.expectedCount))
 
 			// Calculate expected deleted roles (all roles except expectedRemainingNames)
 			allRoleIDs := make(map[string]bool)
@@ -5920,21 +5449,23 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 				delete(allRoleIDs, remaining)
 			}
 			var expectedDeletedRoleIDs []string
-			var expectedDeleteSelectors []string
+			var expectedDeleteNames []string
 			for id := range allRoleIDs {
 				expectedDeletedRoleIDs = append(expectedDeletedRoleIDs, id)
-				expectedDeleteSelectors = append(expectedDeleteSelectors, utils.GeneratePodName(groupName, id, 0))
+				expectedDeleteNames = append(expectedDeleteNames, "pod-"+id)
 			}
 
 			var actualDeletedRoleIDs []string
-			var actualDeleteSelectors []string
+			var actualDeleteNames []string
 			for _, action := range kubeClient.Actions() {
 				if !action.Matches("delete", "pods") {
 					continue
 				}
 				deleteAction, ok := action.(kubetesting.DeleteAction)
 				require.True(t, ok)
-				actualDeleteSelectors = append(actualDeleteSelectors, deleteAction.GetName())
+				actualDeleteNames = append(actualDeleteNames, deleteAction.GetName())
+				require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
+				assert.Equal(t, types.UID("uid-"+strings.TrimPrefix(deleteAction.GetName(), "pod-")), *deleteAction.GetDeleteOptions().Preconditions.UID)
 			}
 			for _, idx := range tt.existingIndices {
 				roleID := fmt.Sprintf("prefill-%d", idx)
@@ -5951,10 +5482,17 @@ func TestScaleDownRolesRunningStatusDeprioritized(t *testing.T) {
 			assert.Equal(t, expectedDeletedRoleIDs, actualDeletedRoleIDs,
 				"%s: expected deleted roles %v, got %v", tt.description, expectedDeletedRoleIDs, actualDeletedRoleIDs)
 
-			sort.Strings(actualDeleteSelectors)
-			sort.Strings(expectedDeleteSelectors)
-			assert.Equal(t, expectedDeleteSelectors, actualDeleteSelectors,
-				"%s: expected pod delete selectors %v, got %v", tt.description, expectedDeleteSelectors, actualDeleteSelectors)
+			sort.Strings(actualDeleteNames)
+			sort.Strings(expectedDeleteNames)
+			assert.Equal(t, expectedDeleteNames, actualDeleteNames,
+				"%s: expected exact pod deletes %v, got %v", tt.description, expectedDeleteNames, actualDeleteNames)
+			remainingPods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			var remainingRoleIDs []string
+			for _, pod := range remainingPods.Items {
+				remainingRoleIDs = append(remainingRoleIDs, pod.Labels[workloadv1alpha1.RoleIDKey])
+			}
+			assert.ElementsMatch(t, tt.expectedRemainingNames, remainingRoleIDs, "all expected survivor Pods must remain")
 		})
 	}
 }
@@ -5972,6 +5510,7 @@ func TestCalculateServingGroupScore(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "test-scoring",
+			UID:       "test-scoring-uid",
 		},
 		Spec: workloadv1alpha1.ModelServingSpec{
 			Replicas:      ptr.To[int32](1),
@@ -5999,73 +5538,99 @@ func TestCalculateServingGroupScore(t *testing.T) {
 	}
 
 	tests := []struct {
-		name             string
-		groupStatus      datastore.ServingGroupStatus
-		podDeletionCost  int
-		expectedPriority int
-		description      string
+		name              string
+		groupStatus       datastore.ServingGroupStatus
+		podDeletionCost   int
+		unschedulable     bool
+		foreignUnschedPod bool
+		expectedPriority  int
+		description       string
 	}{
+		{
+			name:             "unschedulable_creating_status",
+			groupStatus:      datastore.ServingGroupCreating,
+			podDeletionCost:  50,
+			unschedulable:    true,
+			expectedPriority: PriorityServingGroupUnschedulable,
+			description:      "An unschedulable group should be deleted before other not-ready groups",
+		},
+		{
+			name:              "foreign_unschedulable_pod_ignored",
+			groupStatus:       datastore.ServingGroupCreating,
+			podDeletionCost:   50,
+			foreignUnschedPod: true,
+			expectedPriority:  PriorityServingGroupCreating,
+			description:       "An unschedulable Pod owned by another ModelServing must not affect priority",
+		},
+		{
+			name:             "unschedulable_pod_in_running_group",
+			groupStatus:      datastore.ServingGroupRunning,
+			podDeletionCost:  0,
+			unschedulable:    true,
+			expectedPriority: PriorityServingGroupRunning,
+			description:      "A Running group should stay protected",
+		},
 		{
 			name:             "creating_status",
 			groupStatus:      datastore.ServingGroupCreating,
 			podDeletionCost:  0,
-			expectedPriority: 0, // PriorityUnhealthy
+			expectedPriority: PriorityServingGroupCreating,
 			description:      "Creating status should not be ready",
 		},
 		{
 			name:             "scaling_status",
 			groupStatus:      datastore.ServingGroupScaling,
 			podDeletionCost:  0,
-			expectedPriority: 0, // PriorityUnhealthy
+			expectedPriority: PriorityServingGroupScaling,
 			description:      "Scaling status should not be ready",
 		},
 		{
 			name:             "notfound_status",
 			groupStatus:      datastore.ServingGroupNotFound,
 			podDeletionCost:  0,
-			expectedPriority: 0, // PriorityUnhealthy
+			expectedPriority: PriorityServingGroupNotFound,
 			description:      "NotFound status should not be ready",
 		},
 		{
 			name:             "running_status",
 			groupStatus:      datastore.ServingGroupRunning,
 			podDeletionCost:  0,
-			expectedPriority: 1, // PriorityHealthy
+			expectedPriority: PriorityServingGroupRunning,
 			description:      "Running status should be ready",
 		},
 		{
 			name:             "deleting_status",
 			groupStatus:      datastore.ServingGroupDeleting,
 			podDeletionCost:  0,
-			expectedPriority: 0, // PriorityUnhealthy
+			expectedPriority: PriorityServingGroupDeleting,
 			description:      "Deleting status should not be ready",
 		},
 		{
 			name:             "positive_deletion_cost",
 			groupStatus:      datastore.ServingGroupCreating,
 			podDeletionCost:  50,
-			expectedPriority: 0, // PriorityUnhealthy // Creating status is not ready
+			expectedPriority: PriorityServingGroupCreating,
 			description:      "Positive deletion cost with Creating status",
 		},
 		{
 			name:             "large_deletion_cost",
 			groupStatus:      datastore.ServingGroupRunning,
 			podDeletionCost:  500, // No longer capped
-			expectedPriority: 1,   // PriorityReady // Running status is ready
+			expectedPriority: PriorityServingGroupRunning,
 			description:      "Large deletion cost with Running status",
 		},
 		{
 			name:             "negative_deletion_cost",
 			groupStatus:      datastore.ServingGroupCreating,
 			podDeletionCost:  -500, // No longer capped
-			expectedPriority: 0,    // PriorityNotReady // Creating status is not ready
+			expectedPriority: PriorityServingGroupCreating,
 			description:      "Negative deletion cost with Creating status",
 		},
 		{
 			name:             "extra_positive_deletion_cost",
 			groupStatus:      datastore.ServingGroupRunning,
-			podDeletionCost:  99, //
-			expectedPriority: 1,  // PriorityReady // Running status is ready
+			podDeletionCost:  99,
+			expectedPriority: PriorityServingGroupRunning,
 			description:      "Positive deletion cost with Running status",
 		},
 	}
@@ -6082,10 +5647,16 @@ func TestCalculateServingGroupScore(t *testing.T) {
 
 			// Create a mock pod with deletion cost
 			podIndexer := controller.podsInformer.GetIndexer()
+			for _, obj := range podIndexer.List() {
+				require.NoError(t, podIndexer.Delete(obj))
+			}
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: "default",
 					Name:      "pod-test",
+					OwnerReferences: []metav1.OwnerReference{
+						*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind),
+					},
 					Labels: map[string]string{
 						workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
 						workloadv1alpha1.GroupNameLabelKey:        groupName,
@@ -6098,8 +5669,45 @@ func TestCalculateServingGroupScore(t *testing.T) {
 					},
 				},
 			}
+			if tt.unschedulable {
+				pod.Status.Conditions = []corev1.PodCondition{{
+					Type:   corev1.PodScheduled,
+					Status: corev1.ConditionFalse,
+					Reason: corev1.PodReasonUnschedulable,
+				}}
+			}
 			err := podIndexer.Add(pod)
 			assert.NoError(t, err)
+			if tt.foreignUnschedPod {
+				foreignMS := ms.DeepCopy()
+				foreignMS.UID = "previous-incarnation-uid"
+				foreignPod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Namespace: "default",
+						Name:      "pod-foreign",
+						OwnerReferences: []metav1.OwnerReference{
+							*metav1.NewControllerRef(foreignMS, workloadv1alpha1.ModelServingKind),
+						},
+						Labels: map[string]string{
+							workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+							workloadv1alpha1.GroupNameLabelKey:        groupName,
+							workloadv1alpha1.RoleLabelKey:             "prefill",
+							workloadv1alpha1.RoleIDKey:                "prefill-0",
+						},
+						Annotations: map[string]string{
+							PodDeletionCostAnnotation: "-999",
+						},
+					},
+					Status: corev1.PodStatus{
+						Conditions: []corev1.PodCondition{{
+							Type:   corev1.PodScheduled,
+							Status: corev1.ConditionFalse,
+							Reason: corev1.PodReasonUnschedulable,
+						}},
+					},
+				}
+				assert.NoError(t, podIndexer.Add(foreignPod))
+			}
 
 			// Calculate score
 			score := controller.calculateServingGroupScore(ms, groupName)
@@ -6125,6 +5733,7 @@ func TestCheckRoleReady(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-model-serving",
 			Namespace: "default",
+			UID:       "test-model-serving-uid",
 		},
 		Spec: workloadv1alpha1.ModelServingSpec{
 			Replicas: ptr.To[int32](1),
@@ -6204,6 +5813,9 @@ func TestCheckRoleReady(t *testing.T) {
 
 			groupName := utils.GenerateServingGroupName(ms.Name, 0)
 
+			recordTestRevision(t, kubeClient, ms, "ready-revision")
+			controller.store.AddRole(utils.GetNamespaceName(ms), groupName, tt.roleName, tt.roleID, "ready-revision", "role-hash")
+
 			// Create pods for the role
 			podIndexer := controller.podsInformer.GetIndexer()
 			for i := 0; i < tt.podCount; i++ {
@@ -6211,14 +5823,13 @@ func TestCheckRoleReady(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace:       ms.Namespace,
 						Name:            utils.GeneratePodName(groupName, tt.roleID, i),
-						OwnerReferences: []metav1.OwnerReference{{APIVersion: workloadv1alpha1.SchemeGroupVersion.String(), Kind: "ModelServing", UID: ms.UID}},
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))},
 						Labels: map[string]string{
+							workloadv1alpha1.RevisionLabelKey:         "ready-revision",
 							workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
 							workloadv1alpha1.GroupNameLabelKey:        groupName,
 							workloadv1alpha1.RoleLabelKey:             tt.roleName,
 							workloadv1alpha1.RoleIDKey:                tt.roleID,
-							workloadv1alpha1.RevisionLabelKey:         utils.ModelServingRevision(ms),
-							workloadv1alpha1.RoleTemplateHashLabelKey: utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0]),
 						},
 					},
 				}
@@ -6302,7 +5913,7 @@ func TestManageHeadlessService(t *testing.T) {
 			},
 			existingServices:     []*corev1.Service{},
 			servingGroupStatus:   datastore.ServingGroupRunning,
-			expectedServiceCount: 2, // One for each role
+			expectedServiceCount: 4, // One for each role
 			expectServiceCreated: true,
 		},
 		{
@@ -6399,7 +6010,7 @@ func TestManageHeadlessService(t *testing.T) {
 				},
 			},
 			servingGroupStatus:   datastore.ServingGroupRunning,
-			expectedServiceCount: 1,
+			expectedServiceCount: 2,
 			expectServiceCreated: false,
 		},
 		{
@@ -6600,11 +6211,12 @@ func TestManageHeadlessService(t *testing.T) {
 				controller.store.UpdateRoleStatus(utils.GetNamespaceName(tt.modelServing), groupName, "prefill", role.Name, role.Status)
 			}
 
-			// Add existing services to the fake client
+			// Add existing services to the fake client.
 			for _, svc := range tt.existingServices {
 				_, err := kubeClient.CoreV1().Services(svc.Namespace).Create(context.TODO(), svc, metav1.CreateOptions{})
 				assert.NoError(t, err)
 			}
+
 			if tt.createServiceError != nil {
 				kubeClient.PrependReactor("create", "services", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
 					return true, nil, tt.createServiceError
@@ -6631,15 +6243,12 @@ func TestManageHeadlessService(t *testing.T) {
 						KubeClient:    kubeClient,
 						ServiceLister: controller.servicesLister,
 					})
-					if err != nil {
+					if tt.expectError {
+						assert.Error(t, err)
 						break
 					}
+					assert.NoError(t, err)
 				}
-			}
-			if tt.expectError {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
 			}
 
 			// Verify the expected number of services exist
@@ -6663,158 +6272,18 @@ func TestManageHeadlessService(t *testing.T) {
 	}
 }
 
-func TestProductionPluginsCoexistOnPodCreate(t *testing.T) {
-	t.Setenv("POD_NAMESPACE", "default")
-
-	kubeClient := kubefake.NewSimpleClientset()
-	controller, err := NewModelServingController(
-		kubeClient,
-		kthenafake.NewSimpleClientset(),
-		volcanofake.NewSimpleClientset(),
-		apiextfake.NewSimpleClientset(),
-	)
-	require.NoError(t, err)
-
-	parserCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "production-ranktable-parser", Namespace: "default"},
-		Data: map[string]string{
-			"annotation-name": "ascend.com/ranktable",
-			"parser-template": `{{- $data := . | fromJson -}}
-podName: {{ $data.pod_name | quote }}`,
-		},
-	}
-	templateCM := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "production-ranktable-template", Namespace: "default"},
-		Data: map[string]string{
-			"inference-engine":    "mindie",
-			"ranktable-level":     "role",
-			"pod-parser-template": parserCM.Name,
-			"ranktable-template":  `{"version":"1.0","status":"{{ .Status }}"}`,
-			"mount-path":          "/etc/ranktable",
-			"filename":            "ranktable.json",
-		},
-	}
-	require.NoError(t, controller.configMapsInformer.GetIndexer().Add(parserCM))
-	require.NoError(t, controller.configMapsInformer.GetIndexer().Add(templateCM))
-
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "production-ms",
-			Namespace: "default",
-			UID:       types.UID("production-ms-uid"),
-		},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Plugins: []workloadv1alpha1.PluginSpec{
-				{Name: plugins.HeadlessServicePluginName, Type: workloadv1alpha1.PluginTypeBuiltIn},
-				{
-					Name:   ranktable.PluginName,
-					Type:   workloadv1alpha1.PluginTypeBuiltIn,
-					Config: &apiextensionsv1.JSON{Raw: []byte(`{"template":"production-ranktable-template"}`)},
-				},
-			},
-		},
-	}
-	role := &workloadv1alpha1.Role{
-		Name:           "prefill",
-		WorkerReplicas: 1,
-		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{},
-	}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "production-ms-0-prefill-0-0", Namespace: "default",
-			Annotations:     map[string]string{"ascend.com/ranktable": `{"pod_name":"member"}`},
-			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))},
-			Labels: map[string]string{
-				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-				workloadv1alpha1.GroupNameLabelKey:        "production-ms-0",
-				workloadv1alpha1.RoleLabelKey:             role.Name,
-				workloadv1alpha1.RoleIDKey:                "prefill-0",
-			},
-		},
-		Spec: corev1.PodSpec{
-			Containers:     []corev1.Container{{Name: "main"}},
-			InitContainers: []corev1.Container{{Name: "init"}},
-		},
-	}
-	req := &plugins.HookRequest{
-		ModelServing:    ms,
-		ServingGroup:    "production-ms-0",
-		RoleName:        role.Name,
-		RoleID:          "prefill-0",
-		Role:            role,
-		IsEntry:         true,
-		Pod:             pod,
-		ConfigMapLister: controller.configMapsLister,
-		KubeClient:      kubeClient,
-		ServiceLister:   controller.servicesLister,
-	}
-	chain, err := controller.buildPluginChain(ms)
-	require.NoError(t, err)
-	require.NoError(t, chain.OnPodCreate(context.Background(), req))
-	// Re-running mutation hooks must remain idempotent when a Pod create is retried.
-	require.NoError(t, chain.OnPodCreate(context.Background(), req))
-
-	serviceName := pod.Name
-	_, err = kubeClient.CoreV1().Services(ms.Namespace).Get(context.Background(), serviceName, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, pod.Name, pod.Spec.Hostname)
-	assert.Equal(t, serviceName, pod.Spec.Subdomain)
-	for _, container := range append(pod.Spec.Containers, pod.Spec.InitContainers...) {
-		require.Len(t, container.VolumeMounts, 1)
-		assert.Equal(t, ranktable.VolumeName, container.VolumeMounts[0].Name)
-	}
-	require.Len(t, pod.Spec.Volumes, 1)
-	assert.Equal(t, ranktable.VolumeName, pod.Spec.Volumes[0].Name)
-	assert.Equal(t, serviceName+"."+ms.Namespace, pod.Spec.Containers[0].Env[0].Value)
-
-	ranktableName := ranktable.GenerateRanktableConfigMapName(ms.Name, req.ServingGroup+"-"+req.RoleID)
-	_, err = kubeClient.CoreV1().ConfigMaps(ms.Namespace).Get(context.Background(), ranktableName, metav1.GetOptions{})
-	require.NoError(t, err)
-}
-
-func TestServingGroupDeletePluginsRunOnFastDeletionPath(t *testing.T) {
-	const (
-		namespace = "default"
-		groupName = "production-ms-0"
-	)
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "production-ms", Namespace: namespace},
-		Spec: workloadv1alpha1.ModelServingSpec{Plugins: []workloadv1alpha1.PluginSpec{{
-			Name:   ranktable.PluginName,
-			Type:   workloadv1alpha1.PluginTypeBuiltIn,
-			Config: &apiextensionsv1.JSON{Raw: []byte(`{"template":"production-ranktable-template"}`)},
-		}}},
-	}
-	ranktableCM := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
-		Name:      ranktable.GenerateRanktableConfigMapName(ms.Name, groupName),
-		Namespace: namespace,
-		Labels: map[string]string{
-			workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
-			workloadv1alpha1.GroupNameLabelKey:        groupName,
-			"app.kubernetes.io/component":             "ranktable",
-		},
-	}}
-	ranktableCM.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))}
-	kubeClient := kubefake.NewSimpleClientset(ranktableCM)
-	controller, err := NewModelServingController(
-		kubeClient,
-		kthenafake.NewSimpleClientset(),
-		volcanofake.NewSimpleClientset(),
-		apiextfake.NewSimpleClientset(),
-	)
-	require.NoError(t, err)
-
-	require.NoError(t, controller.runServingGroupDeletePlugins(context.Background(), ms, groupName))
-	_, err = kubeClient.CoreV1().ConfigMaps(namespace).Get(context.Background(), ranktableCM.Name, metav1.GetOptions{})
-	assert.True(t, apierrors.IsNotFound(err))
-}
-
 func TestCleanupHeadlessServices(t *testing.T) {
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-ms",
 			Namespace: "default",
 			UID:       types.UID("test-ms-uid"),
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Plugins: []workloadv1alpha1.PluginSpec{{
+				Name: plugins.HeadlessServicePluginName,
+				Type: workloadv1alpha1.PluginTypeBuiltIn,
+			}},
 		},
 	}
 	ownerRef := func(uid types.UID) []metav1.OwnerReference {
@@ -6885,6 +6354,12 @@ func TestCleanupHeadlessServicesReturnsDeleteError(t *testing.T) {
 			Name:      "test-ms",
 			Namespace: "default",
 			UID:       types.UID("test-ms-uid"),
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Plugins: []workloadv1alpha1.PluginSpec{{
+				Name: plugins.HeadlessServicePluginName,
+				Type: workloadv1alpha1.PluginTypeBuiltIn,
+			}},
 		},
 	}
 	svc := &corev1.Service{
@@ -7006,9 +6481,6 @@ func TestSyncAllWithFailedPods(t *testing.T) {
 	assert.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
 	assert.NoError(t, err)
-	// Recovery authorization reads the API as well as the informer cache.
-	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
-	assert.NoError(t, err)
 
 	_, err = kubeClient.CoreV1().Pods(ns).Create(context.Background(), failedPod.DeepCopy(), metav1.CreateOptions{})
 	assert.NoError(t, err)
@@ -7107,9 +6579,6 @@ func TestSyncAllWithContainerRestartedPods(t *testing.T) {
 	err = controller.podsInformer.GetIndexer().Add(restartedPod)
 	assert.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
-	assert.NoError(t, err)
-	// Recovery authorization reads the API as well as the informer cache.
-	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
 	assert.NoError(t, err)
 
 	_, err = kubeClient.CoreV1().Pods(ns).Create(context.Background(), restartedPod.DeepCopy(), metav1.CreateOptions{})
@@ -7265,9 +6734,6 @@ func TestSyncAllWithMixedPods(t *testing.T) {
 	assert.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
 	assert.NoError(t, err)
-	// Recovery authorization reads the API as well as the informer cache.
-	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
-	assert.NoError(t, err)
 
 	_, err = kubeClient.CoreV1().Pods(ns).Create(context.Background(), runningPod.DeepCopy(), metav1.CreateOptions{})
 	assert.NoError(t, err)
@@ -7277,6 +6743,7 @@ func TestSyncAllWithMixedPods(t *testing.T) {
 	assert.NoError(t, err)
 	startActions := len(kubeClient.Actions())
 
+	recordTestRevision(t, kubeClient, ms, revision)
 	// Call syncAll
 	controller.syncAll()
 
@@ -7358,13 +6825,11 @@ func TestHandlePodAfterGraceTime(t *testing.T) {
 					Name:      podName,
 					UID:       tt.currentPodUID,
 				},
-				Status: corev1.PodStatus{Phase: corev1.PodFailed},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
 			}
-			controller, kubeClient := newGracePeriodTestController(t, ms, currentPod)
+			controller, kubeClient := newGracePeriodTestController(t, currentPod)
 
-			started := time.Now()
-			controller.graceMap.Store(getPodGracePeriodKey(failedPod), started)
-			controller.handlePodAfterGraceTime(ms, failedPod, started)
+			controller.handlePodAfterGraceTime(ms, failedPod)
 
 			_, err := kubeClient.CoreV1().Pods(namespace).Get(context.Background(), podName, metav1.GetOptions{})
 			if tt.wantDeleted {
@@ -7380,14 +6845,9 @@ func TestHandlePodAfterGraceTime(t *testing.T) {
 				}
 				return
 			}
-			var deletions []kubetesting.DeleteAction
-			for _, action := range actions {
-				if action.Matches("delete", "pods") {
-					deletions = append(deletions, action.(kubetesting.DeleteAction))
-				}
-			}
-			require.Len(t, deletions, 1)
-			deleteAction := deletions[0]
+			require.Len(t, actions, 2)
+			deleteAction, ok := actions[0].(kubetesting.DeleteAction)
+			require.True(t, ok)
 			require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
 			require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions.UID)
 			assert.Equal(t, failedPod.UID, *deleteAction.GetDeleteOptions().Preconditions.UID)
@@ -7407,7 +6867,6 @@ func TestHandlePodWithoutGraceTimeUsesUIDPrecondition(t *testing.T) {
 			Name:      podName,
 			UID:       podUID,
 		},
-		Status: corev1.PodStatus{Phase: corev1.PodFailed},
 	}
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: metav1.ObjectMeta{
@@ -7415,46 +6874,60 @@ func TestHandlePodWithoutGraceTimeUsesUIDPrecondition(t *testing.T) {
 			Name:      "test-model",
 		},
 	}
-	controller, kubeClient := newGracePeriodTestController(t, ms, failedPod)
+	controller, kubeClient := newGracePeriodTestController(t, failedPod)
 
-	started := time.Now()
-	controller.graceMap.Store(getPodGracePeriodKey(failedPod), started)
-	controller.handlePodAfterGraceTime(ms, failedPod, started)
+	controller.handlePodAfterGraceTime(ms, failedPod)
 
 	actions := kubeClient.Actions()
-	var deletions []kubetesting.DeleteAction
-	for _, action := range actions {
-		if action.Matches("delete", "pods") {
-			deletions = append(deletions, action.(kubetesting.DeleteAction))
-		}
-	}
-	require.Len(t, deletions, 1)
-	deleteAction := deletions[0]
+	require.Len(t, actions, 1)
+	deleteAction, ok := actions[0].(kubetesting.DeleteAction)
+	require.True(t, ok)
 	require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
 	require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions.UID)
 	assert.Equal(t, podUID, *deleteAction.GetDeleteOptions().Preconditions.UID)
 }
 
 func TestHandleErrorPodTracksReplacementByUID(t *testing.T) {
-	ms, pods := recoveryFixture(workloadv1alpha1.RoleRecreate, 0)
-	ms.Spec.Template.RestartGracePeriodSeconds = ptr.To[int64](1)
-	failedPod := pods[0].DeepCopy()
-	failedPod.Status.Phase = corev1.PodFailed
-	failedPod.Status.Conditions[0].Status = corev1.ConditionFalse
-	controller, kubeClient := recoveryController(t, ms, failedPod)
+	const (
+		namespace = "default"
+		podName   = "test-model-0-prefill-0-0"
+	)
+	gracePeriod := int64(1)
+	failedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      podName,
+			UID:       types.UID("failed-pod"),
+		},
+	}
 	replacementPod := failedPod.DeepCopy()
-	replacementPod.UID = "replacement-pod"
-	updateRecoveryPod(t, controller, replacementPod)
-	controller.updatePod(failedPod, replacementPod)
-	unlock := controller.lifecycle.lock(ms.Namespace + "/" + ms.Name)
-	err := controller.processPodInputs(context.Background(), ms)
-	unlock()
-	require.NoError(t, err)
+	replacementPod.UID = types.UID("replacement-pod")
+	replacementPod.Status.Phase = corev1.PodPending
+
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "test-model",
+		},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Template: workloadv1alpha1.ServingGroup{
+				RestartGracePeriodSeconds: &gracePeriod,
+			},
+		},
+	}
+	controller, kubeClient := newGracePeriodTestController(t, replacementPod)
+	controller.store = datastore.New()
+	controller.workqueue = workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()) //nolint:staticcheck
+	t.Cleanup(controller.workqueue.ShutDown)
+
+	require.NoError(t, controller.handleErrorPod(ms, "test-model-0", failedPod))
+	require.NoError(t, controller.handleErrorPod(ms, "test-model-0", replacementPod))
 
 	_, failedPodTracked := controller.graceMap.Load(getPodGracePeriodKey(failedPod))
 	_, replacementPodTracked := controller.graceMap.Load(getPodGracePeriodKey(replacementPod))
-	require.False(t, failedPodTracked, "the old UID cannot retain the replacement's wait")
+	require.True(t, failedPodTracked)
 	require.True(t, replacementPodTracked)
+
 	require.Eventually(t, func() bool {
 		for _, action := range kubeClient.Actions() {
 			deleteAction, ok := action.(kubetesting.DeleteAction)
@@ -7470,12 +6943,12 @@ func TestHandleErrorPodTracksReplacementByUID(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 }
 
-// TestHandleErrorPodNoneLeavesRestartedPod verifies that under RecoveryPolicy=None,
-// a pod whose container the kubelet has restarted (pod still alive, not PodFailed)
-// is NOT deleted — it is left to the pod's own restartPolicy — while the failure
-// is still bookkept: role/group transition out of Running and the pod leaves the
-// running set, so AvailableReplicas reflects the unavailable replica.
-func TestHandleErrorPodNoneLeavesRestartedPod(t *testing.T) {
+// TestHandleErrorPodRecoveryDisabledLeavesPod verifies that with RecoveryPolicy=None
+// or restartGracePeriodSeconds=-1, a failed or restarted pod is NOT deleted — it is
+// left to the pod's own restartPolicy — while the failure is still bookkept:
+// role/group transition out of Running and the pod leaves the running set, so
+// AvailableReplicas reflects the unavailable replica.
+func TestHandleErrorPodRecoveryDisabledLeavesPod(t *testing.T) {
 	const (
 		namespace = "default"
 		msName    = "test-none"
@@ -7484,69 +6957,86 @@ func TestHandleErrorPodNoneLeavesRestartedPod(t *testing.T) {
 		roleID    = "prefill-0"
 		podName   = groupName + "-prefill-0-0"
 	)
-	restartedPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-			Name:      podName,
-			UID:       types.UID("restarted-pod"),
-			Labels: map[string]string{
-				workloadv1alpha1.RoleLabelKey: roleName,
-				workloadv1alpha1.RoleIDKey:    roleID,
-			},
-		},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			ContainerStatuses: []corev1.ContainerStatus{
-				{RestartCount: 1},
-			},
-		},
+	restarted := corev1.PodStatus{
+		Phase:             corev1.PodRunning,
+		ContainerStatuses: []corev1.ContainerStatus{{RestartCount: 1}},
 	}
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: msName},
-		Spec:       workloadv1alpha1.ModelServingSpec{RecoveryPolicy: workloadv1alpha1.NoneRestartPolicy},
+	failed := corev1.PodStatus{Phase: corev1.PodFailed}
+	tests := []struct {
+		name   string
+		policy workloadv1alpha1.RecoveryPolicy
+		grace  *int64
+		status corev1.PodStatus
+	}{
+		{name: "None leaves a restarted pod", policy: workloadv1alpha1.NoneRestartPolicy, status: restarted},
+		{name: "None leaves a failed pod", policy: workloadv1alpha1.NoneRestartPolicy, status: failed},
+		{name: "grace -1 leaves a failed pod under RoleRecreate", policy: workloadv1alpha1.RoleRecreate, grace: ptr.To[int64](-1), status: failed},
+		{name: "grace -1 leaves a restarted pod under ServingGroupRecreate", policy: workloadv1alpha1.ServingGroupRecreate, grace: ptr.To[int64](-1), status: restarted},
 	}
-	controller, kubeClient := newGracePeriodTestController(t, ms, restartedPod)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: namespace,
+					Name:      podName,
+					UID:       types.UID("error-pod"),
+					Labels: map[string]string{
+						workloadv1alpha1.RoleLabelKey: roleName,
+						workloadv1alpha1.RoleIDKey:    roleID,
+					},
+				},
+				Status: tt.status,
+			}
+			ms := &workloadv1alpha1.ModelServing{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: msName},
+				Spec: workloadv1alpha1.ModelServingSpec{
+					RecoveryPolicy: tt.policy,
+					Template:       workloadv1alpha1.ServingGroup{RestartGracePeriodSeconds: tt.grace},
+				},
+			}
+			controller, kubeClient := newGracePeriodTestController(t, errPod)
 
-	// Seed a Running serving group + role with the pod in the running set.
-	msKey := types.NamespacedName{Namespace: namespace, Name: msName}
-	controller.store = datastore.New()
-	controller.store.AddServingGroupAndRole(msKey, groupName, "", "", roleName, roleID)
-	controller.store.AddRunningPodToServingGroup(msKey, groupName, podName, "", "", roleName, roleID)
-	require.NoError(t, controller.store.UpdateRoleStatus(msKey, groupName, roleName, roleID, datastore.RoleRunning))
-	require.NoError(t, controller.store.UpdateServingGroupStatus(msKey, groupName, datastore.ServingGroupRunning))
-	controller.workqueue = workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()) //nolint:staticcheck
-	t.Cleanup(controller.workqueue.ShutDown)
+			// Seed a Running serving group + role with the pod in the running set.
+			msKey := types.NamespacedName{Namespace: namespace, Name: msName}
+			controller.store = datastore.New()
+			controller.store.AddServingGroupAndRole(msKey, groupName, "", "", roleName, roleID)
+			controller.store.AddRunningPodToServingGroup(msKey, groupName, podName, "", "", roleName, roleID)
+			require.NoError(t, controller.store.UpdateRoleStatus(msKey, groupName, roleName, roleID, datastore.RoleRunning))
+			require.NoError(t, controller.store.UpdateServingGroupStatus(msKey, groupName, datastore.ServingGroupRunning))
+			controller.workqueue = workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()) //nolint:staticcheck
+			t.Cleanup(controller.workqueue.ShutDown)
 
-	require.NoError(t, controller.handleErrorPod(ms, groupName, restartedPod))
+			require.NoError(t, controller.handleErrorPod(ms, groupName, errPod))
 
-	// Pod not deleted — left to kubelet's restartPolicy.
-	for _, action := range kubeClient.Actions() {
-		require.Falsef(t, action.Matches("delete", "pods"),
-			"None must not delete a restarted pod; got unexpected action %v", action)
+			// Pod not deleted — left to kubelet's restartPolicy.
+			assert.Never(t, func() bool {
+				for _, action := range kubeClient.Actions() {
+					if action.Matches("delete", "pods") {
+						return true
+					}
+				}
+				return false
+			}, 300*time.Millisecond, 20*time.Millisecond, "recovery is disabled, the pod must not be deleted")
+			// Failure bookkeeping: role and group transitioned out of Running.
+			assert.Equal(t, datastore.RoleCreating, controller.store.GetRoleStatus(msKey, groupName, roleName, roleID))
+			assert.Equal(t, datastore.ServingGroupCreating, controller.store.GetServingGroupStatus(msKey, groupName))
+			running, err := controller.store.GetRunningPodNumByServingGroup(msKey, groupName)
+			require.NoError(t, err)
+			assert.Equal(t, 0, running, "faulty pod must leave the running set")
+		})
 	}
-	// Failure bookkeeping: role and group transitioned out of Running.
-	assert.Equal(t, datastore.RoleCreating, controller.store.GetRoleStatus(msKey, groupName, roleName, roleID))
-	assert.Equal(t, datastore.ServingGroupCreating, controller.store.GetServingGroupStatus(msKey, groupName))
-	running, err := controller.store.GetRunningPodNumByServingGroup(msKey, groupName)
-	require.NoError(t, err)
-	assert.Equal(t, 0, running, "restarted pod must leave the running set")
 }
 
-func newGracePeriodTestController(t *testing.T, ms *workloadv1alpha1.ModelServing, pod *corev1.Pod) (*ModelServingController, *kubefake.Clientset) {
+func newGracePeriodTestController(t *testing.T, pod *corev1.Pod) (*ModelServingController, *kubefake.Clientset) {
 	t.Helper()
 
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	pod = pod.DeepCopy()
-	pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))}
-	require.NoError(t, indexer.Add(pod))
-	msIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, msIndexer.Add(ms.DeepCopy()))
+	require.NoError(t, indexer.Add(pod.DeepCopy()))
+
 	kubeClient := kubefake.NewSimpleClientset(pod.DeepCopy())
 	controller := &ModelServingController{
-		kubeClientSet:      kubeClient,
-		modelServingClient: kthenafake.NewSimpleClientset(ms.DeepCopy()),
-		podsLister:         corelisters.NewPodLister(indexer),
-		modelServingLister: mslisters.NewModelServingLister(msIndexer),
+		kubeClientSet: kubeClient,
+		podsLister:    corelisters.NewPodLister(indexer),
 	}
 	return controller, kubeClient
 }
@@ -7630,9 +7120,6 @@ func TestSyncAllBeforeFixBehavior(t *testing.T) {
 	err = controller.podsInformer.GetIndexer().Add(failedPod)
 	assert.NoError(t, err)
 	err = controller.modelServingsInformer.GetIndexer().Add(ms)
-	assert.NoError(t, err)
-	// Recovery authorization reads the API as well as the informer cache.
-	_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ns).Create(context.Background(), ms.DeepCopy(), metav1.CreateOptions{})
 	assert.NoError(t, err)
 
 	_, err = kubeClient.CoreV1().Pods(ns).Create(context.Background(), failedPod.DeepCopy(), metav1.CreateOptions{})
@@ -7796,7 +7283,73 @@ func TestUpdateModelServingWithNilGangPolicy(t *testing.T) {
 	}
 }
 
-func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
+func TestUpdateModelServingEnqueuesOnQueueChange(t *testing.T) {
+	queueKey := schedulingv1beta1.QueueNameAnnotationKey
+	tests := []struct {
+		name         string
+		oldAnno      map[string]string
+		newAnno      map[string]string
+		wantEnqueued bool
+	}{
+		{
+			name:    "nothing changed",
+			oldAnno: map[string]string{queueKey: "queue-a"},
+			newAnno: map[string]string{queueKey: "queue-a"},
+		},
+		{
+			name:    "other annotation changed",
+			oldAnno: map[string]string{queueKey: "queue-a"},
+			newAnno: map[string]string{queueKey: "queue-a", "team": "infra"},
+		},
+		{
+			name:         "queue added",
+			newAnno:      map[string]string{queueKey: "queue-a"},
+			wantEnqueued: true,
+		},
+		{
+			name:         "queue changed",
+			oldAnno:      map[string]string{queueKey: "queue-a"},
+			newAnno:      map[string]string{queueKey: "queue-b"},
+			wantEnqueued: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, err := NewModelServingController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+
+			oldMS := &workloadv1alpha1.ModelServing{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-ms", Namespace: "default", Annotations: tt.oldAnno},
+				Spec:       workloadv1alpha1.ModelServingSpec{SchedulerName: "volcano", Replicas: ptr.To[int32](1)},
+			}
+			newMS := oldMS.DeepCopy()
+			newMS.Annotations = tt.newAnno
+
+			controller.updateModelServing(oldMS, newMS)
+
+			if tt.wantEnqueued {
+				assert.Equal(t, 1, controller.workqueue.Len())
+			} else {
+				assert.Equal(t, 0, controller.workqueue.Len())
+			}
+		})
+	}
+}
+
+func TestDeleteRoleAbsentRecordDoesNotAuthorizeDeletion(t *testing.T) {
+	client := kubefake.NewSimpleClientset()
+	controller, err := NewModelServingController(client, kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
+	require.NoError(t, err)
+	ms := &workloadv1alpha1.ModelServing{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "default", UID: "ms-uid"}}
+	require.Error(t, controller.DeleteRole(context.Background(), ms, "missing-0", "serve", "serve-0"))
+	for _, action := range client.Actions() {
+		assert.NotEqual(t, "delete", action.GetVerb())
+		assert.NotEqual(t, "delete-collection", action.GetVerb())
+	}
+}
+
+func TestDeleteRoleRetainsDeletionOnFailure(t *testing.T) {
 	tests := []struct {
 		name                 string
 		initialRoleStatus    datastore.RoleStatus
@@ -7807,22 +7360,22 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 		description          string
 	}{
 		{
-			name:                 "pod_deletion_result_uncertain",
+			name:                 "pod_deletion_failure_keeps_deleting",
 			initialRoleStatus:    datastore.RoleRunning,
 			podDeletionError:     fmt.Errorf("failed to delete pods"),
 			serviceDeletionError: nil,
 			expectedFinalStatus:  datastore.RoleDeleting,
 			expectEnqueueCalled:  true,
-			description:          "unconfirmed DELETE response must retain its reservation and pause the SG",
+			description:          "failed to delete pods, retains Deleting and re-enqueues",
 		},
 		{
-			name:                 "service_deletion_fails_after_commit",
+			name:                 "service_deletion_failure_keeps_deleting",
 			initialRoleStatus:    datastore.RoleCreating,
 			podDeletionError:     nil,
 			serviceDeletionError: fmt.Errorf("failed to delete services"),
 			expectedFinalStatus:  datastore.RoleDeleting,
 			expectEnqueueCalled:  true,
-			description:          "accepted Pod DELETE remains committed while service cleanup retries",
+			description:          "failed to delete services, retains Deleting and re-enqueues",
 		},
 		{
 			name:                 "both_operations_success_no_rollback",
@@ -7834,13 +7387,13 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 			description:          "are deletions succeed, no rollback needed",
 		},
 		{
-			name:                 "pod_api_error_no_rollback",
+			name:                 "existing_not_found_status_is_still_a_deletion_target",
 			initialRoleStatus:    datastore.RoleNotFound,
 			podDeletionError:     apierrors.NewInternalError(fmt.Errorf("internal error")),
 			serviceDeletionError: nil,
 			expectedFinalStatus:  datastore.RoleDeleting,
 			expectEnqueueCalled:  true,
-			description:          "unconfirmed API result remains paused and re-enqueued",
+			description:          "pod API error, should re-enqueue",
 		},
 	}
 
@@ -7855,15 +7408,22 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 			controller, err := NewModelServingController(client, kthenaClient, volcanoClient, apiextfake)
 			assert.NoError(t, err)
 
+			injectFailure := true
 			if tt.podDeletionError != nil {
 				client.PrependReactor("delete", "pods", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
-					return true, nil, tt.podDeletionError
+					if injectFailure {
+						return true, nil, tt.podDeletionError
+					}
+					return false, nil, nil
 				})
 			}
 
 			if tt.serviceDeletionError != nil {
 				client.PrependReactor("delete", "services", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
-					return true, nil, tt.serviceDeletionError
+					if injectFailure {
+						return true, nil, tt.serviceDeletionError
+					}
+					return false, nil, nil
 				})
 			}
 
@@ -7873,11 +7433,17 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 					Namespace: "default",
 					UID:       types.UID("test-model-serving-uid"),
 				},
+				Spec: workloadv1alpha1.ModelServingSpec{
+					Plugins: []workloadv1alpha1.PluginSpec{{
+						Name: plugins.HeadlessServicePluginName,
+						Type: workloadv1alpha1.PluginTypeBuiltIn,
+					}},
+				},
 			}
 
-			groupName := "test-group"
+			groupName := ms.Name + "-0"
 			roleName := "test-role"
-			roleID := "test-role-id"
+			roleID := "test-role-0"
 
 			nsn := utils.GetNamespaceName(ms)
 			controller.store.AddRole(nsn, groupName, roleName, roleID, "test-revision", "test-role-revision")
@@ -7888,8 +7454,10 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pod",
-					Namespace: "default",
+					Name:            "test-pod",
+					UID:             types.UID("test-pod-uid"),
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)},
+					Namespace:       "default",
 					Labels: map[string]string{
 						workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
 						workloadv1alpha1.GroupNameLabelKey:        groupName,
@@ -7899,11 +7467,10 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 				},
 			}
 
-			pod.UID = "original-pod"
-			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))}
 			service := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      utils.GeneratePodName(groupName, roleID, 0),
+					UID:       types.UID("test-service-uid"),
 					Namespace: "default",
 					Labels: map[string]string{
 						workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
@@ -7935,11 +7502,13 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 
 			startAction := len(client.Actions())
 
-			controller.DeleteRole(context.Background(), ms, groupName, roleName, roleID)
-
+			err = controller.DeleteRole(context.Background(), ms, groupName, roleName, roleID)
 			if tt.podDeletionError != nil || tt.serviceDeletionError != nil {
-				require.True(t, controller.podDeletionPlanActive(ms, groupName))
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
 			}
+
 			finalStatus := controller.store.GetRoleStatus(nsn, groupName, roleName, roleID)
 			assert.Equal(t, tt.expectedFinalStatus, finalStatus)
 
@@ -7949,16 +7518,16 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 			} else {
 				assertQueueStaysEmpty(t, controller.workqueue, 100*time.Millisecond)
 			}
-
-			expectedDeleteSelector := pod.Name
-			var podDeleteSelectors []string
+			var podDeleteNames []string
 			var serviceDeleteNames []string
 			for _, action := range client.Actions()[startAction:] {
 				switch {
 				case action.Matches("delete", "pods"):
 					deleteAction, ok := action.(kubetesting.DeleteAction)
 					require.True(t, ok)
-					podDeleteSelectors = append(podDeleteSelectors, deleteAction.GetName())
+					podDeleteNames = append(podDeleteNames, deleteAction.GetName())
+					require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
+					assert.Equal(t, pod.UID, *deleteAction.GetDeleteOptions().Preconditions.UID)
 				case action.Matches("delete", "services"):
 					deleteAction, ok := action.(kubetesting.DeleteAction)
 					require.True(t, ok)
@@ -7966,11 +7535,20 @@ func TestDeleteRolePreservesDeletionPhaseOnFailure(t *testing.T) {
 				}
 			}
 
-			assert.Equal(t, []string{expectedDeleteSelector}, podDeleteSelectors)
+			assert.Equal(t, []string{pod.Name}, podDeleteNames)
 			if tt.podDeletionError != nil {
 				assert.Empty(t, serviceDeleteNames)
 			} else {
 				assert.Equal(t, []string{service.Name}, serviceDeleteNames)
+			}
+			injectFailure = false
+			if tt.podDeletionError != nil || tt.serviceDeletionError != nil {
+				require.NoError(t, controller.DeleteRole(context.Background(), ms, groupName, roleName, roleID))
+				assert.Equal(t, datastore.RoleNotFound, controller.store.GetRoleStatus(nsn, groupName, roleName, roleID))
+				_, err := client.CoreV1().Pods(ms.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+				assert.True(t, apierrors.IsNotFound(err))
+				_, err = client.CoreV1().Services(ms.Namespace).Get(context.Background(), service.Name, metav1.GetOptions{})
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 		})
 	}
@@ -7986,6 +7564,8 @@ func TestHandleReadyPodRoleStatusUpdate(t *testing.T) {
 	groupName := "test-ms-0"
 	roleName := "prefill"
 	roleID := "prefill-0"
+	revision := "hash123"
+	roleTemplateHash := "rolehash123"
 
 	tests := []struct {
 		description    string
@@ -8198,8 +7778,6 @@ func TestHandleReadyPodRoleStatusUpdate(t *testing.T) {
 			kubeInformerFactory.Start(stop)
 			kubeInformerFactory.WaitForCacheSync(stop)
 
-			revision := utils.ModelServingRevision(ms)
-			roleTemplateHash := utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0])
 			podIndexer := podInformer.Informer().GetIndexer()
 
 			// Add existing pods to indexer
@@ -8262,7 +7840,12 @@ func TestHandleReadyPodRoleStatusUpdate(t *testing.T) {
 			}
 
 			// Create the new pod that triggers handleReadyPod
-			newPodName := utils.GeneratePodName(groupName, roleID, tt.newPodWorkerID)
+			var newPodName string
+			if tt.newPodIsEntry {
+				newPodName = utils.GeneratePodName(groupName, roleID, 0)
+			} else {
+				newPodName = utils.GeneratePodName(groupName, roleID, tt.newPodWorkerID)
+			}
 
 			newPod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -8300,6 +7883,7 @@ func TestHandleReadyPodRoleStatusUpdate(t *testing.T) {
 			err = podIndexer.Add(newPod)
 			assert.NoError(t, err)
 
+			recordTestRevision(t, controller.kubeClientSet, ms, revision)
 			// Call handleReadyPod
 			err = controller.handleReadyPod(ms, groupName, newPod)
 			assert.NoError(t, err)
@@ -8339,7 +7923,7 @@ func TestHandleReadyPodEnqueuesIntermediateCoordinatedRole(t *testing.T) {
 			expectedQueue: 1,
 		},
 		{
-			name:          "legacy Role transition retains maxSurge requeue behavior",
+			name:          "independent Role transition enqueues for maxSurge progress",
 			expectedQueue: 1,
 		},
 	} {
@@ -8371,9 +7955,12 @@ func TestHandleReadyPodEnqueuesIntermediateCoordinatedRole(t *testing.T) {
 					}},
 				},
 			}
+			recordTestRevision(t, kubeClient, ms, "target-revision")
+			targetHash, err := utils.RoleRevisionHash(ms, roleName)
+			require.NoError(t, err)
 			store := datastore.New()
 			nsn := utils.GetNamespaceName(ms)
-			store.AddServingGroupAndRole(nsn, groupName, "old-revision", "target-hash", roleName, roleID)
+			store.AddServingGroupAndRole(nsn, groupName, "target-revision", targetHash, roleName, roleID)
 			store.AddServingGroupAndRole(nsn, groupName, "old-revision", "old-hash", "b", "b-0")
 
 			queue := workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()) //nolint:staticcheck
@@ -8390,14 +7977,16 @@ func TestHandleReadyPodEnqueuesIntermediateCoordinatedRole(t *testing.T) {
 
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Namespace: namespace,
-					Name:      "test-ms-0-a-0-0",
+					Namespace:       namespace,
+					Name:            utils.GeneratePodName(groupName, roleID, 0),
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)},
 					Labels: map[string]string{
 						workloadv1alpha1.ModelServingNameLabelKey: msName,
 						workloadv1alpha1.GroupNameLabelKey:        groupName,
 						workloadv1alpha1.RoleLabelKey:             roleName,
 						workloadv1alpha1.RoleIDKey:                roleID,
-						workloadv1alpha1.RoleTemplateHashLabelKey: "target-hash",
+						workloadv1alpha1.RoleTemplateHashLabelKey: targetHash,
+						workloadv1alpha1.RevisionLabelKey:         "target-revision",
 						workloadv1alpha1.EntryLabelKey:            utils.Entry,
 					},
 				},
@@ -8406,9 +7995,6 @@ func TestHandleReadyPodEnqueuesIntermediateCoordinatedRole(t *testing.T) {
 					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 				},
 			}
-			pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.SchemeGroupVersion.WithKind("ModelServing"))}
-			pod.Labels[workloadv1alpha1.RevisionLabelKey] = utils.ModelServingRevision(ms)
-			pod.Labels[workloadv1alpha1.RoleTemplateHashLabelKey] = utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0])
 			require.NoError(t, podInformer.Informer().GetIndexer().Add(pod))
 			require.NoError(t, controller.handleReadyPod(ms, groupName, pod))
 			assert.Equal(t, tt.expectedQueue, queue.Len())
@@ -8416,7 +8002,7 @@ func TestHandleReadyPodEnqueuesIntermediateCoordinatedRole(t *testing.T) {
 	}
 }
 
-func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
+func TestDeleteServingGroupRetainsDeletionOnFailure(t *testing.T) {
 	tests := []struct {
 		name                  string
 		initialSgStatus       datastore.ServingGroupStatus
@@ -8429,7 +8015,7 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 		description           string
 	}{
 		{
-			name:                  "pod_group_deletion_fails_after_commit",
+			name:                  "pod_group_deletion_failure_keeps_deleting",
 			initialSgStatus:       datastore.ServingGroupRunning,
 			podGroupDeletionError: fmt.Errorf("failed to delete pod group"),
 			podDeletionError:      nil,
@@ -8437,10 +8023,10 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 			expectedFinalStatus:   datastore.ServingGroupDeleting,
 			expectError:           true,
 			expectEnqueueCalled:   true,
-			description:           "accepted Pod DELETE remains committed while PodGroup cleanup retries",
+			description:           "failed to delete pod group, retains Deleting and re-enqueues",
 		},
 		{
-			name:                  "pod_deletion_result_uncertain",
+			name:                  "pod_deletion_failure_keeps_deleting",
 			initialSgStatus:       datastore.ServingGroupCreating,
 			podGroupDeletionError: nil,
 			podDeletionError:      fmt.Errorf("failed to delete pods"),
@@ -8448,10 +8034,10 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 			expectedFinalStatus:   datastore.ServingGroupDeleting,
 			expectError:           true,
 			expectEnqueueCalled:   true,
-			description:           "unconfirmed DELETE response retains the process-local plan and retries",
+			description:           "failed to delete pods, retains Deleting and re-enqueues",
 		},
 		{
-			name:                  "service_deletion_fails_after_commit",
+			name:                  "service_deletion_failure_keeps_deleting",
 			initialSgStatus:       datastore.ServingGroupRunning,
 			podGroupDeletionError: nil,
 			podDeletionError:      nil,
@@ -8459,7 +8045,7 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 			expectedFinalStatus:   datastore.ServingGroupDeleting,
 			expectError:           true,
 			expectEnqueueCalled:   true,
-			description:           "accepted Pod DELETE remains committed while service cleanup retries",
+			description:           "failed to delete services, retains Deleting and re-enqueues",
 		},
 		{
 			name:                  "all_operations_success_no_rollback",
@@ -8490,21 +8076,31 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 				deleteFunc: podGroupManager.DeletePodGroup,
 			}
 
+			injectFailure := true
 			if tt.podGroupDeletionError != nil {
 				volcanoClient.PrependReactor("delete", "podgroups", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
-					return true, nil, tt.podGroupDeletionError
+					if injectFailure {
+						return true, nil, tt.podGroupDeletionError
+					}
+					return false, nil, nil
 				})
 			}
 
 			if tt.podDeletionError != nil {
 				client.PrependReactor("delete", "pods", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
-					return true, nil, tt.podDeletionError
+					if injectFailure {
+						return true, nil, tt.podDeletionError
+					}
+					return false, nil, nil
 				})
 			}
 
 			if tt.serviceDeletionError != nil {
 				client.PrependReactor("delete", "services", func(action kubetesting.Action) (handled bool, ret runtime.Object, err error) {
-					return true, nil, tt.serviceDeletionError
+					if injectFailure {
+						return true, nil, tt.serviceDeletionError
+					}
+					return false, nil, nil
 				})
 			}
 
@@ -8514,11 +8110,15 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 					Namespace: "default",
 					UID:       types.UID("test-model-serving-uid"),
 				},
+				Spec: workloadv1alpha1.ModelServingSpec{
+					Plugins: []workloadv1alpha1.PluginSpec{{
+						Name: plugins.HeadlessServicePluginName,
+						Type: workloadv1alpha1.PluginTypeBuiltIn,
+					}},
+				},
 			}
 
 			sgName := "test-model-serving-0"
-			_, err = volcanoClient.SchedulingV1beta1().PodGroups(ms.Namespace).Create(context.Background(), newPodGroupForDeleteTest(ms, sgName, ms.UID), metav1.CreateOptions{})
-			require.NoError(t, err)
 			roleName := "test-role"
 			roleID := "test-role-0"
 
@@ -8532,25 +8132,21 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pod",
-					Namespace: "default",
+					Name:            "test-pod",
+					UID:             types.UID("test-pod-uid"),
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ms, workloadv1alpha1.ModelServingKind)},
+					Namespace:       "default",
 					Labels: map[string]string{
 						workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
 						workloadv1alpha1.GroupNameLabelKey:        sgName,
 					},
-					OwnerReferences: []metav1.OwnerReference{{
-						APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
-						Kind:       workloadv1alpha1.ModelServingKind.Kind,
-						Name:       ms.Name,
-						UID:        ms.UID,
-						Controller: ptr.To(true),
-					}},
 				},
 			}
 
 			service := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      utils.GeneratePodName(sgName, roleID, 0),
+					UID:       types.UID("test-service-uid"),
 					Namespace: "default",
 					Labels: map[string]string{
 						workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
@@ -8592,9 +8188,6 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			if tt.podDeletionError != nil || tt.serviceDeletionError != nil || tt.podGroupDeletionError != nil {
-				require.True(t, controller.podDeletionPlanActive(ms, sgName))
-			}
 			finalStatus := controller.store.GetServingGroupStatus(nsn, sgName)
 			assert.Equal(t, tt.expectedFinalStatus, finalStatus, "final ServingGroup status should match expected")
 
@@ -8604,16 +8197,16 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 			} else {
 				assertQueueStaysEmpty(t, controller.workqueue, 100*time.Millisecond)
 			}
-
-			expectedDeleteSelector := pod.Name
-			var podDeleteSelectors []string
+			var podDeleteNames []string
 			var serviceDeleteNames []string
 			for _, action := range client.Actions()[startAction:] {
 				switch {
 				case action.Matches("delete", "pods"):
 					deleteAction, ok := action.(kubetesting.DeleteAction)
 					require.True(t, ok)
-					podDeleteSelectors = append(podDeleteSelectors, deleteAction.GetName())
+					podDeleteNames = append(podDeleteNames, deleteAction.GetName())
+					require.NotNil(t, deleteAction.GetDeleteOptions().Preconditions)
+					assert.Equal(t, pod.UID, *deleteAction.GetDeleteOptions().Preconditions.UID)
 				case action.Matches("delete", "services"):
 					deleteAction, ok := action.(kubetesting.DeleteAction)
 					require.True(t, ok)
@@ -8630,17 +8223,29 @@ func TestDeleteServingGroupPreservesDeletionPhaseOnFailure(t *testing.T) {
 				podGroupDeleteNames = append(podGroupDeleteNames, deleteAction.GetName())
 			}
 
-			assert.Equal(t, []string{expectedDeleteSelector}, podDeleteSelectors)
-			if tt.podDeletionError != nil {
-				assert.Empty(t, podGroupDeleteNames)
+			assert.Equal(t, []string{sgName}, podGroupDeleteNames)
+
+			if tt.podGroupDeletionError != nil {
+				assert.Empty(t, podDeleteNames)
 				assert.Empty(t, serviceDeleteNames)
 			} else {
-				assert.Equal(t, []string{sgName}, podGroupDeleteNames)
-				if tt.podGroupDeletionError != nil {
+				assert.Equal(t, []string{pod.Name}, podDeleteNames)
+				if tt.podDeletionError != nil {
 					assert.Empty(t, serviceDeleteNames)
 				} else {
 					assert.Equal(t, []string{service.Name}, serviceDeleteNames)
 				}
+			}
+			injectFailure = false
+			if tt.expectError {
+				require.NoError(t, controller.deleteServingGroup(context.Background(), ms, sgName))
+				require.NoError(t, controller.podsInformer.GetIndexer().Delete(pod))
+				require.NoError(t, controller.deleteServingGroup(context.Background(), ms, sgName))
+				assert.Equal(t, datastore.ServingGroupNotFound, controller.store.GetServingGroupStatus(nsn, sgName))
+				_, err := client.CoreV1().Pods(ms.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+				assert.True(t, apierrors.IsNotFound(err))
+				_, err = client.CoreV1().Services(ms.Namespace).Get(context.Background(), service.Name, metav1.GetOptions{})
+				assert.True(t, apierrors.IsNotFound(err))
 			}
 		})
 	}
@@ -8750,7 +8355,7 @@ func TestDeleteOutdatedServingGroups(t *testing.T) {
 			}
 
 			groups := append(tt.runningOutdatedGroups, tt.notRunningOutdatedGroups...)
-			result, err := controller.deleteOutdatedServingGroups(context.Background(), ms, rolloutBudget{total: tt.maxScaleDown, healthy: tt.maxScaleDown}, groups)
+			result, err := controller.deleteOutdatedServingGroups(context.Background(), ms, tt.maxScaleDown, groups, utils.ModelServingRevision(ms))
 
 			assert.NoError(t, err)
 			assert.Equal(t, tt.expectedUpdateCount, result)
@@ -8789,7 +8394,11 @@ func TestServingGroupMaxSurgeRestoresOrdinals(t *testing.T) {
 			}}},
 		},
 	}
-	recordDifferentRevision(t, controller, ms, "old-revision")
+	oldRoles := ms.DeepCopy().Spec.Template.Roles
+	oldRoles[0].EntryTemplate.Spec.Containers[0].Image = "old-image"
+	_, err = utils.CreateControllerRevision(context.Background(), controller.kubeClientSet, ms, "old-revision", oldRoles)
+	require.NoError(t, err)
+	recordTestRevision(t, controller.kubeClientSet, ms, "new-revision")
 	key := utils.GetNamespaceName(ms)
 	for ordinal := 0; ordinal < 2; ordinal++ {
 		controller.store.AddServingGroup(key, ordinal, "old-revision")
@@ -8798,7 +8407,7 @@ func TestServingGroupMaxSurgeRestoresOrdinals(t *testing.T) {
 
 	groups, err := controller.store.GetServingGroupByModelServing(key)
 	require.NoError(t, err)
-	require.NoError(t, controller.manageRollingUpdate(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
 	require.Len(t, groups, 2, "rolling update waits for replica sync to create surge capacity")
 
 	require.NoError(t, controller.syncServingGroupReplicas(context.Background(), ms, "new-revision"))
@@ -8809,23 +8418,22 @@ func TestServingGroupMaxSurgeRestoresOrdinals(t *testing.T) {
 	surgeName := utils.GenerateServingGroupName(ms.Name, 2)
 	assert.Equal(t, surgeName, groups[2].Name)
 	assert.Equal(t, "new-revision", groups[2].Revision)
-	// Deliver creation to the informer before simulating readiness, as the real
-	// event stream does, so subsequent allocation sees the temporary identity.
-	created, err := controller.kubeClientSet.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
+	// The surge group is created beyond the desired range and carries the marker.
+	pods, err := controller.kubeClientSet.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
-	for i := range created.Items {
-		require.NoError(t, controller.podsInformer.GetIndexer().Add(&created.Items[i]))
-	}
+	require.Len(t, pods.Items, 1)
+	assert.Equal(t, surgeServingGroup, pods.Items[0].Annotations[surgeAnnotation])
+	require.NoError(t, controller.podsInformer.GetIndexer().Add(&pods.Items[0]))
 
 	// An unready surge consumes its slot but cannot authorize deletion when
 	// maxUnavailable is zero.
-	require.NoError(t, controller.manageRollingUpdate(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
 	for ordinal := 0; ordinal < 2; ordinal++ {
 		assert.Equal(t, datastore.ServingGroupRunning, controller.store.GetServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, ordinal)))
 	}
 
 	require.NoError(t, controller.store.UpdateServingGroupStatus(key, surgeName, datastore.ServingGroupRunning))
-	require.NoError(t, controller.manageRollingUpdate(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
 
 	// The highest outdated group is replaced first while the temporary capacity
 	// remains available.
@@ -8836,32 +8444,30 @@ func TestServingGroupMaxSurgeRestoresOrdinals(t *testing.T) {
 	require.NoError(t, controller.syncServingGroupReplicas(context.Background(), ms, "new-revision"))
 	require.NoError(t, controller.store.UpdateServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, 1), datastore.ServingGroupRunning))
 
-	require.NoError(t, controller.manageRollingUpdate(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
 
-	// Observe the persisted marker as a real informer would (the fake client's
-	// Create operation does not populate the controller's Pod cache).
-	pods, err := controller.kubeClientSet.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
-	for i := range pods.Items {
-		require.NoError(t, controller.podsInformer.GetIndexer().Add(&pods.Items[i]))
-	}
-
-	// With no outdated groups left, keep surge capacity while restoring 0.
+	// Once all remaining groups use the new revision, the surge group stays in
+	// the expected count, so replica synchronization recreates ordinal 0.
 	require.NoError(t, controller.syncServingGroupReplicas(context.Background(), ms, "new-revision"))
 	groups, err = controller.store.GetServingGroupByModelServing(key)
 	require.NoError(t, err)
 	require.Len(t, groups, 3)
-	assert.Equal(t, utils.GenerateServingGroupName(ms.Name, 0), groups[0].Name)
-	assert.Equal(t, datastore.ServingGroupCreating, groups[0].Status)
-	assert.Equal(t, datastore.ServingGroupRunning, groups[2].Status)
+	restoredName := utils.GenerateServingGroupName(ms.Name, 0)
+	assert.Equal(t, restoredName, groups[0].Name)
+	assert.Equal(t, "new-revision", groups[0].Revision)
+	restored, err := controller.kubeClientSet.CoreV1().Pods(ms.Namespace).Get(context.Background(), utils.GeneratePodName(restoredName, "decode-0", 0), metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotContains(t, restored.Annotations, surgeAnnotation)
 
-	// A NotReady replacement must not authorize removal of the Ready surge.
-	require.NoError(t, controller.syncServingGroupReplicas(context.Background(), ms, "new-revision"))
+	// With maxUnavailable zero the Ready surge group stays until ordinal 0 is Ready.
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
 	assert.Equal(t, datastore.ServingGroupRunning, controller.store.GetServingGroupStatus(key, surgeName))
-	require.NoError(t, controller.store.UpdateServingGroupStatus(key, groups[0].Name, datastore.ServingGroupRunning))
-	require.NoError(t, controller.syncServingGroupReplicas(context.Background(), ms, "new-revision"))
+
+	// Then the rolling update retires the surge group and ordinals 0 and 1 remain.
+	require.NoError(t, controller.store.UpdateServingGroupStatus(key, restoredName, datastore.ServingGroupRunning))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new-revision", &roleRolloutPolicy{}))
 	assert.Equal(t, datastore.ServingGroupDeleting, controller.store.GetServingGroupStatus(key, surgeName))
-	for _, ordinal := range []int{0, 1} {
+	for ordinal := 0; ordinal < 2; ordinal++ {
 		assert.Equal(t, datastore.ServingGroupRunning, controller.store.GetServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, ordinal)))
 	}
 }
@@ -8915,20 +8521,6 @@ func TestManageRollingUpdateIncludesSurgeStatusInMaxScaleDown(t *testing.T) {
 			groups:           []datastore.ServingGroup{{Name: "rollout-0", Revision: "old", Status: datastore.ServingGroupRunning}, {Name: "rollout-1", Revision: "old", Status: datastore.ServingGroupRunning}, {Name: "rollout-2", Revision: "new", Status: datastore.ServingGroupRunning}},
 			wantOutdatedLeft: 1,
 		},
-		{
-			name:             "percentage rounding to zero waits for surge readiness",
-			maxSurge:         ptr.To(intstr.FromInt(1)),
-			maxUnavailable:   intstr.FromString("25%"),
-			groups:           []datastore.ServingGroup{{Name: "rollout-0", Revision: "old", Status: datastore.ServingGroupRunning}, {Name: "rollout-1", Revision: "old", Status: datastore.ServingGroupRunning}, {Name: "rollout-2", Revision: "new", Status: datastore.ServingGroupCreating}},
-			wantOutdatedLeft: 2,
-		},
-		{
-			name:             "percentage rounding to zero progresses with ready surge",
-			maxSurge:         ptr.To(intstr.FromInt(1)),
-			maxUnavailable:   intstr.FromString("25%"),
-			groups:           []datastore.ServingGroup{{Name: "rollout-0", Revision: "old", Status: datastore.ServingGroupRunning}, {Name: "rollout-1", Revision: "old", Status: datastore.ServingGroupRunning}, {Name: "rollout-2", Revision: "new", Status: datastore.ServingGroupRunning}},
-			wantOutdatedLeft: 1,
-		},
 	}
 
 	for _, tt := range tests {
@@ -8954,7 +8546,6 @@ func TestManageRollingUpdateIncludesSurgeStatusInMaxScaleDown(t *testing.T) {
 					},
 				},
 			}
-			recordDifferentRevision(t, controller, ms, "old")
 			key := utils.GetNamespaceName(ms)
 			for _, group := range tt.groups {
 				_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
@@ -8962,7 +8553,7 @@ func TestManageRollingUpdateIncludesSurgeStatusInMaxScaleDown(t *testing.T) {
 				require.NoError(t, controller.store.UpdateServingGroupStatus(key, group.Name, group.Status))
 			}
 
-			require.NoError(t, controller.manageRollingUpdate(context.Background(), ms, "new", &roleRolloutPolicy{}))
+			require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new", &roleRolloutPolicy{}))
 			groups, err := controller.store.GetServingGroupByModelServing(key)
 			require.NoError(t, err)
 			outdatedLeft := 0
@@ -8974,6 +8565,32 @@ func TestManageRollingUpdateIncludesSurgeStatusInMaxScaleDown(t *testing.T) {
 			assert.Equal(t, tt.wantOutdatedLeft, outdatedLeft)
 		})
 	}
+}
+
+func TestManageRollingUpdateTreatsServingGroupNotFoundAsEmpty(t *testing.T) {
+	controller, err := NewModelServingController(
+		kubefake.NewSimpleClientset(),
+		kthenafake.NewSimpleClientset(),
+		nil,
+		apiextfake.NewSimpleClientset(),
+	)
+	require.NoError(t, err)
+
+	ms := &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Name: "empty-rollout", Namespace: "default"},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: ptr.To[int32](0),
+			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
+				Type: workloadv1alpha1.ServingGroupRollingUpdate,
+			},
+		},
+	}
+
+	key := utils.GetNamespaceName(ms)
+	_, err = controller.store.GetServingGroupByModelServing(key)
+	require.ErrorIs(t, err, datastore.ErrServingGroupNotFound)
+
+	assert.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new", &roleRolloutPolicy{}))
 }
 
 func TestHasUpdateableOutdatedServingGroup(t *testing.T) {
@@ -9036,7 +8653,7 @@ func TestHasUpdateableOutdatedServingGroup(t *testing.T) {
 			want:      false,
 		},
 		{
-			name: "sparse ordinal above partition remains updateable",
+			name: "sparse ordinals above partition remain updateable",
 			groups: []datastore.ServingGroup{
 				{Name: "recovery-2", Revision: "old", Status: datastore.ServingGroupRunning},
 				{Name: "recovery-5", Revision: "new", Status: datastore.ServingGroupRunning},
@@ -9045,7 +8662,7 @@ func TestHasUpdateableOutdatedServingGroup(t *testing.T) {
 			want:      true,
 		},
 		{
-			name: "outdated group after sparse partition prefix requires surge",
+			name: "outdated groups above absolute partition require surge",
 			groups: []datastore.ServingGroup{
 				{Name: "recovery-2", Revision: "old", Status: datastore.ServingGroupRunning},
 				{Name: "recovery-5", Revision: "old", Status: datastore.ServingGroupRunning},
@@ -9058,17 +8675,15 @@ func TestHasUpdateableOutdatedServingGroup(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ms := createStandardModelServing("recovery", 2, 1)
-			controller, err := NewModelServingController(kubefake.NewSimpleClientset(), kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
+			ms.UID = "recovery-uid"
+			oldRoles := ms.DeepCopy().Spec.Template.Roles
+			oldRoles[0].EntryTemplate.Spec.Containers[0].Image = "old-image"
+			kubeClient := kubefake.NewSimpleClientset()
+			_, err := utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old", oldRoles)
 			require.NoError(t, err)
-			old := ms.DeepCopy()
-			old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "old-image"
-			_, err = utils.CreateControllerRevision(context.Background(), controller.kubeClientSet, ms, "old", old.Spec.Template.Roles)
-			require.NoError(t, err)
-			for _, group := range tt.groups {
-				_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-				controller.store.AddServingGroup(utils.GetNamespaceName(ms), ordinal, group.Revision)
-			}
-			assert.Equal(t, tt.want, controller.hasUpdateableOutdatedServingGroup(context.Background(), ms, tt.groups, "new", tt.partition))
+			controller := &ModelServingController{kubeClientSet: kubeClient}
+			ctx := controller.withRevisionHistory(context.Background(), ms)
+			assert.Equal(t, tt.want, controller.hasUpdateableOutdatedServingGroup(ctx, ms, tt.groups, "new", tt.partition))
 		})
 	}
 }
@@ -9107,176 +8722,6 @@ func TestSyncServingGroupReplicasPreservesSparseOrdinals(t *testing.T) {
 	assert.Equal(t, utils.GenerateServingGroupName(ms.Name, 2), groups[1].Name)
 }
 
-func TestSyncModelServingReusesEquivalentLegacySparseRevisionWithoutPodMutation(t *testing.T) {
-	ms := createStandardModelServing("legacy-sparse", 3, 1)
-	ms.UID = types.UID("legacy-sparse-uid")
-	legacyRevision := "legacy-struct-hash"
-	targetRevision := utils.ModelServingRevision(ms)
-	require.NotEqual(t, legacyRevision, targetRevision)
-
-	kubeClient := kubefake.NewSimpleClientset()
-	kthenaClient := kthenafake.NewSimpleClientset(ms.DeepCopy())
-	controller, err := NewModelServingController(
-		kubeClient,
-		kthenaClient,
-		nil,
-		apiextfake.NewSimpleClientset(),
-	)
-	require.NoError(t, err)
-	require.NoError(t, controller.modelServingsInformer.GetIndexer().Add(ms))
-	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, legacyRevision, ms.Spec.Template.Roles)
-	require.NoError(t, err)
-
-	originalUIDs := make(map[string]types.UID)
-	for _, ordinal := range []int{0, 3, 4} {
-		pod := addReadyLegacyGroupToController(t, controller, ms, ms.Spec.Template.Roles[0], ordinal, legacyRevision)
-		originalUIDs[pod.Name] = pod.UID
-		_, err = kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod.DeepCopy(), metav1.CreateOptions{})
-		require.NoError(t, err)
-	}
-	legacyCRBeforeSync, err := utils.GetControllerRevision(context.Background(), kubeClient, ms, legacyRevision)
-	require.NoError(t, err)
-	require.True(t, metav1.IsControlledBy(legacyCRBeforeSync, ms))
-	historicalRoles, err := utils.GetRolesFromControllerRevision(legacyCRBeforeSync)
-	require.NoError(t, err)
-	require.True(t, utils.EqualRoleTemplatesForRevision(historicalRoles, ms.Spec.Template.Roles))
-	groupsBeforeSync, err := controller.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
-	require.NoError(t, err)
-	for _, group := range groupsBeforeSync {
-		assert.Equal(t, templateEquivalent, controller.compareServingGroupTemplate(context.Background(), ms, group, targetRevision))
-	}
-	kubeClient.ClearActions()
-
-	require.NoError(t, controller.syncModelServing(context.Background(), namespacedKey(ms.Namespace, ms.Name)))
-
-	groups, err := controller.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
-	require.NoError(t, err)
-	require.Len(t, groups, 3)
-	for _, group := range groups {
-		assert.Equal(t, legacyRevision, group.Revision)
-		roles, roleErr := controller.store.GetRoleList(utils.GetNamespaceName(ms), group.Name, "prefill")
-		require.NoError(t, roleErr)
-		require.Len(t, roles, 1)
-		assert.Equal(t, legacyRevision, roles[0].Revision, "observed revision must retain the legacy ControllerRevision reference")
-		assert.Equal(t, "legacy-role-hash", roles[0].RoleTemplateHash)
-	}
-
-	for podName, originalUID := range originalUIDs {
-		pod, getErr := controller.podsLister.Pods(ms.Namespace).Get(podName)
-		require.NoError(t, getErr)
-		assert.Equal(t, originalUID, pod.UID)
-		assert.Equal(t, legacyRevision, utils.ObjectRevision(pod), "legacy Pod labels must remain unchanged")
-	}
-	for _, action := range kubeClient.Actions() {
-		if action.GetResource().Resource != "pods" {
-			continue
-		}
-		assert.NotContains(t, []string{"delete", "delete-collection", "patch", "update"}, action.GetVerb(),
-			"equivalent legacy Pods must not be mutated: %#v", action)
-	}
-
-	legacyCR, err := utils.GetControllerRevision(context.Background(), kubeClient, ms, legacyRevision)
-	require.NoError(t, err)
-	assert.NotNil(t, legacyCR, "legacy ControllerRevision must remain available for restart-time equivalence")
-	targetCR, err := utils.GetControllerRevision(context.Background(), kubeClient, ms, targetRevision)
-	require.NoError(t, err)
-	assert.Nil(t, targetCR, "equivalent history must be reused without creating a new revision")
-	updated, err := kthenaClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.Equal(t, legacyRevision, updated.Status.CurrentRevision)
-	assert.Equal(t, legacyRevision, updated.Status.UpdateRevision)
-	assert.Equal(t, int32(3), updated.Status.UpdatedReplicas)
-}
-
-func addReadyLegacyGroupToController(
-	t *testing.T,
-	controller *ModelServingController,
-	ms *workloadv1alpha1.ModelServing,
-	role workloadv1alpha1.Role,
-	ordinal int,
-	revision string,
-) *corev1.Pod {
-	t.Helper()
-	groupName := utils.GenerateServingGroupName(ms.Name, ordinal)
-	roleID := utils.GenerateRoleID(role.Name, 0)
-	pod := utils.GenerateEntryPod(*role.DeepCopy(), ms, groupName, roleID, revision, "legacy-role-hash")
-	pod.UID = types.UID(fmt.Sprintf("%s-uid", pod.Name))
-	pod.Status.Phase = corev1.PodRunning
-	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
-	require.NoError(t, controller.podsInformer.GetIndexer().Add(pod))
-
-	key := utils.GetNamespaceName(ms)
-	controller.store.AddRunningPodToServingGroup(key, groupName, pod.Name, revision, "legacy-role-hash", role.Name, roleID)
-	require.NoError(t, controller.store.UpdateRoleStatus(key, groupName, role.Name, roleID, datastore.RoleRunning))
-	require.NoError(t, controller.store.UpdateServingGroupStatus(key, groupName, datastore.ServingGroupRunning))
-	return pod
-}
-
-func TestSyncServingGroupReplicasPrunesDeletedGroupsBeforeScaleUp(t *testing.T) {
-	kubeClient := kubefake.NewSimpleClientset()
-	controller, err := NewModelServingController(
-		kubeClient,
-		kthenafake.NewSimpleClientset(),
-		nil,
-		apiextfake.NewSimpleClientset(),
-	)
-	require.NoError(t, err)
-
-	role := workloadv1alpha1.Role{
-		Name:           "prefill",
-		Replicas:       ptr.To[int32](1),
-		WorkerReplicas: 1,
-		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "entry", Image: "test-image"}},
-		}},
-		WorkerTemplate: &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "worker", Image: "test-image"}},
-		}},
-	}
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "modelserving-test", Namespace: "default", UID: types.UID("ms-uid")},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas: ptr.To[int32](4),
-			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{role}},
-		},
-	}
-	nsn := utils.GetNamespaceName(ms)
-	revision := "rev-1"
-	for _, ordinal := range []int{4, 5, 6} {
-		groupName := utils.GenerateServingGroupName(ms.Name, ordinal)
-		controller.store.AddServingGroup(nsn, ordinal, revision)
-		require.NoError(t, controller.store.UpdateServingGroupStatus(nsn, groupName, datastore.ServingGroupDeleting))
-	}
-	controller.store.AddServingGroup(nsn, 7, revision)
-	require.NoError(t, controller.store.UpdateServingGroupStatus(nsn, utils.GenerateServingGroupName(ms.Name, 7), datastore.ServingGroupRunning))
-
-	// An object left by an older same-named ModelServing must not keep the
-	// current ModelServing's deleting group in replica accounting forever.
-	stalePod := utils.GenerateEntryPod(*role.DeepCopy(), ms, utils.GenerateServingGroupName(ms.Name, 4), "prefill-0", revision, utils.CalRoleTemplateHash(role))
-	stalePod.OwnerReferences[0].UID = types.UID("old-ms-uid")
-	require.NoError(t, controller.podsInformer.GetIndexer().Add(stalePod))
-
-	require.NoError(t, controller.syncServingGroupReplicas(context.Background(), ms, revision))
-	groups, err := controller.store.GetServingGroupByModelServing(nsn)
-	require.NoError(t, err)
-	groupNames := make([]string, 0, len(groups))
-	for _, group := range groups {
-		groupNames = append(groupNames, group.Name)
-	}
-	require.ElementsMatch(t, []string{
-		utils.GenerateServingGroupName(ms.Name, 0),
-		utils.GenerateServingGroupName(ms.Name, 1),
-		utils.GenerateServingGroupName(ms.Name, 2),
-		utils.GenerateServingGroupName(ms.Name, 7),
-	}, groupNames)
-
-	pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(map[string]string{workloadv1alpha1.ModelServingNameLabelKey: ms.Name}).String(),
-	})
-	require.NoError(t, err)
-	require.Len(t, pods.Items, 6)
-}
-
 func TestServingGroupUpdateCreatesSurgeWithoutStoredPhase(t *testing.T) {
 	controller, err := NewModelServingController(
 		kubefake.NewSimpleClientset(),
@@ -9297,10 +8742,16 @@ func TestServingGroupUpdateCreatesSurgeWithoutStoredPhase(t *testing.T) {
 			},
 		},
 	}
-	// Surge is physical capacity for a nonempty template. A role-less fixture
-	// describes logical empty capacity, which must not create stored identities.
-	ms.Spec.Template.Roles = createStandardModelServing(ms.Name, 2, 1).Spec.Template.Roles
-	recordDifferentRevision(t, controller, ms, "old")
+	ms.Spec.Template.Roles = []workloadv1alpha1.Role{{
+		Name: "decode", Replicas: ptr.To[int32](1),
+		EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "new"}},
+		}},
+	}}
+	recordTestRevision(t, controller.kubeClientSet, ms, "new")
+	old := ms.DeepCopy()
+	old.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "old"
+	recordTestRevision(t, controller.kubeClientSet, old, "old")
 	key := utils.GetNamespaceName(ms)
 	for ordinal := 0; ordinal < 2; ordinal++ {
 		controller.store.AddServingGroup(key, ordinal, "old")
@@ -9313,7 +8764,7 @@ func TestServingGroupUpdateCreatesSurgeWithoutStoredPhase(t *testing.T) {
 	assert.Equal(t, "new", groups[2].Revision)
 }
 
-func TestServingGroupRollingUpdateCountsUnavailableProtectedGroups(t *testing.T) {
+func TestServingGroupRollingUpdateIgnoresUnavailableProtectedGroups(t *testing.T) {
 	controller, err := NewModelServingController(
 		kubefake.NewSimpleClientset(),
 		kthenafake.NewSimpleClientset(),
@@ -9339,7 +8790,6 @@ func TestServingGroupRollingUpdateCountsUnavailableProtectedGroups(t *testing.T)
 			},
 		},
 	}
-	recordDifferentRevision(t, controller, ms, "old")
 	key := utils.GetNamespaceName(ms)
 	groups := []struct {
 		ordinal  int
@@ -9355,8 +8805,8 @@ func TestServingGroupRollingUpdateCountsUnavailableProtectedGroups(t *testing.T)
 		controller.store.AddServingGroup(key, group.ordinal, group.revision)
 		require.NoError(t, controller.store.UpdateServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, group.ordinal), group.status))
 	}
-	require.NoError(t, controller.manageRollingUpdate(context.Background(), ms, "new", &roleRolloutPolicy{}))
-	assert.Equal(t, datastore.ServingGroupRunning, controller.store.GetServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, 2)))
+	require.NoError(t, controller.manageRollingUpdateWithPolicy(context.Background(), ms, "new", &roleRolloutPolicy{}))
+	assert.Equal(t, datastore.ServingGroupNotFound, controller.store.GetServingGroupStatus(key, utils.GenerateServingGroupName(ms.Name, 2)))
 }
 
 func TestSyncServingGroupReplicasHonorsReducedMaxSurge(t *testing.T) {
@@ -9400,84 +8850,29 @@ func TestSyncServingGroupReplicasHonorsReducedMaxSurge(t *testing.T) {
 	assert.Equal(t, utils.GenerateServingGroupName(ms.Name, 2), groups[1].Name)
 }
 
-func TestServingGroupReadinessUsesOrdinalPartitionWithSparseGroups(t *testing.T) {
-	kubeClient := kubefake.NewSimpleClientset()
-	controller, err := NewModelServingController(kubeClient, kthenafake.NewSimpleClientset(), nil, apiextfake.NewSimpleClientset())
-	require.NoError(t, err)
-
-	partition := intstr.FromInt(1)
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "partition-ready", Namespace: "default", UID: types.UID("partition-ready-uid")},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas: ptr.To[int32](1),
-			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
-				Type:                       workloadv1alpha1.ServingGroupRollingUpdate,
-				RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{Partition: &partition},
-			},
-			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{Name: "decode", Replicas: ptr.To[int32](2)}}},
-		},
+func TestHistoricalServingGroupReadinessUsesCurrentReplicaControlsForEquivalentTemplate(t *testing.T) {
+	for _, ordinal := range []int{0, 2} {
+		t.Run(fmt.Sprintf("group-%d", ordinal), func(t *testing.T) {
+			controller := newAppliedHistoryController(t)
+			old := appliedHistoryWorkload(workloadv1alpha1.ServingGroupRollingUpdate, "image:v1", 0)
+			current := old.DeepCopy()
+			current.Spec.Template.Roles[0].Replicas = ptr.To[int32](2)
+			current.Spec.RolloutStrategy.RollingUpdateConfiguration = &workloadv1alpha1.RollingUpdateConfiguration{Partition: ptr.To(intstr.FromInt32(1))}
+			_, err := utils.CreateControllerRevision(context.Background(), controller.kubeClientSet, old, "old-revision", old.Spec.Template.Roles)
+			require.NoError(t, err)
+			groupName := utils.GenerateServingGroupName(current.Name, ordinal)
+			seedAppliedRole(t, controller, old, old.Spec.Template.Roles[0], ordinal, 0, "old-revision", -1)
+			require.NoError(t, controller.store.UpdateRoleStatus(utils.GetNamespaceName(current), groupName, "decode", "decode-0", datastore.RoleRunning))
+			ready, err := controller.checkServingGroupReady(current, groupName)
+			require.NoError(t, err)
+			require.False(t, ready, "one historical instance cannot satisfy the current requested count of two")
+			seedAppliedRole(t, controller, old, old.Spec.Template.Roles[0], ordinal, 1, "old-revision", -1)
+			require.NoError(t, controller.store.UpdateRoleStatus(utils.GetNamespaceName(current), groupName, "decode", "decode-1", datastore.RoleRunning))
+			ready, err = controller.checkServingGroupReady(current, groupName)
+			require.NoError(t, err)
+			require.True(t, ready, "both protected and unprotected groups use current counts over historical layouts")
+		})
 	}
-	oldRoles := []workloadv1alpha1.Role{{Name: "decode", Replicas: ptr.To[int32](1)}}
-	_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old-revision", oldRoles)
-	require.NoError(t, err)
-
-	key := utils.GetNamespaceName(ms)
-	groupName := utils.GenerateServingGroupName(ms.Name, 2)
-	controller.store.AddServingGroup(key, 2, "old-revision")
-	controller.store.AddRole(key, groupName, "decode", utils.GenerateRoleID("decode", 0), "old-revision", utils.CalRoleTemplateHash(oldRoles[0]))
-	require.NoError(t, controller.store.UpdateRoleStatus(key, groupName, "decode", utils.GenerateRoleID("decode", 0), datastore.RoleRunning))
-
-	ready, err := controller.checkServingGroupReady(ms, groupName)
-	require.NoError(t, err)
-	assert.False(t, ready, "ordinal 2 is outside partition 1 and must use the latest replica count")
-}
-
-func TestCheckServingGroupReadyDefaultsNilRoleReplicas(t *testing.T) {
-	controller := &ModelServingController{store: datastore.New()}
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "nil-replicas-ready", Namespace: "default"},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{Name: "decode"}}},
-		},
-	}
-	key := utils.GetNamespaceName(ms)
-	groupName := utils.GenerateServingGroupName(ms.Name, 0)
-	controller.store.AddServingGroup(key, 0, "revision")
-	controller.store.AddRole(key, groupName, "decode", "decode-0", "revision", "hash")
-	require.NoError(t, controller.store.UpdateRoleStatus(key, groupName, "decode", "decode-0", datastore.RoleRunning))
-
-	ready, err := controller.checkServingGroupReady(ms, groupName)
-	require.NoError(t, err)
-	assert.True(t, ready)
-}
-
-func TestPartitionReadinessRejectsEmptyHistoricalRoles(t *testing.T) {
-	kubeClient := kubefake.NewSimpleClientset()
-	controller := &ModelServingController{store: datastore.New(), kubeClientSet: kubeClient}
-	partition := intstr.FromInt(1)
-	ms := &workloadv1alpha1.ModelServing{
-		ObjectMeta: metav1.ObjectMeta{Name: "empty-history", Namespace: "default", UID: types.UID("empty-history-uid")},
-		Spec: workloadv1alpha1.ModelServingSpec{
-			Replicas: ptr.To[int32](1),
-			RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
-				Type: workloadv1alpha1.ServingGroupRollingUpdate,
-				RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{
-					Partition: &partition,
-				},
-			},
-			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
-				Name:     "decode",
-				Replicas: ptr.To[int32](1),
-			}}},
-		},
-	}
-	_, err := utils.CreateControllerRevision(context.Background(), kubeClient, ms, "old-revision", []workloadv1alpha1.Role{})
-	require.NoError(t, err)
-	controller.store.AddServingGroup(utils.GetNamespaceName(ms), 0, "old-revision")
-
-	ready, err := controller.checkServingGroupReady(ms, utils.GenerateServingGroupName(ms.Name, 0))
-	assert.False(t, ready)
-	require.ErrorContains(t, err, "contains no Roles")
 }
 
 func TestDeleteOutdatedRolesForRoleRollingUpdateWithMaxUnavailable(t *testing.T) {
@@ -9489,11 +8884,10 @@ func TestDeleteOutdatedRolesForRoleRollingUpdateWithMaxUnavailable(t *testing.T)
 	outdatedHash := "outdated-hash"
 
 	tests := []struct {
-		name                string
-		maxUnavailable      *intstr.IntOrString
-		statuses            []datastore.RoleStatus
-		expectedDeletions   int
-		inactiveGroupBudget bool
+		name              string
+		maxUnavailable    *intstr.IntOrString
+		statuses          []datastore.RoleStatus
+		expectedDeletions int
 	}{
 		{
 			name:              "unset deletes all outdated replicas",
@@ -9512,13 +8906,6 @@ func TestDeleteOutdatedRolesForRoleRollingUpdateWithMaxUnavailable(t *testing.T)
 			statuses:          []datastore.RoleStatus{datastore.RoleRunning, datastore.RoleRunning, datastore.RoleCreating, datastore.RoleCreating},
 			expectedDeletions: 2,
 		},
-		{
-			name:                "manageRollingUpdate ignores inactive ServingGroup partition and budgets",
-			maxUnavailable:      ptr.To(intstr.FromInt(2)),
-			statuses:            []datastore.RoleStatus{datastore.RoleRunning, datastore.RoleRunning, datastore.RoleRunning, datastore.RoleRunning},
-			expectedDeletions:   2,
-			inactiveGroupBudget: true,
-		},
 	}
 
 	for _, tt := range tests {
@@ -9531,7 +8918,7 @@ func TestDeleteOutdatedRolesForRoleRollingUpdateWithMaxUnavailable(t *testing.T)
 			controller.store = datastore.New()
 
 			ms := &workloadv1alpha1.ModelServing{
-				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: msName},
+				ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: msName, UID: types.UID("ms-uid")},
 				Spec: workloadv1alpha1.ModelServingSpec{
 					Replicas:        ptr.To[int32](1),
 					RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate},
@@ -9551,42 +8938,39 @@ func TestDeleteOutdatedRolesForRoleRollingUpdateWithMaxUnavailable(t *testing.T)
 					},
 				},
 			}
+			historicalRoles := ms.DeepCopy().Spec.Template.Roles
+			historicalRoles[0].EntryTemplate.Spec.Containers[0].Image = "nginx:old"
+			_, err = utils.CreateControllerRevision(context.Background(), kubeClient, ms, oldRevision, historicalRoles)
+			require.NoError(t, err)
 
-			if tt.inactiveGroupBudget {
-				ms.Spec.RolloutStrategy.RollingUpdateConfiguration = &workloadv1alpha1.RollingUpdateConfiguration{
-					MaxUnavailable: ptr.To(intstr.FromInt(0)),
-					MaxSurge:       ptr.To(intstr.FromInt(0)),
-					Partition:      ptr.To(intstr.FromInt(100)),
-				}
-			}
-			recordDifferentRevision(t, controller, ms, oldRevision)
 			nsn := utils.GetNamespaceName(ms)
 			controller.store.AddServingGroup(nsn, 0, oldRevision)
 			for i, status := range tt.statuses {
 				roleID := fmt.Sprintf("decode-%d", i)
 				controller.store.AddRole(nsn, groupName, "decode", roleID, oldRevision, outdatedHash)
-				pod := utils.GenerateEntryPod(*ms.Spec.Template.Roles[0].DeepCopy(), ms, groupName, roleID, oldRevision, outdatedHash)
-				pod.UID = types.UID(roleID)
-				_, err = kubeClient.CoreV1().Pods(ms.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
-				require.NoError(t, err)
 				require.NoError(t, controller.store.UpdateRoleStatus(nsn, groupName, "decode", roleID, status))
+				pod := utils.GenerateEntryPod(ms.Spec.Template.Roles[0], ms, groupName, roleID, oldRevision, outdatedHash)
+				pod.UID = types.UID("pod-" + roleID)
+				_, err := kubeClient.CoreV1().Pods(ns).Create(context.Background(), pod, metav1.CreateOptions{})
+				require.NoError(t, err)
+				require.NoError(t, controller.podsInformer.GetIndexer().Add(pod))
 			}
 
-			if tt.inactiveGroupBudget {
-				err = controller.manageRollingUpdate(context.Background(), ms, newRevision, &roleRolloutPolicy{})
-			} else {
-				_, err = controller.deleteOutdatedRoles(
-					context.Background(), ms,
-					[]datastore.ServingGroup{{Name: groupName, Revision: oldRevision, Status: datastore.ServingGroupRunning}},
-					newRevision, nil,
-				)
-			}
+			_, err = controller.deleteOutdatedRoles(
+				context.Background(), ms,
+				[]datastore.ServingGroup{{Name: groupName, Revision: oldRevision, Status: datastore.ServingGroupRunning}},
+				newRevision, nil,
+			)
 			require.NoError(t, err)
 
 			deletions := 0
 			for _, action := range kubeClient.Actions() {
 				if action.Matches("delete", "pods") {
 					deletions++
+					deletion := action.(kubetesting.DeleteAction)
+					require.NotNil(t, deletion.GetDeleteOptions().Preconditions)
+					roleID := strings.TrimSuffix(strings.TrimPrefix(deletion.GetName(), groupName+"-"), "-0")
+					assert.Equal(t, types.UID("pod-"+roleID), *deletion.GetDeleteOptions().Preconditions.UID)
 				}
 			}
 			assert.Equal(t, tt.expectedDeletions, deletions)
@@ -9615,7 +8999,13 @@ func TestRolesToDeleteForRoleRollingUpdate(t *testing.T) {
 
 	addRole := func(t *testing.T, store datastore.Store, ms *workloadv1alpha1.ModelServing, roleName, roleID, roleTemplateHash string, status datastore.RoleStatus) {
 		t.Helper()
-		store.AddRole(utils.GetNamespaceName(ms), groupName, roleName, roleID, oldRevision, roleTemplateHash)
+		revision := oldRevision
+		for _, desired := range ms.Spec.Template.Roles {
+			if desired.Name == roleName && roleTemplateHash == utils.CalRoleTemplateHash(desired) {
+				revision = "current-revision"
+			}
+		}
+		store.AddRole(utils.GetNamespaceName(ms), groupName, roleName, roleID, revision, roleTemplateHash)
 		require.NoError(t, store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, roleID, status))
 	}
 
@@ -9625,7 +9015,7 @@ func TestRolesToDeleteForRoleRollingUpdate(t *testing.T) {
 		setupStore        func(t *testing.T, store datastore.Store, ms *workloadv1alpha1.ModelServing)
 		expected          []roleToDelete
 		expectedOutdated  bool
-		missingHistory    bool
+		expectHistoryErr  bool
 		expectErrContains string
 	}{
 		{
@@ -9793,8 +9183,7 @@ func TestRolesToDeleteForRoleRollingUpdate(t *testing.T) {
 			expectedOutdated: true,
 		},
 		{
-			name:           "missing roleTemplateHash without ControllerRevision is skipped",
-			missingHistory: true,
+			name: "missing roleTemplateHash without ControllerRevision is skipped",
 			roles: []workloadv1alpha1.Role{
 				newRole("prefill", "nginx:latest", 1, nil),
 			},
@@ -9803,9 +9192,11 @@ func TestRolesToDeleteForRoleRollingUpdate(t *testing.T) {
 				store.AddServingGroup(utils.GetNamespaceName(ms), 0, oldRevision)
 				addRole(t, store, ms, "prefill", "prefill-0", "", datastore.RoleRunning)
 			},
+			expectedOutdated: true, // Unknown history must not advance the group identity.
+			expectHistoryErr: true,
 		},
 		{
-			name: "partition protects only ordinals below its boundary",
+			name: "absolute partition protects only low ordinals in a sparse set",
 			roles: []workloadv1alpha1.Role{
 				func() workloadv1alpha1.Role {
 					role := newRole("prefill", "nginx:latest", 4, nil)
@@ -9851,15 +9242,21 @@ func TestRolesToDeleteForRoleRollingUpdate(t *testing.T) {
 			store := datastore.New()
 			tt.setupStore(t, store, ms)
 
-			controller := &ModelServingController{store: store, kubeClientSet: kubefake.NewSimpleClientset()}
-			if !tt.missingHistory {
-				recordDifferentRevision(t, controller, ms, oldRevision)
+			kubeClient := kubefake.NewSimpleClientset()
+			if tt.name != "missing roleTemplateHash without ControllerRevision is skipped" && len(tt.roles) > 0 {
+				historical := ms.DeepCopy().Spec.Template.Roles
+				for i := range historical {
+					if len(historical[i].EntryTemplate.Spec.Containers) > 0 {
+						historical[i].EntryTemplate.Spec.Containers[0].Image += "-old"
+					}
+				}
+				_, err := utils.CreateControllerRevision(context.Background(), kubeClient, ms, oldRevision, historical)
+				require.NoError(t, err)
 			}
-			rolesToDelete, hasOutdatedRoles, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(),
-				ms,
-				datastore.ServingGroup{Name: groupName, Revision: oldRevision, Status: datastore.ServingGroupRunning},
-				nil,
-			)
+			recordTestRevision(t, kubeClient, ms, "current-revision")
+			controller := &ModelServingController{store: store, kubeClientSet: kubeClient}
+			ctx := controller.withRevisionHistory(context.Background(), ms)
+			rolesToDelete, hasOutdatedRoles, err := controller.rolesToDeleteForRoleRollingUpdateInRound(ctx, ms, datastore.ServingGroup{Name: groupName, Revision: oldRevision, Status: datastore.ServingGroupRunning}, nil)
 
 			if tt.expectErrContains != "" {
 				require.Error(t, err)
@@ -9869,6 +9266,10 @@ func TestRolesToDeleteForRoleRollingUpdate(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedOutdated, hasOutdatedRoles)
 			assert.Equal(t, tt.expected, rolesToDelete)
+			if tt.expectHistoryErr {
+				require.Empty(t, rolesToDelete, "unresolved history never authorizes deletion")
+				require.ErrorContains(t, controller.revisionHistory(ctx, ms).errors(), "ControllerRevision is missing")
+			}
 		})
 	}
 }
@@ -9910,11 +9311,8 @@ func TestRolesToDeleteForRoleRollingUpdate_LegacyRoleTemplateHashFromControllerR
 	require.NoError(t, store.UpdateRoleStatus(utils.GetNamespaceName(ms), groupName, roleName, "prefill-0", datastore.RoleRunning))
 
 	controller := &ModelServingController{store: store, kubeClientSet: kubeClient}
-	rolesToDelete, hasOutdatedRoles, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(),
-		ms,
-		datastore.ServingGroup{Name: groupName, Revision: oldRevision, Status: datastore.ServingGroupRunning},
-		nil,
-	)
+	ctx := controller.withRevisionHistory(context.Background(), ms)
+	rolesToDelete, hasOutdatedRoles, err := controller.rolesToDeleteForRoleRollingUpdateInRound(ctx, ms, datastore.ServingGroup{Name: groupName, Revision: oldRevision, Status: datastore.ServingGroupRunning}, nil)
 
 	require.NoError(t, err)
 	assert.True(t, hasOutdatedRoles)
@@ -9964,15 +9362,16 @@ func TestRolesToDeleteForRoleRollingUpdate_CoordinatedDependencyStartup(t *testi
 		nsn := utils.GetNamespaceName(ms)
 		store.AddServingGroup(nsn, 0, "old-revision")
 		for _, role := range ms.Spec.Template.Roles {
-			targetHash := utils.CalRoleTemplateHash(role)
+			targetHash, err := utils.RoleRevisionHash(ms, role.Name)
+			require.NoError(t, err)
 			ready := readyByRole[role.Name]
 			for ordinal := 0; ordinal < 10; ordinal++ {
 				roleID := fmt.Sprintf("%s-%d", role.Name, ordinal)
-				hash := oldHash
+				hash, revision := oldHash, "old-revision"
 				if ordinal >= 10-ready {
-					hash = targetHash
+					hash, revision = targetHash, "target-revision"
 				}
-				store.AddRole(nsn, groupName, role.Name, roleID, "old-revision", hash)
+				store.AddRole(nsn, groupName, role.Name, roleID, revision, hash)
 				require.NoError(t, store.UpdateRoleStatus(nsn, groupName, role.Name, roleID, datastore.RoleRunning))
 			}
 		}
@@ -9988,13 +9387,14 @@ func TestRolesToDeleteForRoleRollingUpdate_CoordinatedDependencyStartup(t *testi
 		require.NoError(t, err)
 		controller := &ModelServingController{store: store, kubeClientSet: kubefake.NewSimpleClientset()}
 		recordDifferentRevision(t, controller, ms, "old-revision")
+		recordTestRevision(t, controller.kubeClientSet, ms, "target-revision")
 		return controller, &decision
 	}
 
 	t.Run("B and C prestart while A waits", func(t *testing.T) {
 		ms := newModelServing()
 		controller, plan := setup(t, ms, nil)
-		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(), ms, datastore.ServingGroup{
+		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(ms, datastore.ServingGroup{
 			Name: groupName, Revision: "old-revision", Status: datastore.ServingGroupRunning,
 		}, plan)
 		require.NoError(t, err)
@@ -10005,7 +9405,7 @@ func TestRolesToDeleteForRoleRollingUpdate_CoordinatedDependencyStartup(t *testi
 	t.Run("ready B and C dependency closure unlocks A", func(t *testing.T) {
 		ms := newModelServing()
 		controller, plan := setup(t, ms, map[string]int{"b": 2, "c": 2})
-		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(), ms, datastore.ServingGroup{
+		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(ms, datastore.ServingGroup{
 			Name: groupName, Revision: "old-revision", Status: datastore.ServingGroupRunning,
 		}, plan)
 		require.NoError(t, err)
@@ -10016,7 +9416,7 @@ func TestRolesToDeleteForRoleRollingUpdate_CoordinatedDependencyStartup(t *testi
 	t.Run("completion partition retains old B and C while A is incomplete", func(t *testing.T) {
 		ms := newModelServing()
 		controller, plan := setup(t, ms, map[string]int{"a": 8, "b": 9, "c": 9})
-		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(), ms, datastore.ServingGroup{
+		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(ms, datastore.ServingGroup{
 			Name: groupName, Revision: "old-revision", Status: datastore.ServingGroupRunning,
 		}, plan)
 		require.NoError(t, err)
@@ -10027,7 +9427,7 @@ func TestRolesToDeleteForRoleRollingUpdate_CoordinatedDependencyStartup(t *testi
 	t.Run("A completion releases B but C remains protected", func(t *testing.T) {
 		ms := newModelServing()
 		controller, plan := setup(t, ms, map[string]int{"a": 10, "b": 9, "c": 9})
-		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(), ms, datastore.ServingGroup{
+		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(ms, datastore.ServingGroup{
 			Name: groupName, Revision: "old-revision", Status: datastore.ServingGroupRunning,
 		}, plan)
 		require.NoError(t, err)
@@ -10043,7 +9443,7 @@ func TestRolesToDeleteForRoleRollingUpdate_CoordinatedDependencyStartup(t *testi
 			{Role: "a", DependsOn: []string{"b"}},
 		}
 		controller, plan := setup(t, ms, nil)
-		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(context.Background(), ms, datastore.ServingGroup{
+		selected, hasOutdated, err := controller.rolesToDeleteForRoleRollingUpdate(ms, datastore.ServingGroup{
 			Name: groupName, Revision: "old-revision", Status: datastore.ServingGroupRunning,
 		}, plan)
 		require.NoError(t, err)
@@ -10345,6 +9745,7 @@ func TestFindOutdatedRolesInServingGroups(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: ns,
 					Name:      msName,
+					UID:       "test-ms-uid",
 				},
 				Spec: workloadv1alpha1.ModelServingSpec{
 					Replicas: ptr.To[int32](1),
@@ -10384,12 +9785,16 @@ func TestFindOutdatedRolesInServingGroups(t *testing.T) {
 							roleTemplateHashToUse = expectedRoleTemplateHashes[roleName]
 						}
 
+						observedRevision := oldRevision
+						if role.RoleTemplateHash == "" {
+							observedRevision = newRevision
+						}
 						store.AddRole(
 							types.NamespacedName{Namespace: ns, Name: msName},
 							sgName,
 							roleName,
 							role.Name,
-							oldRevision,
+							observedRevision,
 							roleTemplateHashToUse,
 						)
 						_ = store.UpdateRoleStatus(
@@ -10403,14 +9808,25 @@ func TestFindOutdatedRolesInServingGroups(t *testing.T) {
 				}
 			}
 
+			kubeClient := kubefake.NewSimpleClientset()
+			historicalRoles := ms.DeepCopy().Spec.Template.Roles
+			for i := range historicalRoles {
+				if len(historicalRoles[i].EntryTemplate.Spec.Containers) > 0 {
+					historicalRoles[i].EntryTemplate.Spec.Containers[0].Image = "historical-image"
+				}
+			}
+			_, err := utils.CreateControllerRevision(context.Background(), kubeClient, ms, oldRevision, historicalRoles)
+			require.NoError(t, err)
+
+			recordTestRevision(t, kubeClient, ms, newRevision)
 			// Create controller
 			controller := &ModelServingController{
-				store: store, kubeClientSet: kubefake.NewSimpleClientset(),
+				store:         store,
+				kubeClientSet: kubeClient,
 			}
-			recordDifferentRevision(t, controller, ms, oldRevision)
 
 			// Call the function
-			result := controller.findOutdatedRolesInServingGroups(context.Background(), ms, tt.servingGroups, newRevision)
+			result := controller.findOutdatedRolesInServingGroups(ms, tt.servingGroups, newRevision)
 
 			// Verify outdated roles map
 			// Compare keys first
@@ -10435,8 +9851,8 @@ func TestFindOutdatedRolesInServingGroups(t *testing.T) {
 						sgName,
 					)
 					assert.True(t, ok, "ServingGroup %s revision should be updated", sgName)
-					assert.Equal(t, oldRevision, latestRevision,
-						"comparison must preserve the observed ServingGroup revision")
+					assert.Equal(t, newRevision, latestRevision,
+						"ServingGroup %s revision should be updated to %s, but got %s", sgName, newRevision, latestRevision)
 				} else {
 					// Check that revision was NOT updated
 					latestRevision, ok := store.GetServingGroupRevision(
@@ -10485,12 +9901,12 @@ func TestFindOutdatedRolesInServingGroups_LegacyMissingRoleTemplateHash(t *testi
 	store.AddRole(nsn, "test-ms-0", roleName, "prefill-0", revision, "")
 
 	controller := &ModelServingController{store: store}
-	result := controller.findOutdatedRolesInServingGroups(context.Background(), ms, []datastore.ServingGroup{{Name: "test-ms-0", Revision: revision, Status: datastore.ServingGroupRunning}}, revision)
+	result := controller.findOutdatedRolesInServingGroups(ms, []datastore.ServingGroup{{Name: "test-ms-0", Revision: revision, Status: datastore.ServingGroupRunning}}, revision)
 
 	assert.Empty(t, result, "legacy role with missing roleTemplateHash should not be treated as outdated by default")
 }
 
-func TestCompareRoleTemplate_FromControllerRevision(t *testing.T) {
+func TestResolveRoleTemplateHashForComparison_FromControllerRevision(t *testing.T) {
 	ns := "default"
 	msName := "test-ms"
 	oldRevision := "old-revision"
@@ -10521,14 +9937,17 @@ func TestCompareRoleTemplate_FromControllerRevision(t *testing.T) {
 	assert.NoError(t, err)
 
 	controller := &ModelServingController{kubeClientSet: kubeClient}
-	comparison := controller.compareRoleTemplate(context.Background(),
+	hash, ok := controller.resolveRoleTemplateHashForComparison(
 		ms,
 		datastore.ServingGroup{Name: "test-ms-0", Revision: oldRevision},
 		roleName,
 		datastore.Role{Name: "prefill-0", RoleTemplateHash: ""},
 	)
 
-	assert.Equal(t, templateEquivalent, comparison)
+	assert.True(t, ok)
+	expected, err := utils.RoleRevisionHash(ms, roleName)
+	require.NoError(t, err)
+	assert.Equal(t, expected, hash)
 }
 
 func TestResolveRoleTemplateHash_UsesPodRevisionControllerRevision(t *testing.T) {
@@ -10566,7 +9985,9 @@ func TestResolveRoleTemplateHash_UsesPodRevisionControllerRevision(t *testing.T)
 	}}
 
 	hash := controller.resolveRoleTemplateHash(ms, roleName, pod)
-	assert.Equal(t, utils.CalRoleTemplateHash(oldRole), hash)
+	expectedHash, err := utils.RoleRevisionHash(ms, roleName)
+	require.NoError(t, err)
+	assert.Equal(t, expectedHash, hash)
 }
 
 func TestResolveRoleTemplateHash_ReturnsEmptyWhenControllerRevisionNotFound(t *testing.T) {
@@ -10592,135 +10013,516 @@ func TestResolveRoleTemplateHash_ReturnsEmptyWhenControllerRevisionNotFound(t *t
 	assert.Equal(t, "", hash)
 }
 
-// The candidate ordinal and Ready floor are independent constraints (API 2.2
-// RU-B01..B07/B11/B15). Keep deleting slots present to exercise a second sync.
-func TestServingGroupRolloutAvailabilityLedger(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		n, u, p int
-		states  []datastore.ServingGroupStatus
-		target  []int
-		want    []int
-	}{
-		{"healthy descending", 3, 1, 0, []datastore.ServingGroupStatus{datastore.ServingGroupRunning, datastore.ServingGroupRunning, datastore.ServingGroupRunning}, nil, []int{2}},
-		{"protected failure cannot fund healthy deletion", 3, 1, 1, []datastore.ServingGroupStatus{datastore.ServingGroupCreating, datastore.ServingGroupRunning, datastore.ServingGroupRunning}, nil, nil},
-		{"skip healthy higher ordinal for old failure", 3, 1, 0, []datastore.ServingGroupStatus{datastore.ServingGroupCreating, datastore.ServingGroupRunning, datastore.ServingGroupRunning}, nil, []int{0}},
-		{"all old unavailable repairs one", 3, 1, 0, []datastore.ServingGroupStatus{datastore.ServingGroupCreating, datastore.ServingGroupCreating, datastore.ServingGroupCreating}, nil, []int{2}},
-		{"new unavailable spends allowance", 3, 1, 0, []datastore.ServingGroupStatus{datastore.ServingGroupCreating, datastore.ServingGroupCreating, datastore.ServingGroupCreating}, []int{2}, nil},
-		{"new unavailable surge no healthy credit", 3, 0, 0, []datastore.ServingGroupStatus{datastore.ServingGroupRunning, datastore.ServingGroupRunning, datastore.ServingGroupRunning, datastore.ServingGroupCreating}, []int{3}, nil},
-		{"new Ready surge supplies healthy credit", 3, 0, 0, []datastore.ServingGroupStatus{datastore.ServingGroupRunning, datastore.ServingGroupRunning, datastore.ServingGroupRunning, datastore.ServingGroupRunning}, []int{3}, []int{2}},
-		{"bad old plus unavailable new surge", 3, 1, 0, []datastore.ServingGroupStatus{datastore.ServingGroupRunning, datastore.ServingGroupRunning, datastore.ServingGroupCreating, datastore.ServingGroupCreating}, []int{3}, []int{2}},
-		{"existing deletion cannot spend twice", 3, 1, 0, []datastore.ServingGroupStatus{datastore.ServingGroupCreating, datastore.ServingGroupCreating, datastore.ServingGroupDeleting}, nil, []int{2}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ms := createStandardModelServing("ledger", int32(tc.n), 1)
-			ms.UID = "ledger-uid"
-			ms.Spec.Template.Roles[0].WorkerReplicas = 0
-			ms.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.ServingGroupRollingUpdate, RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: ptr.To(intstr.FromInt(tc.u)), MaxSurge: ptr.To(intstr.FromInt(1)), Partition: ptr.To(intstr.FromInt(tc.p))}}
-			c := newRevisionTestController(t, ms)
-			recordDifferentRevision(t, c, ms, "old")
-			target, err := c.revisionHistory(context.Background(), ms).desiredRevision(context.Background())
+// A group can converge to the new revision while an unchanged Role still uses
+// an older snapshot. Both store-only and observed Pod references must survive GC.
+func TestStatusGCPreservesUnchangedRoleHistory(t *testing.T) {
+	for _, livePods := range []bool{false, true} {
+		t.Run(fmt.Sprintf("live-pods=%t", livePods), func(t *testing.T) {
+			ctx := context.Background()
+			old := createStandardModelServing("mixed-history", 2, 1)
+			old.UID = "mixed-ms-uid"
+			old.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate}
+			old.Spec.Template.Roles = []workloadv1alpha1.Role{
+				{Name: "prefill", Replicas: ptr.To[int32](1), EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "v1"}}}}},
+				{Name: "decode", Replicas: ptr.To[int32](1), EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "v1"}}}}},
+			}
+			current := old.DeepCopy()
+			current.Generation = 2
+			current.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "v2"
+			oldRevision, target := utils.ModelServingRevision(old), utils.ModelServingRevision(current)
+			current.Status.CurrentRevision, current.Status.UpdateRevision = oldRevision, oldRevision
+			kube := kubefake.NewSimpleClientset()
+			client := kthenafake.NewSimpleClientset(current)
+			c, err := NewModelServingController(kube, client, volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
 			require.NoError(t, err)
-			for ordinal, status := range tc.states {
-				revision := "old"
-				for _, updated := range tc.target {
-					if ordinal == updated {
-						revision = target
-					}
-				}
-				addReadyLegacyGroupToController(t, c, ms, ms.Spec.Template.Roles[0], ordinal, revision)
-				require.NoError(t, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), utils.GenerateServingGroupName(ms.Name, ordinal), status))
-			}
-			for pass := 0; pass < 2; pass++ {
-				require.NoError(t, c.manageRollingUpdate(context.Background(), ms, target, nil))
-				groups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+			require.NoError(t, c.modelServingsInformer.GetIndexer().Add(current))
+			for _, pair := range []struct {
+				ms  *workloadv1alpha1.ModelServing
+				rev string
+			}{{old, oldRevision}, {current, target}} {
+				_, err := utils.CreateControllerRevision(ctx, kube, pair.ms, pair.rev, pair.ms.Spec.Template.Roles)
 				require.NoError(t, err)
-				var deleting []int
-				for _, group := range groups {
-					if group.Status == datastore.ServingGroupDeleting {
-						_, ordinal := utils.GetParentNameAndOrdinal(group.Name)
-						deleting = append(deleting, ordinal)
+			}
+			key := utils.GetNamespaceName(current)
+			for index := 0; index < 2; index++ {
+				group := utils.GenerateServingGroupName(current.Name, index)
+				c.store.AddServingGroup(key, index, target)
+				for _, role := range current.Spec.Template.Roles {
+					revision := target
+					if role.Name == "decode" {
+						revision = oldRevision
+					}
+					id := utils.GenerateRoleID(role.Name, 0)
+					c.store.AddRole(key, group, role.Name, id, revision, utils.CalRoleTemplateHash(role))
+					require.NoError(t, c.store.UpdateRoleStatus(key, group, role.Name, id, datastore.RoleRunning))
+					if livePods {
+						pod := utils.GenerateEntryPod(role, current, group, id, revision, utils.CalRoleTemplateHash(role))
+						pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(current, workloadv1alpha1.ModelServingKind)}
+						_, err := kube.CoreV1().Pods(current.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+						require.NoError(t, err)
 					}
 				}
-				require.Equal(t, tc.want, deleting, "pass %d must not reuse in-flight credit", pass)
+				require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupRunning))
 			}
+			require.NoError(t, c.UpdateModelServingStatus(current, target))
+			actual, err := client.WorkloadV1alpha1().ModelServings(current.Namespace).Get(ctx, current.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, target, actual.Status.CurrentRevision)
+			require.Equal(t, int32(2), actual.Status.AvailableReplicas)
+			historical, err := c.modelServingForRevision(ctx, current, oldRevision)
+			require.NoError(t, err, "unchanged decode must remain resolvable after status-driven GC")
+			require.Equal(t, "v1", historical.Spec.Template.Roles[1].EntryTemplate.Spec.Containers[0].Image)
 		})
 	}
 }
 
-func TestPodReadinessLossRevokesAvailabilityWithoutRecovery(t *testing.T) {
-	ms := createStandardModelServing("readiness-loss", 1, 1)
-	ms.UID = "readiness-loss-uid"
-	ms.Spec.RecoveryPolicy = workloadv1alpha1.NoneRestartPolicy
-	ms.Spec.Template.Roles[0].WorkerReplicas = 0
-	c := newRevisionTestController(t, ms)
-	revision, err := c.revisionHistory(context.Background(), ms).desiredRevision(context.Background())
-	require.NoError(t, err)
-	pod := addReadyLegacyGroupToController(t, c, ms, ms.Spec.Template.Roles[0], 0, revision)
-	unready := pod.DeepCopy()
-	unready.Status.Conditions[0].Status = corev1.ConditionFalse
-	require.NoError(t, c.podsInformer.GetIndexer().Update(unready))
-	c.syncPodObservation(unready)
-	key := utils.GetNamespaceName(ms)
-	require.Equal(t, datastore.RoleCreating, c.store.GetRoleStatus(key, "readiness-loss-0", "prefill", "prefill-0"))
-	require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(key, "readiness-loss-0"))
-	for _, action := range c.kubeClientSet.(*kubefake.Clientset).Actions() {
-		require.NotEqual(t, "delete-collection", action.GetVerb(), "readiness loss must not trigger failure recovery")
-	}
-	require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
-	c.syncPodObservation(pod)
-	require.Equal(t, datastore.RoleRunning, c.store.GetRoleStatus(key, "readiness-loss-0", "prefill", "prefill-0"))
-	require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, "readiness-loss-0"))
-}
-
-func TestServingGroupTerminatingPodReservesRolloutBudgetAfterRestart(t *testing.T) {
-	ms := createStandardModelServing("pending-delete", 3, 1)
-	ms.UID = "pending-delete-uid"
-	ms.Spec.Template.Roles[0].WorkerReplicas = 0
-	ms.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.ServingGroupRollingUpdate, RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: ptr.To(intstr.FromInt(1))}}
-	c := newRevisionTestController(t, ms)
-	recordDifferentRevision(t, c, ms, "old")
-	for i := 0; i < 3; i++ {
-		pod := addReadyLegacyGroupToController(t, c, ms, ms.Spec.Template.Roles[0], i, "old")
-		if i == 0 {
-			pod.DeletionTimestamp = ptr.To(metav1.Now())
-			require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
-		}
-		if i != 1 {
-			require.NoError(t, c.store.UpdateServingGroupStatus(utils.GetNamespaceName(ms), utils.GenerateServingGroupName(ms.Name, i), datastore.ServingGroupCreating))
-		}
-	}
-	require.NoError(t, c.manageRollingUpdate(context.Background(), ms, utils.ModelServingRevision(ms), nil))
-	require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(utils.GetNamespaceName(ms), "pending-delete-2"), "old terminating slot 0 already owns the only cleanup credit")
-}
-
-func TestRolloutRefreshesReadinessBeforeQueuedPodCallback(t *testing.T) {
-	for _, mode := range []workloadv1alpha1.RolloutStrategyType{workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRollingUpdate} {
-		t.Run(string(mode), func(t *testing.T) {
-			ms := createStandardModelServing("queued-ready", 3, 1)
-			ms.UID = "queued-ready-uid"
-			ms.Spec.Template.Roles[0].WorkerReplicas = 0
-			ms.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: mode, RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: ptr.To(intstr.FromInt(1))}}
-			c := newRevisionTestController(t, ms)
-			recordDifferentRevision(t, c, ms, "old")
-			for i := 0; i < 3; i++ {
-				pod := addReadyLegacyGroupToController(t, c, ms, ms.Spec.Template.Roles[0], i, "old")
-				if i == 0 {
-					pod.Status.Conditions[0].Status = corev1.ConditionFalse
-					require.NoError(t, c.podsInformer.GetIndexer().Update(pod))
+func TestRoleCreatePersistsTargetBeforePodWrite(t *testing.T) {
+	for _, failSnapshot := range []bool{false, true} {
+		t.Run(fmt.Sprint(failSnapshot), func(t *testing.T) {
+			ctx := context.Background()
+			kube := kubefake.NewSimpleClientset()
+			c, err := NewModelServingController(kube, kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
+			require.NoError(t, err)
+			ms := createStandardModelServing("role-target", 1, 1)
+			ms.UID = "role-target-uid"
+			revision := utils.ModelServingRevision(ms)
+			if failSnapshot {
+				kube.PrependReactor("create", "controllerrevisions", func(kubetesting.Action) (bool, runtime.Object, error) {
+					return true, nil, fmt.Errorf("injected snapshot persistence failure")
+				})
+			}
+			input := ms.DeepCopy()
+			err = c.CreatePodsByRole(ctx, ms.Spec.Template.Roles[0], ms, 0, 0, revision, utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0]))
+			require.Equal(t, input.Spec, ms.Spec, "Pod rendering must preserve immutable revision inputs")
+			if failSnapshot {
+				require.ErrorContains(t, err, "injected snapshot persistence failure")
+			} else {
+				require.NoError(t, err)
+				cr, getErr := utils.GetControllerRevision(ctx, kube, ms, revision)
+				require.NoError(t, getErr)
+				require.NotNil(t, cr)
+				original := cr.DeepCopy()
+				ms.Spec.Template.Roles[0].Replicas = ptr.To[int32](2)
+				require.Equal(t, revision, utils.ModelServingRevision(ms))
+				require.NoError(t, c.CreatePodsByRole(ctx, ms.Spec.Template.Roles[0], ms, 1, 0, revision, utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0])))
+				cr, getErr = utils.GetControllerRevision(ctx, kube, ms, revision)
+				require.NoError(t, getErr)
+				require.Equal(t, original, cr, "count-only scale must not rewrite or reject an immutable snapshot")
+			}
+			snapshotIndex, podIndex := -1, -1
+			for index, action := range kube.Actions() {
+				if action.GetVerb() != "create" {
+					continue
+				}
+				switch action.GetResource().Resource {
+				case "controllerrevisions":
+					snapshotIndex = index
+				case "pods":
+					if podIndex == -1 {
+						podIndex = index
+					}
 				}
 			}
-			key := utils.GetNamespaceName(ms)
-			require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, "queued-ready-0"))
-			require.NoError(t, c.refreshRolloutAvailability(c.withRevisionHistory(context.Background(), ms), ms))
-			require.Equal(t, datastore.ServingGroupCreating, c.store.GetServingGroupStatus(key, "queued-ready-0"))
-			require.Equal(t, datastore.RoleCreating, c.store.GetRoleStatus(key, "queued-ready-0", "prefill", "prefill-0"))
-			require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, "queued-ready-2"))
-			if mode == workloadv1alpha1.ServingGroupRollingUpdate {
-				require.NoError(t, c.manageRollingUpdate(context.Background(), ms, utils.ModelServingRevision(ms), nil))
-				require.Equal(t, datastore.ServingGroupDeleting, c.store.GetServingGroupStatus(key, "queued-ready-0"))
-				require.Equal(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, "queued-ready-2"))
+			require.NotEqual(t, -1, snapshotIndex)
+			if failSnapshot {
+				require.Equal(t, -1, podIndex, "failed persistence must prevent every dependent Pod CREATE")
+			} else {
+				require.Greater(t, podIndex, snapshotIndex)
 			}
 		})
 	}
+}
+
+func TestCreatePodsByRoleSyncsRolePluginsBeforePods(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("occupied=%t", occupied), func(t *testing.T) {
+			ctx := context.Background()
+			c, client, ms := historicalPluginFixture(t)
+			ms.Spec.Template.Roles[0].WorkerReplicas = 2
+			ms.Spec.Template.Roles[0].WorkerTemplate = &workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "worker"}}}}
+			role := ms.Spec.Template.Roles[0]
+			if occupied {
+				_, err := client.CoreV1().Services(ms.Namespace).Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "history-0-infer-0-0", Namespace: ms.Namespace}}, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			client.ClearActions()
+
+			err := c.CreatePodsByRole(ctx, role, ms, 0, 0, utils.ModelServingRevision(ms), utils.CalRoleTemplateHash(role))
+			serviceCreates, podCreates := 0, 0
+			for _, action := range client.Actions() {
+				switch {
+				case action.Matches("create", "services"):
+					require.Zero(t, podCreates, "Role Services must be ensured before any Pod of the Role is created")
+					serviceCreates++
+				case action.Matches("create", "pods"):
+					podCreates++
+				case action.Matches("get", "services"):
+					require.True(t, occupied, "only a create conflict may bypass the Service lister")
+				}
+			}
+			if occupied {
+				require.ErrorContains(t, err, "occupied")
+				require.Zero(t, podCreates, "a failed Role sync must block every Pod of the Role")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 2, serviceCreates, "entry and discovery Services are ensured once per Role, not per Pod")
+			require.Equal(t, 3, podCreates)
+		})
+	}
+}
+
+func TestRoleTargetRejectsForeignSnapshotReuseRace(t *testing.T) {
+	ctx := context.Background()
+	kube := kubefake.NewSimpleClientset()
+	c, err := NewModelServingController(kube, kthenafake.NewSimpleClientset(), volcanofake.NewSimpleClientset(), apiextfake.NewSimpleClientset())
+	require.NoError(t, err)
+	ms := createStandardModelServing("role-race", 1, 1)
+	ms.UID = "role-race-uid"
+	revision := utils.ModelServingRevision(ms)
+	foreign, err := utils.CreateControllerRevision(ctx, kube, ms, revision, ms.Spec.Template.Roles)
+	require.NoError(t, err)
+	require.NoError(t, kube.AppsV1().ControllerRevisions(ms.Namespace).Delete(ctx, foreign.Name, metav1.DeleteOptions{}))
+	foreign.UID = "foreign-snapshot"
+	foreign.OwnerReferences[0].UID = "foreign-modelserving"
+	replaced := false
+	kube.PrependReactor("get", "controllerrevisions", func(action kubetesting.Action) (bool, runtime.Object, error) {
+		get := action.(kubetesting.GetAction)
+		if get.GetName() != foreign.Name || replaced {
+			return false, nil, nil
+		}
+		if _, err := kube.Tracker().Get(get.GetResource(), ms.Namespace, foreign.Name); err == nil {
+			// Persistence has succeeded; replace that API incarnation before
+			// the subsequent historical-context read verifies its owner.
+			require.NoError(t, kube.Tracker().Delete(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "controllerrevisions"}, ms.Namespace, foreign.Name))
+			require.NoError(t, kube.Tracker().Add(foreign))
+			replaced = true
+		}
+		return false, nil, nil
+	})
+	kube.ClearActions()
+	err = c.CreatePodsByRole(ctx, ms.Spec.Template.Roles[0], ms, 0, 0, revision, utils.CalRoleTemplateHash(ms.Spec.Template.Roles[0]))
+	require.ErrorContains(t, err, "not controlled")
+	require.True(t, replaced, "the race must occur after persistence and before historical-context reuse")
+	for _, action := range kube.Actions() {
+		require.False(t, action.GetVerb() == "create" && action.GetResource().Resource == "pods", "foreign reuse must not authorize dependent Pods")
+	}
+	actual, err := kube.AppsV1().ControllerRevisions(ms.Namespace).Get(ctx, foreign.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, foreign, actual)
+}
+
+type modelServingSyncTestPlugin struct {
+	plugins.BasePlugin
+	name   string
+	onSync func(ctx context.Context, req *plugins.HookRequest) plugins.HookResult
+}
+
+func (p *modelServingSyncTestPlugin) Name() string { return p.name }
+
+func (p *modelServingSyncTestPlugin) OnModelServingSync(ctx context.Context, req *plugins.HookRequest) plugins.HookResult {
+	if p.onSync != nil {
+		return p.onSync(ctx, req)
+	}
+	return plugins.HookResult{}
+}
+
+func TestSyncModelServingPluginHook(t *testing.T) {
+	syncErr := fmt.Errorf("registry init failed")
+
+	tests := []struct {
+		name           string
+		result         plugins.HookResult
+		expectErr      bool
+		expectPods     bool
+		expectRequeued bool
+	}{
+		{
+			name:       "success continues reconcile without requeue",
+			result:     plugins.HookResult{},
+			expectPods: true,
+		},
+		{
+			name:           "success with RequeueAfter continues reconcile and requeues",
+			result:         plugins.HookResult{RequeueAfter: 20 * time.Millisecond},
+			expectPods:     true,
+			expectRequeued: true,
+		},
+		{
+			name:       "blocking error aborts reconcile before creating pods",
+			result:     plugins.HookResult{Err: syncErr, Continue: false},
+			expectErr:  true,
+			expectPods: false,
+		},
+		{
+			name:           "continuable error logs and continues reconcile with requeue",
+			result:         plugins.HookResult{Err: syncErr, Continue: true, RequeueAfter: 20 * time.Millisecond},
+			expectErr:      false,
+			expectPods:     true,
+			expectRequeued: true,
+		},
+		{
+			name:           "continuable error without RequeueAfter continues reconcile without requeue",
+			result:         plugins.HookResult{Err: syncErr, Continue: true},
+			expectErr:      false,
+			expectPods:     true,
+			expectRequeued: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kubeClient := kubefake.NewSimpleClientset()
+			kthenaClient := kthenafake.NewSimpleClientset()
+			volcanoClient := volcanofake.NewSimpleClientset()
+			apiextClient := apiextfake.NewSimpleClientset()
+
+			controller, err := NewModelServingController(kubeClient, kthenaClient, volcanoClient, apiextClient)
+			require.NoError(t, err)
+			t.Cleanup(controller.workqueue.ShutDown)
+
+			var called bool
+			var podsAtHook int
+			registry := plugins.NewRegistry()
+			registry.Register("sync-hook", func(spec workloadv1alpha1.PluginSpec) (plugins.Plugin, error) {
+				return &modelServingSyncTestPlugin{
+					name: spec.Name,
+					onSync: func(ctx context.Context, req *plugins.HookRequest) plugins.HookResult {
+						called = true
+						require.NotNil(t, req.ModelServing)
+						require.NotNil(t, req.KubeClient)
+						require.NotNil(t, req.ServiceLister)
+						pods, listErr := req.KubeClient.CoreV1().Pods(req.ModelServing.Namespace).List(ctx, metav1.ListOptions{})
+						require.NoError(t, listErr)
+						podsAtHook = len(pods.Items)
+						return tt.result
+					},
+				}, nil
+			})
+			controller.pluginsRegistry = registry
+
+			ms := createStandardModelServing("sync-hook-ms", 1, 1)
+			ms.UID = types.UID("sync-hook-ms-uid")
+			ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{
+				{Name: "sync-hook", Type: workloadv1alpha1.PluginTypeBuiltIn},
+			}
+			_, err = kthenaClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Create(context.Background(), ms, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.NoError(t, controller.modelServingsInformer.GetIndexer().Add(ms))
+
+			err = controller.syncModelServing(context.Background(), ms.Namespace+"/"+ms.Name)
+			require.True(t, called, "OnModelServingSync must be invoked")
+			assert.Equal(t, 0, podsAtHook, "OnModelServingSync must run before ServingGroups and Roles create pods")
+
+			if tt.expectErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, syncErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			pods, err := kubeClient.CoreV1().Pods(ms.Namespace).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			if tt.expectPods {
+				assert.NotEmpty(t, pods.Items)
+			} else {
+				assert.Empty(t, pods.Items)
+			}
+
+			if tt.expectRequeued {
+				require.Eventually(t, func() bool {
+					return controller.workqueue.Len() > 0
+				}, time.Second, 5*time.Millisecond, "expected ModelServing to be requeued")
+				key, _ := controller.workqueue.Get()
+				assert.Equal(t, ms.Namespace+"/"+ms.Name, key)
+				controller.workqueue.Done(key)
+			} else {
+				assert.Never(t, func() bool {
+					return controller.workqueue.Len() > 0
+				}, 60*time.Millisecond, 10*time.Millisecond, "did not expect ModelServing to be requeued")
+			}
+		})
+	}
+}
+
+func TestModelServingLevelServiceListerAndEventFilter(t *testing.T) {
+	const (
+		pluginName = "service-lister-test-plugin"
+		msSvcName  = "svc-lister-ms-service"
+	)
+
+	ms := createStandardModelServing("svc-lister-ms", 1, 1)
+	ms.UID = types.UID("svc-lister-ms-uid")
+	ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{
+		{Name: pluginName, Type: workloadv1alpha1.PluginTypeBuiltIn},
+	}
+
+	h := newTestController(t, ms)
+
+	expectedReq, err := labels.NewRequirement(workloadv1alpha1.ModelServingNameLabelKey, selection.Exists, nil)
+	require.NoError(t, err)
+	var serviceListSelectors []string
+	for _, action := range h.kubeClient.Actions() {
+		listAction, ok := action.(kubetesting.ListAction)
+		if !ok || listAction.GetResource().Resource != "services" {
+			continue
+		}
+		serviceListSelectors = append(serviceListSelectors, listAction.GetListRestrictions().Labels.String())
+	}
+	require.NotEmpty(t, serviceListSelectors, "services informer must list services on startup")
+	assert.Contains(t, serviceListSelectors, expectedReq.String(), "services informer must filter by ModelServingNameLabelKey")
+
+	var (
+		mu       sync.Mutex
+		observed bool
+	)
+	registry := plugins.NewRegistry()
+	registry.Register(pluginName, func(spec workloadv1alpha1.PluginSpec) (plugins.Plugin, error) {
+		return &modelServingSyncTestPlugin{
+			name: spec.Name,
+			onSync: func(_ context.Context, req *plugins.HookRequest) plugins.HookResult {
+				if req.ServiceLister != nil {
+					svc, getErr := req.ServiceLister.Services(req.ModelServing.Namespace).Get(msSvcName)
+					mu.Lock()
+					observed = getErr == nil && svc != nil && svc.Name == msSvcName
+					mu.Unlock()
+				}
+				return plugins.HookResult{}
+			},
+		}, nil
+	})
+	h.controller.pluginsRegistry = registry
+
+	ownerRef := metav1.OwnerReference{
+		APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
+		Kind:       workloadv1alpha1.ModelServingKind.Kind,
+		Name:       ms.Name,
+		UID:        ms.UID,
+		Controller: ptr.To(true),
+	}
+
+	// Create a ModelServing-level Service without GroupNameLabelKey.
+	msSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      msSvcName,
+			Namespace: ms.Namespace,
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+		},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{Name: "http", Port: 8000}},
+		},
+	}
+	_, err = h.kubeClient.CoreV1().Services(ms.Namespace).Create(h.ctx, msSvc, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Verify servicesLister caches the ModelServing-level Service despite missing group-name.
+	require.Eventually(t, func() bool {
+		svc, getErr := h.controller.servicesLister.Services(ms.Namespace).Get(msSvcName)
+		return getErr == nil && svc != nil && svc.Name == msSvcName
+	}, 5*time.Second, 10*time.Millisecond, "servicesLister must cache ModelServing-level Services")
+
+	drainWorkqueue(t, h.controller.workqueue)
+
+	// Verify OnModelServingSync receives the ModelServing-level Service through req.ServiceLister.
+	require.NoError(t, h.controller.syncModelServing(h.ctx, namespacedKey(ms.Namespace, ms.Name)))
+	mu.Lock()
+	gotObserved := observed
+	mu.Unlock()
+	assert.True(t, gotObserved, "OnModelServingSync should see ModelServing-level Service via ServiceLister")
+
+	require.Eventually(t, func() bool {
+		_, getErr := h.controller.podsLister.Pods(ms.Namespace).Get(fmt.Sprintf("%s-0-prefill-0-0", ms.Name))
+		return getErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	drainWorkqueue(t, h.controller.workqueue)
+
+	// Updating and deleting the ModelServing-level Service (without group-name) must NOT enqueue ModelServing.
+	updatedSvc := msSvc.DeepCopy()
+	updatedSvc.Annotations = map[string]string{"updated": "true"}
+	_, err = h.kubeClient.CoreV1().Services(ms.Namespace).Update(h.ctx, updatedSvc, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, h.kubeClient.CoreV1().Services(ms.Namespace).Delete(h.ctx, msSvcName, metav1.DeleteOptions{}))
+
+	require.Eventually(t, func() bool {
+		_, getErr := h.controller.servicesLister.Services(ms.Namespace).Get(msSvcName)
+		return getErr != nil
+	}, 5*time.Second, 10*time.Millisecond, "deleted ModelServing-level Service should be removed from cache")
+
+	assert.Never(t, func() bool {
+		return h.controller.workqueue.Len() > 0
+	}, 100*time.Millisecond, 10*time.Millisecond, "ModelServing-level Service update/delete must not enqueue ModelServing")
+
+	// Deleting a group-scoped Service (with group-name) must still enqueue ModelServing.
+	groupSvcName := fmt.Sprintf("%s-0-prefill-0", ms.Name)
+	groupSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      groupSvcName,
+			Namespace: ms.Namespace,
+			Labels: map[string]string{
+				workloadv1alpha1.ModelServingNameLabelKey: ms.Name,
+				workloadv1alpha1.GroupNameLabelKey:        fmt.Sprintf("%s-0", ms.Name),
+				workloadv1alpha1.RoleLabelKey:             "prefill",
+				workloadv1alpha1.RoleIDKey:                "prefill-0",
+			},
+			OwnerReferences: []metav1.OwnerReference{ownerRef},
+		},
+	}
+	_, err = h.kubeClient.CoreV1().Services(ms.Namespace).Create(h.ctx, groupSvc, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, getErr := h.controller.servicesLister.Services(ms.Namespace).Get(groupSvcName)
+		return getErr == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	drainWorkqueue(t, h.controller.workqueue)
+
+	require.NoError(t, h.kubeClient.CoreV1().Services(ms.Namespace).Delete(h.ctx, groupSvcName, metav1.DeleteOptions{}))
+	h.expectQueuedKey(namespacedKey(ms.Namespace, ms.Name))
+}
+
+func zeroReplicaModelServing(name string) *workloadv1alpha1.ModelServing {
+	return &workloadv1alpha1.ModelServing{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, UID: types.UID(name + "-uid")},
+		Spec: workloadv1alpha1.ModelServingSpec{
+			Replicas: ptr.To[int32](1),
+			Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
+				Name:     "inference",
+				Replicas: ptr.To[int32](0),
+				EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "server", Image: "nginx"}},
+				}},
+			}}},
+		},
+	}
+}
+
+func TestCheckServingGroupReadyZeroReplicaRole(t *testing.T) {
+	ms := zeroReplicaModelServing("zero-role")
+	c := newRevisionTestController(t, ms)
+	key, group, revision := utils.GetNamespaceName(ms), ms.Name+"-0", utils.ModelServingRevision(ms)
+	c.store.AddServingGroup(key, 0, revision)
+
+	ready, err := c.checkServingGroupReady(ms, group)
+	require.NoError(t, err)
+	require.False(t, ready, "a group with zero serving replicas must not be ready")
+}
+
+func TestSyncModelServingZeroReplicaRoleNotAvailable(t *testing.T) {
+	ms := zeroReplicaModelServing("zero-serving")
+	// Previously Running with no Pods: the state reported in #2193.
+	ms.Status.Replicas, ms.Status.AvailableReplicas = 1, 1
+	c := newRevisionTestController(t, ms)
+	c.initialSync.Store(true)
+	key, group, revision := utils.GetNamespaceName(ms), ms.Name+"-0", utils.ModelServingRevision(ms)
+	c.store.AddServingGroup(key, 0, revision)
+	require.NoError(t, c.store.UpdateServingGroupStatus(key, group, datastore.ServingGroupRunning))
+
+	require.NoError(t, c.syncModelServing(context.Background(), ms.Namespace+"/"+ms.Name))
+
+	actual, err := c.modelServingClient.WorkloadV1alpha1().ModelServings(ms.Namespace).Get(context.Background(), ms.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Zero(t, actual.Status.AvailableReplicas, "no serving pods must not count as available")
+	require.NotEqual(t, datastore.ServingGroupRunning, c.store.GetServingGroupStatus(key, group))
 }

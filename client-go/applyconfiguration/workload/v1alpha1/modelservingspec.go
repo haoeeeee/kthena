@@ -25,13 +25,14 @@ import (
 // ModelServingSpecApplyConfiguration represents a declarative configuration of the ModelServingSpec type for use
 // with apply.
 type ModelServingSpecApplyConfiguration struct {
-	Replicas             *int32                             `json:"replicas,omitempty"`
-	SchedulerName        *string                            `json:"schedulerName,omitempty"`
-	Plugins              []PluginSpecApplyConfiguration     `json:"plugins,omitempty"`
-	Template             *ServingGroupApplyConfiguration    `json:"template,omitempty"`
-	RolloutStrategy      *RolloutStrategyApplyConfiguration `json:"rolloutStrategy,omitempty"`
-	RecoveryPolicy       *workloadv1alpha1.RecoveryPolicy   `json:"recoveryPolicy,omitempty"`
-	RevisionHistoryLimit *int32                             `json:"revisionHistoryLimit,omitempty"`
+	Replicas                    *int32                                         `json:"replicas,omitempty"`
+	SchedulerName               *string                                        `json:"schedulerName,omitempty"`
+	Plugins                     []PluginSpecApplyConfiguration                 `json:"plugins,omitempty"`
+	BootstrapAccelerateStrategy *BootstrapAccelerateStrategyApplyConfiguration `json:"bootstrapAccelerateStrategy,omitempty"`
+	Template                    *ServingGroupApplyConfiguration                `json:"template,omitempty"`
+	RolloutStrategy             *RolloutStrategyApplyConfiguration             `json:"rolloutStrategy,omitempty"`
+	RecoveryPolicy              *workloadv1alpha1.RecoveryPolicy               `json:"recoveryPolicy,omitempty"`
+	RevisionHistoryLimit        *int32                                         `json:"revisionHistoryLimit,omitempty"`
 }
 
 // ModelServingSpecApplyConfiguration constructs a declarative configuration of the ModelServingSpec type for use with
@@ -66,6 +67,14 @@ func (b *ModelServingSpecApplyConfiguration) WithPlugins(values ...*PluginSpecAp
 		}
 		b.Plugins = append(b.Plugins, *values[i])
 	}
+	return b
+}
+
+// WithBootstrapAccelerateStrategy sets the BootstrapAccelerateStrategy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BootstrapAccelerateStrategy field is set to the value of the last call.
+func (b *ModelServingSpecApplyConfiguration) WithBootstrapAccelerateStrategy(value *BootstrapAccelerateStrategyApplyConfiguration) *ModelServingSpecApplyConfiguration {
+	b.BootstrapAccelerateStrategy = value
 	return b
 }
 

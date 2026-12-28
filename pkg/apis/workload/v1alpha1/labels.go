@@ -32,4 +32,22 @@ const (
 	RevisionLabelKey = "modelserving.volcano.sh/revision"
 	// RoleTemplateHashLabelKey is the revision label for the role, used for RoleRollingUpdate strategy.
 	RoleTemplateHashLabelKey = "modelserving.volcano.sh/role-template-hash"
+
+	// InPlaceUpdateStateAnnotationKey is the pod annotation that records in-place update state.
+	InPlaceUpdateStateAnnotationKey = "modelserving.volcano.sh/inplace-update-state"
+
+	// RoleReadyConditionType is the Pod readiness gate condition managed on entry Pods
+	// when a Role has worker Pods (workerReplicas > 0). It transitions to True only after
+	// all required worker Pods in the same Role instance are running and ready.
+	RoleReadyConditionType = "modelserving.volcano.sh/role-ready"
+
+	// DrainTimeoutAnnotationKey is the ModelServing annotation that enables lossless drain.
+	// The value is a duration (e.g. "300s") bounding how long a terminating Pod waits for
+	// its in-flight requests to finish. Missing, "0" or invalid values keep the default
+	// immediate-delete behavior.
+	DrainTimeoutAnnotationKey = "modelserving.volcano.sh/drain-timeout"
+	// DrainKVBufferAnnotationKey is the role entryTemplate annotation that holds the Pod
+	// for up to the configured time after in-flight drains (inside the shared preStop
+	// budget) so paired decodes can pull the last KV (PD prefill Pods).
+	DrainKVBufferAnnotationKey = "modelserving.volcano.sh/drain-kv-buffer"
 )

@@ -26,6 +26,8 @@ import (
 // with apply.
 type RolloutStrategyApplyConfiguration struct {
 	Type                       *workloadv1alpha1.RolloutStrategyType         `json:"type,omitempty"`
+	UpdateMethod               *workloadv1alpha1.UpdateMethod                `json:"updateMethod,omitempty"`
+	ProgressDeadlineSeconds    *int32                                        `json:"progressDeadlineSeconds,omitempty"`
 	RollingUpdateConfiguration *RollingUpdateConfigurationApplyConfiguration `json:"rollingUpdateConfiguration,omitempty"`
 	RoleCoordination           *RoleCoordinationApplyConfiguration           `json:"roleCoordination,omitempty"`
 	EvictionStrategy           *EvictionStrategySpecApplyConfiguration       `json:"evictionStrategy,omitempty"`
@@ -42,6 +44,22 @@ func RolloutStrategy() *RolloutStrategyApplyConfiguration {
 // If called multiple times, the Type field is set to the value of the last call.
 func (b *RolloutStrategyApplyConfiguration) WithType(value workloadv1alpha1.RolloutStrategyType) *RolloutStrategyApplyConfiguration {
 	b.Type = &value
+	return b
+}
+
+// WithUpdateMethod sets the UpdateMethod field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the UpdateMethod field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithUpdateMethod(value workloadv1alpha1.UpdateMethod) *RolloutStrategyApplyConfiguration {
+	b.UpdateMethod = &value
+	return b
+}
+
+// WithProgressDeadlineSeconds sets the ProgressDeadlineSeconds field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ProgressDeadlineSeconds field is set to the value of the last call.
+func (b *RolloutStrategyApplyConfiguration) WithProgressDeadlineSeconds(value int32) *RolloutStrategyApplyConfiguration {
+	b.ProgressDeadlineSeconds = &value
 	return b
 }
 

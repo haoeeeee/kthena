@@ -27,7 +27,6 @@ import (
 
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
-	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -102,8 +101,13 @@ func GenerateEntryPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelServ
 	entryPod := createBasePod(role, ms, entryPodName, groupName, roleID, revision, roleTemplateHash)
 	entryPod.ObjectMeta.Labels[workloadv1alpha1.EntryLabelKey] = Entry
 	addPodLabelAndAnnotation(entryPod, role.EntryTemplate.Metadata)
-	entryPod.Spec = role.EntryTemplate.Spec
+	entryPod.Spec = *role.EntryTemplate.Spec.DeepCopy()
 	entryPod.Spec.SchedulerName = ms.Spec.SchedulerName
+	if role.WorkerReplicas > 0 && !HasReadinessGate(entryPod, workloadv1alpha1.RoleReadyConditionType) {
+		entryPod.Spec.ReadinessGates = append(entryPod.Spec.ReadinessGates, corev1.PodReadinessGate{
+			ConditionType: workloadv1alpha1.RoleReadyConditionType,
+		})
+	}
 	// Build environment variables into each container of all pod
 	envVars := createCommonEnvVars(role, 0)
 	AddPodEnvVars(entryPod, envVars...)
@@ -119,7 +123,7 @@ func GenerateWorkerPod(role workloadv1alpha1.Role, ms *workloadv1alpha1.ModelSer
 	workerPodName := GeneratePodName(groupName, roleID, podIndex)
 	workerPod := createBasePod(role, ms, workerPodName, groupName, roleID, revision, roleTemplateHash)
 	addPodLabelAndAnnotation(workerPod, role.WorkerTemplate.Metadata)
-	workerPod.Spec = role.WorkerTemplate.Spec
+	workerPod.Spec = *role.WorkerTemplate.Spec.DeepCopy()
 	workerPod.Spec.SchedulerName = ms.Spec.SchedulerName
 	envVars := createCommonEnvVars(role, podIndex)
 	AddPodEnvVars(workerPod, envVars...)
@@ -334,20 +338,42 @@ func isPodReadyConditionTrue(status corev1.PodStatus) bool {
 	return condition != nil && condition.Status == corev1.ConditionTrue
 }
 
-// getPodReadyCondition extracts the pod ready condition from the given status and returns that.
-// Returns nil if the condition is not present.
-// copied from k8s.io/kubernetes/pkg/api/v1/pod
-func getPodReadyCondition(status *corev1.PodStatus) *corev1.PodCondition {
+// IsEntryPod reports whether the pod is an entry pod of a Role instance.
+func IsEntryPod(pod *corev1.Pod) bool {
+	return pod != nil && pod.Labels[workloadv1alpha1.EntryLabelKey] == Entry
+}
+
+// HasReadinessGate reports whether pod.Spec.ReadinessGates contains conditionType.
+func HasReadinessGate(pod *corev1.Pod, conditionType corev1.PodConditionType) bool {
+	if pod == nil {
+		return false
+	}
+	for _, gate := range pod.Spec.ReadinessGates {
+		if gate.ConditionType == conditionType {
+			return true
+		}
+	}
+	return false
+}
+
+// GetPodCondition extracts the condition of conditionType from status, or nil if absent.
+func GetPodCondition(status *corev1.PodStatus, conditionType corev1.PodConditionType) *corev1.PodCondition {
 	if status == nil || status.Conditions == nil {
 		return nil
 	}
-
 	for i := range status.Conditions {
-		if status.Conditions[i].Type == corev1.PodReady {
+		if status.Conditions[i].Type == conditionType {
 			return &status.Conditions[i]
 		}
 	}
 	return nil
+}
+
+// getPodReadyCondition extracts the pod ready condition from the given status and returns that.
+// Returns nil if the condition is not present.
+// copied from k8s.io/kubernetes/pkg/api/v1/pod
+func getPodReadyCondition(status *corev1.PodStatus) *corev1.PodCondition {
+	return GetPodCondition(status, corev1.PodReady)
 }
 
 // IsPodTerminating returns true if pod's DeletionTimestamp has been set
@@ -358,6 +384,34 @@ func IsPodTerminating(pod *corev1.Pod) bool {
 // IsPodFailed returns true if pod has a Phase of PodFailed.
 func IsPodFailed(pod *corev1.Pod) bool {
 	return pod.Status.Phase == corev1.PodFailed
+}
+
+// PodUnschedulableSince reports whether the scheduler has marked the pod as
+// unschedulable and, when available, the non-zero time since which it has been
+// unschedulable.
+func PodUnschedulableSince(pod *corev1.Pod) (*metav1.Time, bool) {
+	if pod == nil {
+		return nil, false
+	}
+	for i := range pod.Status.Conditions {
+		condition := pod.Status.Conditions[i]
+		if condition.Type != corev1.PodScheduled {
+			continue
+		}
+		if condition.Status == corev1.ConditionFalse && condition.Reason == corev1.PodReasonUnschedulable {
+			if !condition.LastTransitionTime.IsZero() {
+				t := condition.LastTransitionTime
+				return &t, true
+			}
+			if !pod.CreationTimestamp.IsZero() {
+				t := pod.CreationTimestamp
+				return &t, true
+			}
+			return nil, true
+		}
+		return nil, false
+	}
+	return nil, false
 }
 
 func ExpectedPodNum(ms *workloadv1alpha1.ModelServing) int {
@@ -441,46 +495,44 @@ func SetConditionWithRolloutAndProgressState(
 	rolloutActive, progressActive bool,
 ) bool {
 	var newCond metav1.Condition
+	found := false
+	shouldUpdate := false
+
 	if rolloutActive {
-		message := fmt.Sprintf("%s: %d", SomeGroupsAreUpdated, len(updatedGroups))
+		message := SomeGroupsAreUpdated + ": " + fmt.Sprintf("%v", updatedGroups)
 		if len(progressingGroups) > 0 {
-			message = fmt.Sprintf("%s: %d, %s", SomeGroupsAreProgressing, len(progressingGroups), message)
+			message = SomeGroupsAreProgressing + ": " + fmt.Sprintf("%v", progressingGroups) + ", " + message
 		}
 		newCond = newCondition(workloadv1alpha1.ModelServingUpdateInProgress, message)
 	} else if !progressActive {
 		newCond = newCondition(workloadv1alpha1.ModelServingAvailable, AllGroupsIsReady)
 	} else {
-		newCond = newCondition(workloadv1alpha1.ModelServingProgressing, fmt.Sprintf("%s: %d", SomeGroupsAreProgressing, len(progressingGroups)))
+		message := SomeGroupsAreProgressing + ": " + fmt.Sprintf("%v", progressingGroups)
+		newCond = newCondition(workloadv1alpha1.ModelServingProgressing, message)
 	}
-	newCond.ObservedGeneration = ms.Generation
-	shouldUpdate := false
-	for i := range ms.Status.Conditions {
-		cur := &ms.Status.Conditions[i]
-		if cur.Type == newCond.Type {
-			continue
-		}
-		// A completed partition stop may still be recovering or scaling. Retire
-		// the previous rollout condition even when Progressing remains active.
-		rolloutStopped := !rolloutActive && cur.Type == string(workloadv1alpha1.ModelServingUpdateInProgress)
-		if (exclusiveConditionTypes(*cur, newCond) || rolloutStopped) && cur.Status == metav1.ConditionTrue {
-			cur.Status = metav1.ConditionFalse
-			cur.LastTransitionTime = metav1.Now()
-			cur.ObservedGeneration = ms.Generation
-			shouldUpdate = true
-		}
-		if cur.Status == metav1.ConditionFalse &&
-			(cur.Type == string(workloadv1alpha1.ModelServingAvailable) ||
-				cur.Type == string(workloadv1alpha1.ModelServingProgressing) ||
-				cur.Type == string(workloadv1alpha1.ModelServingUpdateInProgress)) && cur.Message != "Condition is inactive" {
-			// Retire legacy ordinal lists even on inactive conditions. Keep the
-			// transition time when only the diagnostic text changes.
-			cur.Message = "Condition is inactive"
-			shouldUpdate = true
+
+	newCond.LastTransitionTime = metav1.Now()
+	for i, curCondition := range ms.Status.Conditions {
+		if newCond.Type == curCondition.Type {
+			if newCond.Status != curCondition.Status {
+				ms.Status.Conditions[i] = newCond
+				shouldUpdate = true
+			}
+			found = true
+		} else {
+			// Available and progressing/updateInprogress are not allowed to be true at the same time.
+			if exclusiveConditionTypes(curCondition, newCond) && curCondition.Status == metav1.ConditionTrue && newCond.Status == metav1.ConditionTrue {
+				ms.Status.Conditions[i].Status = metav1.ConditionFalse
+				ms.Status.Conditions[i].LastTransitionTime = newCond.LastTransitionTime
+				ms.Status.Conditions[i].Reason = newCond.Reason
+				ms.Status.Conditions[i].Message = newCond.Message
+				shouldUpdate = true
+			}
 		}
 	}
-	existing := apiMeta.FindStatusCondition(ms.Status.Conditions, newCond.Type)
-	if existing == nil || existing.Status != newCond.Status || existing.Reason != newCond.Reason || existing.Message != newCond.Message || existing.ObservedGeneration != newCond.ObservedGeneration {
-		apiMeta.SetStatusCondition(&ms.Status.Conditions, newCond)
+
+	if newCond.Status == metav1.ConditionTrue && !found {
+		ms.Status.Conditions = append(ms.Status.Conditions, newCond)
 		shouldUpdate = true
 	}
 
@@ -502,8 +554,8 @@ func exclusiveConditionTypes(condition1 metav1.Condition, condition2 metav1.Cond
 	return false
 }
 
-// ParseAdmissionRequest parses the HTTP request and extracts the AdmissionReview and ModelServing.
-func ParseModelServingFromRequest(r *http.Request) (*admissionv1.AdmissionReview, *workloadv1alpha1.ModelServing, error) {
+// ParseAdmissionRequest extracts the AdmissionReview and its typed object.
+func ParseAdmissionRequest[T any](r *http.Request) (*admissionv1.AdmissionReview, *T, error) {
 	// Verify the content type is accurate
 	contentType := r.Header.Get("Content-Type")
 	if contentType != "application/json" {
@@ -526,50 +578,15 @@ func ParseModelServingFromRequest(r *http.Request) (*admissionv1.AdmissionReview
 		return nil, nil, fmt.Errorf("failed to decode body: %v", err)
 	}
 
-	var ms workloadv1alpha1.ModelServing
+	if admissionReview.Request == nil {
+		return nil, nil, fmt.Errorf("admission review request is nil")
+	}
+	var ms T
 	if err := json.Unmarshal(admissionReview.Request.Object.Raw, &ms); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode modelServing: %v", err)
+		return nil, nil, fmt.Errorf("failed to decode object: %v", err)
 	}
 
 	return &admissionReview, &ms, nil
-}
-
-// ParseConfigMapFromRequest parses the HTTP request and extracts the AdmissionReview and ConfigMap.
-func ParseConfigMapFromRequest(r *http.Request) (*admissionv1.AdmissionReview, *corev1.ConfigMap, error) {
-	// Verify the content type is accurate
-	contentType := r.Header.Get("Content-Type")
-	if contentType != "application/json" {
-		return nil, nil, fmt.Errorf("invalid Content-Type, expected application/json, got %s", contentType)
-	}
-
-	var body []byte
-	if r.Body != nil {
-		defer r.Body.Close()
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to read request body: %v", err)
-		}
-		body = data
-	}
-
-	// Parse the AdmissionReview request
-	var admissionReview admissionv1.AdmissionReview
-	if err := json.Unmarshal(body, &admissionReview); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode body: %v", err)
-	}
-
-	var cm corev1.ConfigMap
-	// For DELETE operations, the Object might be empty, so we look at OldObject
-	rawObj := admissionReview.Request.Object.Raw
-	if len(rawObj) == 0 {
-		rawObj = admissionReview.Request.OldObject.Raw
-	}
-
-	if err := json.Unmarshal(rawObj, &cm); err != nil {
-		return nil, nil, fmt.Errorf("failed to decode ConfigMap: %v", err)
-	}
-
-	return &admissionReview, &cm, nil
 }
 
 // SendAdmissionResponse sends the AdmissionReview response back to the client
@@ -643,8 +660,7 @@ func GetMaxUnavailable(ms *workloadv1alpha1.ModelServing) (int, error) {
 			maxUnavailable = *ms.Spec.RolloutStrategy.RollingUpdateConfiguration.MaxUnavailable
 		}
 	}
-	// Resolve against the desired replica count, rounding down. A percentage
-	// may resolve to zero; maxSurge can provide capacity for the rollout.
+	// Calculate maxUnavailable as absolute numbers
 	return intstr.GetScaledValueFromIntOrPercent(&maxUnavailable, replicas, false)
 }
 

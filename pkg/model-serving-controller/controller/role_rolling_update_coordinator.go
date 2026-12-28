@@ -19,17 +19,16 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/bits"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
@@ -156,12 +155,12 @@ func (c *ModelServingController) selectRoleRolloutCandidates(
 	policy *roleRolloutGroupPolicy,
 ) ([]roleToDelete, error) {
 	if roleCoordination(ms) == nil {
-		return selectOutdatedRolesToDelete(role.Name, outdated, budget, false), nil
+		return selectBudgetedRolesToDelete(role.Name, outdated, budget, false), nil
 	}
 	var pods []*corev1.Pod
 	if c.podsInformer != nil {
 		var err error
-		pods, err = c.surgePods(ms, surgeRole, group.Name, role.Name)
+		pods, err = c.surgePodsInRound(ctx, ms, surgeRole, group.Name, role.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +204,7 @@ func (c *ModelServingController) selectRoleRolloutCandidates(
 		}
 	}
 	stable, budget.total = policy.constrainRoleDeletion(role.Name, stable, budget.total)
-	selected = append(selected, selectOutdatedRolesToDelete(role.Name, stable, budget, true)...)
+	selected = append(selected, selectBudgetedRolesToDelete(role.Name, stable, budget, true)...)
 	return selected, nil
 }
 
@@ -224,7 +223,7 @@ const (
 	coordinatedRoleMaxSkewLimitReached         = "MaxSkewLimitReached"
 	coordinatedRoleOldVersionDependencyPresent = "OldVersionDependencyPresent"
 	coordinatedRoleIncompatiblePartitions      = "IncompatiblePartitions"
-	coordinatedRoleReplicaBaselineAnnotation   = "modelserving.volcano.sh/coordinated-role-replica-baseline"
+	coordinatedRoleReplicaBaselineAnnotation   = utils.CoordinatedRoleReplicaBaselineAnnotation
 )
 
 func (p *roleRolloutPolicy) group(name string) *roleRolloutGroupPolicy {
@@ -321,17 +320,26 @@ func (c *ModelServingController) persistCoordinatedRoleRevision(
 	if roleCoordination(ms) == nil {
 		return nil
 	}
-	controllerRevision, err := utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revision)
+	controllerRevision, err := c.controllerRevisionInRound(ctx, ms, revision)
 	if err != nil {
 		return err
 	}
 	if controllerRevision == nil {
-		controllerRevision, err = utils.CreateControllerRevision(ctx, c.kubeClientSet, ms, revision, ms.Spec.Template.Roles)
+		if err := c.ensureTargetRevision(ctx, ms, revision); err != nil {
+			return err
+		}
+		controllerRevision, err = utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revision)
 		if err != nil {
 			return err
 		}
+		if controllerRevision == nil {
+			return fmt.Errorf("ControllerRevision %s disappeared before recording replica baseline", revision)
+		}
 	}
 
+	if err := validateControllerRevisionOwner(ms, controllerRevision); err != nil {
+		return err
+	}
 	replicasByRole := make(map[string]int32, len(ms.Spec.Template.Roles))
 	for _, role := range ms.Spec.Template.Roles {
 		replicasByRole[role.Name] = int32(roleReplicas(role))
@@ -348,7 +356,13 @@ func (c *ModelServingController) persistCoordinatedRoleRevision(
 		copy.Annotations = make(map[string]string)
 	}
 	copy.Annotations[coordinatedRoleReplicaBaselineAnnotation] = string(baseline)
-	_, err = c.kubeClientSet.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, copy, metav1.UpdateOptions{})
+	updated, err := c.kubeClientSet.AppsV1().ControllerRevisions(ms.Namespace).Update(ctx, copy, metav1.UpdateOptions{})
+	if err == nil {
+		if round := coordinatedRoundOf(ctx, ms); round != nil {
+			round.snapshots[revision] = controllerRevisionObservation{revision: updated}
+			delete(round.revisions, revision)
+		}
+	}
 	return err
 }
 
@@ -387,28 +401,67 @@ func isCoordinatedRole(ms *workloadv1alpha1.ModelServing, roleName string) bool 
 
 func roleTemplateChanged(oldRoles map[string]workloadv1alpha1.Role, role workloadv1alpha1.Role) bool {
 	oldRole, existed := oldRoles[role.Name]
-	return existed && !utils.EqualRoleTemplateForRevision(oldRole, role)
+	if !existed {
+		return false
+	}
+	left := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{oldRole}}}}
+	right := left.DeepCopy()
+	right.Spec.Template.Roles[0] = role
+	equal, err := utils.EqualRoleRevisions("", "", left, right, role.Name)
+	return err != nil || !equal
 }
 
-func (c *ModelServingController) roleSpecsFromRevision(
+func (c *ModelServingController) roleSpecsFromRevisionInRound(ctx context.Context,
 	ms *workloadv1alpha1.ModelServing,
 	revision string,
 ) (map[string]workloadv1alpha1.Role, error) {
 	if c == nil || c.kubeClientSet == nil || revision == "" {
 		return nil, fmt.Errorf("controller client and revision are required")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	round := coordinatedRoundOf(ctx, ms)
+	if round != nil {
+		if cached, ok := round.revisions[revision]; ok {
+			return cached.roles, cached.err
+		}
+		roles, err := c.readCoordinatedRevision(ctx, ms, revision)
+		round.revisions[revision] = coordinatedRevision{roles: roles, err: err}
+		return roles, err
+	}
+	return c.readCoordinatedRevision(ctx, ms, revision)
+}
+
+func (c *ModelServingController) readCoordinatedRevision(ctx context.Context, ms *workloadv1alpha1.ModelServing, revision string) (map[string]workloadv1alpha1.Role, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	controllerRevision, err := utils.GetControllerRevision(ctx, c.kubeClientSet, ms, revision)
+	controllerRevision, err := c.controllerRevisionInRound(ctx, ms, revision)
 	if err != nil {
 		return nil, err
 	}
-	if controllerRevision == nil || !metav1.IsControlledBy(controllerRevision, ms) {
+	if controllerRevision == nil {
 		return nil, fmt.Errorf("controller revision %s is missing or not controlled by the current ModelServing UID", revision)
 	}
-	oldRoles, err := utils.GetRolesFromControllerRevision(controllerRevision)
+	historical, err := c.revisionHistory(ctx, ms).workload(ctx, revision)
 	if err != nil {
 		return nil, err
+	}
+	oldRoles := historical.Spec.Template.Roles
+	// Replica baselines are coordination observations, never rendering inputs.
+	// Legacy snapshots carried these counts in Data before the annotation existed.
+	if controllerRevision.Annotations[utils.ControllerRevisionDataVersionAnnotation] == "" {
+		legacy, err := utils.GetRolesFromControllerRevision(controllerRevision)
+		if err != nil {
+			return nil, err
+		}
+		for i := range oldRoles {
+			for _, old := range legacy {
+				if old.Name == oldRoles[i].Name {
+					oldRoles[i].Replicas = old.Replicas
+				}
+			}
+		}
+	}
+	if controllerRevision.Annotations[utils.ControllerRevisionDataVersionAnnotation] != "" && controllerRevision.Annotations[coordinatedRoleReplicaBaselineAnnotation] == "" && roleCoordination(ms) != nil {
+		return nil, fmt.Errorf("ControllerRevision %s has no coordinated Role replica baseline", revision)
 	}
 	if baseline := controllerRevision.Annotations[coordinatedRoleReplicaBaselineAnnotation]; baseline != "" {
 		var replicasByRole map[string]int32
@@ -416,9 +469,11 @@ func (c *ModelServingController) roleSpecsFromRevision(
 			return nil, fmt.Errorf("failed to parse Role replica baseline from ControllerRevision %s: %w", revision, err)
 		}
 		for i := range oldRoles {
-			if replicas, exists := replicasByRole[oldRoles[i].Name]; exists {
-				oldRoles[i].Replicas = &replicas
+			replicas, exists := replicasByRole[oldRoles[i].Name]
+			if !exists || replicas < 0 {
+				return nil, fmt.Errorf("ControllerRevision %s has no valid replica baseline for Role %s", revision, oldRoles[i].Name)
 			}
+			oldRoles[i].Replicas = &replicas
 		}
 	}
 	oldRoleByName := make(map[string]workloadv1alpha1.Role, len(oldRoles))
@@ -493,12 +548,12 @@ func (p *roleStablePopulation) boundary(partition, offset int) int {
 // Missing replacements reserve low holes. Temporary surge never participates
 // in stable progress. Observed formal expansion members join the population;
 // uncreated expansion slots do not reserve a template replacement start.
-func (c *ModelServingController) stableRolePopulation(ms *workloadv1alpha1.ModelServing, group string, role workloadv1alpha1.Role, previousDesired int, instances []datastore.Role, terminating map[int]templateComparison) (*roleStablePopulation, error) {
+func (c *ModelServingController) stableRolePopulationInRound(ctx context.Context, ms *workloadv1alpha1.ModelServing, group string, role workloadv1alpha1.Role, previousDesired int, instances []datastore.Role, terminating map[int]templateComparison) (*roleStablePopulation, error) {
 	desired := roleReplicas(role)
 	var pods []*corev1.Pod
 	if c.podsInformer != nil {
 		var err error
-		pods, err = c.surgePods(ms, surgeRole, group, role.Name)
+		pods, err = c.surgePodsInRound(ctx, ms, surgeRole, group, role.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -560,6 +615,7 @@ func (c *ModelServingController) resolveRoleRolloutState(
 	stableTargetReady := 0
 	hasTargetWork := false
 	hasTargetReady := false
+	hasCommittedReplacement := false
 	remainingOldToUpdate := 0
 	hasOldVersion := false
 	versionReady, outsideEligibleStarted, versionOld, formalObserved, protectedObserved := 0, 0, 0, 0, 0
@@ -578,7 +634,15 @@ func (c *ModelServingController) resolveRoleRolloutState(
 			protectedObserved++
 		}
 		_, terminating := terminatingReplicas[ordinal]
+		if inStableRange && (terminating || role.Status == datastore.RoleDeleting) {
+			hasCommittedReplacement = true
+		}
 		comparison := c.compareRoleTemplate(ctx, ms, servingGroup, roleSpec.Name, role)
+		if c.coordinatedInPlaceStarted(ctx, ms, servingGroup.Name, roleSpec.Name, role.Name) {
+			comparison = templateEquivalent
+			// A patch reservation is a start, never Ready capacity.
+			role.Status = datastore.RoleCreating
+		}
 		oldVersion := comparison != templateEquivalent
 		if comparison == templateUnknown || role.Status != datastore.RoleRunning || terminating {
 			tailReady = false
@@ -636,7 +700,7 @@ func (c *ModelServingController) resolveRoleRolloutState(
 	targetState := targetNotStarted
 	if hasTargetReady {
 		targetState = targetReady
-	} else if hasTargetWork || startedCount > 0 {
+	} else if hasTargetWork || hasCommittedReplacement {
 		targetState = targetStarted
 	}
 
@@ -687,7 +751,7 @@ func (c *ModelServingController) terminatingRoleReplicas(
 		if !utils.IsOwnedByModelServingWithUID(pod, ms.UID) {
 			continue
 		}
-		comparison := c.revisionHistory(ctx, ms).compareObservedRole(ctx, ms, servingGroup, roleName, datastore.Role{
+		comparison := c.compareRoleTemplate(ctx, ms, servingGroup, roleName, datastore.Role{
 			Revision: utils.ObjectRevision(pod), RoleTemplateHash: utils.ObjectRoleTemplateHash(pod),
 		})
 		if result[roleName] == nil {
@@ -713,6 +777,9 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 	}
 	policy := &roleRolloutPolicy{enabled: true}
 	servingGroups, err := c.store.GetServingGroupByModelServing(utils.GetNamespaceName(ms))
+	if errors.Is(err, datastore.ErrServingGroupNotFound) && modelServingReplicas(ms) == 0 {
+		return policy, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ServingGroups for ModelServing %s/%s: %w", ms.Namespace, ms.Name, err)
 	}
@@ -742,17 +809,21 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 		}
 		oldRoleByName, cached := oldRolesByRevision[baselineRevision]
 		if !cached {
-			oldRoleByName, err = c.roleSpecsFromRevision(ms, baselineRevision)
+			oldRoleByName, err = c.roleSpecsFromRevisionInRound(ctx, ms, baselineRevision)
 			if err != nil {
-				return nil, fmt.Errorf("failed to resolve Role specs from ControllerRevision %s for ServingGroup %s: %w", servingGroup.Revision, servingGroup.Name, err)
+				return nil, fmt.Errorf("failed to resolve Role specs from ControllerRevision %s for ServingGroup %s: %w", baselineRevision, servingGroup.Name, err)
 			}
 			oldRolesByRevision[baselineRevision] = oldRoleByName
 		}
-		oldRoles := make([]workloadv1alpha1.Role, 0, len(oldRoleByName))
-		for _, role := range oldRoleByName {
-			oldRoles = append(oldRoles, role)
+		historical, err := c.revisionHistory(ctx, ms).workload(ctx, baselineRevision)
+		if err != nil {
+			return nil, err
 		}
-		if utils.EqualRoleTemplatesForRevision(oldRoles, ms.Spec.Template.Roles) {
+		equal, err := utils.EqualModelServingRevisions(baselineRevision, newRevision, historical, ms)
+		if err != nil {
+			return nil, err
+		}
+		if equal {
 			continue
 		}
 		terminatingByRole := c.terminatingRoleReplicas(ctx, ms, servingGroup)
@@ -773,9 +844,17 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 			if oldRole, existed := oldRoleByName[roleSpec.Name]; existed {
 				previousDesired = roleReplicas(oldRole)
 			}
-			stablePopulation, err := c.stableRolePopulation(ms, servingGroup.Name, roleSpec, previousDesired, roleList, terminatingByRole[roleSpec.Name])
+			stablePopulation, err := c.stableRolePopulationInRound(ctx, ms, servingGroup.Name, roleSpec, previousDesired, roleList, terminatingByRole[roleSpec.Name])
 			if err != nil {
 				return nil, err
+			}
+			_, existed := oldRoleByName[roleSpec.Name]
+			roleEqual := true
+			if existed {
+				roleEqual, err = utils.EqualRoleRevisions("", "", historical, ms, roleSpec.Name)
+				if err != nil {
+					return nil, err
+				}
 			}
 			states = append(states, c.resolveRoleRolloutState(ctx,
 				ms,
@@ -784,7 +863,7 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 				previousDesired,
 				roleList,
 				partition,
-				roleTemplateChanged(oldRoleByName, roleSpec),
+				existed && !roleEqual,
 				terminatingByRole[roleSpec.Name],
 				stablePopulation,
 			))
@@ -808,17 +887,6 @@ func (c *ModelServingController) resolveRoleRolloutPolicy(
 	return policy, nil
 }
 
-func parseMaxSkewPercent(value *intstr.IntOrString) (int, error) {
-	if value == nil || value.Type != intstr.String || !strings.HasSuffix(value.StrVal, "%") {
-		return 0, fmt.Errorf("maxSkew must be a percentage string")
-	}
-	percent, err := strconv.Atoi(strings.TrimSuffix(value.StrVal, "%"))
-	if err != nil || percent <= 0 || percent > 100 {
-		return 0, fmt.Errorf("maxSkew must be greater than 0%% and no greater than 100%%")
-	}
-	return percent, nil
-}
-
 // calculateRoleRolloutLimits converts dependency and maxSkew constraints into
 // per-Role limits without mutating the user-supplied partition.
 func calculateRoleRolloutLimits(
@@ -828,7 +896,7 @@ func calculateRoleRolloutLimits(
 	if coordination == nil {
 		return roleRolloutGroupPolicy{}, nil
 	}
-	maxSkewPercent, err := parseMaxSkewPercent(coordination.MaxSkew)
+	maxSkewPercent, err := utils.ParseMaxSkewPercent(coordination.MaxSkew)
 	if err != nil {
 		return roleRolloutGroupPolicy{}, err
 	}
@@ -857,6 +925,8 @@ func calculateRoleRolloutLimits(
 	policy := roleRolloutGroupPolicy{
 		roles: make(map[string]roleRolloutLimits, len(states)),
 	}
+	var blockerPriority int
+	var blockerRole string
 	for i := range states {
 		state := &states[i]
 		policy.inProgress = policy.inProgress || state.inProgress
@@ -934,13 +1004,19 @@ func calculateRoleRolloutLimits(
 			limits.effectivePartition = state.stablePopulation.boundary(state.userPartition, offset)
 		}
 		policy.roles[state.roleName] = limits
-		if policy.blocker == nil {
-			for _, blocker := range []*coordinatedRoleBlocker{dependencyBlocker, retentionBlocker, skewBlocker} {
-				if blocker != nil {
-					policy.blocker = blocker
-					break
-				}
+		// Apply the same blocker priority across the group as within a Role.
+		// Break ties by Role name so status does not depend on declaration order.
+		for priority, blocker := range []*coordinatedRoleBlocker{dependencyBlocker, retentionBlocker, skewBlocker} {
+			if blocker == nil {
+				continue
 			}
+			if policy.blocker == nil || priority < blockerPriority ||
+				(priority == blockerPriority && state.roleName < blockerRole) {
+				policy.blocker = blocker
+				blockerPriority = priority
+				blockerRole = state.roleName
+			}
+			break
 		}
 	}
 	return policy, nil
@@ -1045,4 +1121,15 @@ func unreadyDependencyClosure(
 	}
 	visit(roleName)
 	return result
+}
+
+func (c *ModelServingController) stableRolePopulation(ms *workloadv1alpha1.ModelServing, group string, role workloadv1alpha1.Role, previousDesired int, instances []datastore.Role, terminating map[int]templateComparison) (*roleStablePopulation, error) {
+	return c.stableRolePopulationInRound(context.Background(), ms, group, role, previousDesired, instances, terminating)
+}
+
+func (c *ModelServingController) roleSpecsFromRevision(
+	ms *workloadv1alpha1.ModelServing,
+	revision string,
+) (map[string]workloadv1alpha1.Role, error) {
+	return c.roleSpecsFromRevisionInRound(context.Background(), ms, revision)
 }

@@ -48,7 +48,7 @@ func (m *expansionPodGroupManager) GetPodGroupInformer() cache.SharedIndexInform
 	return m.informer
 }
 
-func coordinatedExpansionFixture(t *testing.T, names []string, dependencies []api.RoleRolloutDependency, before, after int32) (*ModelServingController, *api.ModelServing, *schedulingv1beta1.PodGroup) {
+func coordinatedExpansionFixture(t *testing.T, names []string, dependencies []api.RoleRolloutDependency, before, after int32, customize ...func(*api.ModelServing)) (*ModelServingController, *api.ModelServing, *schedulingv1beta1.PodGroup) {
 	t.Helper()
 	old := createStandardModelServing("expansion", 1, before)
 	old.UID = "expansion-owner"
@@ -64,6 +64,9 @@ func coordinatedExpansionFixture(t *testing.T, names []string, dependencies []ap
 	old.Spec.RolloutStrategy = &api.RolloutStrategy{Type: api.RoleRollingUpdate, RoleCoordination: &api.RoleCoordination{
 		MaxSkew: ptr.To(intstr.FromString("50%")), Dependencies: dependencies,
 	}}
+	for _, apply := range customize {
+		apply(old)
+	}
 	ms := old.DeepCopy()
 	for i := range ms.Spec.Template.Roles {
 		ms.Spec.Template.Roles[i].Replicas = ptr.To(after)
@@ -234,7 +237,15 @@ func TestCoordinatedExpansionGangPerGroupAndNewTarget(t *testing.T) {
 
 func TestCoordinatedExpansionGangManagerProjection(t *testing.T) {
 	for _, coordinated := range []bool{true, false} {
-		c, ms, pg := coordinatedExpansionFixture(t, []string{"prefill", "decode"}, []api.RoleRolloutDependency{{Role: "prefill", DependsOn: []string{"decode"}}}, 4, 6)
+		c, ms, pg := coordinatedExpansionFixture(t, []string{"prefill", "decode"}, []api.RoleRolloutDependency{{Role: "prefill", DependsOn: []string{"decode"}}}, 4, 6, func(old *api.ModelServing) {
+			for i := range old.Spec.Template.Roles {
+				r := &old.Spec.Template.Roles[i]
+				r.WorkerReplicas = 1
+				r.EntryTemplate.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")}
+				r.WorkerTemplate = r.EntryTemplate.DeepCopy()
+				r.WorkerTemplate.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("50m")
+			}
+		})
 		if !coordinated {
 			ms.Spec.RolloutStrategy.RoleCoordination = nil
 		}
@@ -258,7 +269,7 @@ func TestCoordinatedExpansionGangManagerProjection(t *testing.T) {
 			r.WorkerTemplate = r.EntryTemplate.DeepCopy()
 			r.WorkerTemplate.Spec.Containers[0].Resources.Requests[corev1.ResourceCPU] = resource.MustParse("50m")
 		}
-		require.NoError(t, c.createOrUpdatePodGroupByServingGroupWithRoles(context.Background(), ms, pg.Name, projected.Spec.Template.Roles))
+		require.NoError(t, c.createOrUpdatePodGroupByServingGroup(context.Background(), projected, pg.Name))
 		actual, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(context.Background(), pg.Name, metav1.GetOptions{})
 		require.NoError(t, err)
 		minimum := int32(12)
@@ -274,4 +285,64 @@ func TestCoordinatedExpansionGangManagerProjection(t *testing.T) {
 		require.Equal(t, map[string]int32{"prefill": minimum - 6, "decode": 6}, minima)
 		require.Nil(t, ms.Spec.Template.GangPolicy)
 	}
+}
+
+func TestCoordinatedPodGroupUsesAppliedWorkerLayoutUntilReplacement(t *testing.T) {
+	c, ms, pg := coordinatedExpansionFixture(t, []string{"prefill", "decode"}, []api.RoleRolloutDependency{{Role: "prefill", DependsOn: []string{"decode"}}}, 1, 2)
+	for i := range ms.Spec.Template.Roles {
+		ms.Spec.Template.Roles[i].WorkerReplicas = 1
+		ms.Spec.Template.Roles[i].WorkerTemplate = ms.Spec.Template.Roles[i].EntryTemplate.DeepCopy()
+	}
+	before := ms.DeepCopy()
+	projected, err := c.coordinatedPodGroupLayout(ms, pg.Name)
+	require.NoError(t, err)
+	for _, role := range projected.Spec.Template.Roles {
+		require.Zero(t, role.WorkerReplicas)
+		require.Equal(t, int32(2), *role.Replicas)
+	}
+	_, err = utils.CreateControllerRevision(context.Background(), c.kubeClientSet, ms, utils.ModelServingRevision(ms), ms.Spec.Template.Roles)
+	require.NoError(t, err)
+	addExpansionInstance(t, c, ms, pg.Name, "decode", 1, true)
+	projected, err = c.coordinatedPodGroupLayout(ms, pg.Name)
+	require.NoError(t, err)
+	require.Zero(t, projected.Spec.Template.Roles[1].WorkerReplicas)
+	c.store.DeleteRole(utils.GetNamespaceName(ms), pg.Name, "decode", "decode-0")
+	projected, err = c.coordinatedPodGroupLayout(ms, pg.Name)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), projected.Spec.Template.Roles[1].WorkerReplicas)
+	require.Zero(t, projected.Spec.Template.Roles[0].WorkerReplicas)
+	require.Equal(t, before, ms)
+	projected, err = c.coordinatedPodGroupLayout(ms, "uncreated-group-0")
+	require.NoError(t, err)
+	require.Equal(t, ms, projected)
+}
+
+func TestCoordinatedPodGroupRefreshUsesDesiredPolicyWithHistoricalLayout(t *testing.T) {
+	c, ms, pg := coordinatedExpansionFixture(t, []string{"prefill", "decode"}, []api.RoleRolloutDependency{{Role: "prefill", DependsOn: []string{"decode"}}}, 1, 2)
+	for i := range ms.Spec.Template.Roles {
+		role := &ms.Spec.Template.Roles[i]
+		role.WorkerReplicas = 1
+		role.WorkerTemplate = role.EntryTemplate.DeepCopy()
+	}
+	revision := utils.ModelServingRevision(ms)
+	ms.Status.UpdateRevision = revision
+	require.NoError(t, c.persistCoordinatedRoleRevision(context.Background(), ms, revision))
+	original := ms.DeepCopy()
+	crd := &apiextv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "podgroups.scheduling.volcano.sh"}, Spec: apiextv1.CustomResourceDefinitionSpec{Versions: []apiextv1.CustomResourceDefinitionVersion{{Schema: &apiextv1.CustomResourceValidation{OpenAPIV3Schema: &apiextv1.JSONSchemaProps{Properties: map[string]apiextv1.JSONSchemaProps{"spec": {Properties: map[string]apiextv1.JSONSchemaProps{"subGroupPolicy": {}}}}}}}}}}
+	client := volcanofake.NewSimpleClientset(pg.DeepCopy())
+	manager := podgroupmanager.NewManager(c.kubeClientSet, client, apiextfake.NewSimpleClientset(crd), nil)
+	require.NoError(t, manager.GetPodGroupInformer().GetIndexer().Add(pg))
+	c.podGroupManager = manager
+	ctx := c.withRevisionHistory(context.Background(), ms)
+	require.NoError(t, c.syncServingGroupReplicas(ctx, ms, revision))
+	actual, err := client.SchedulingV1beta1().PodGroups(ms.Namespace).Get(context.Background(), pg.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	minima := map[string]int32{}
+	for _, sub := range actual.Spec.SubGroupPolicy {
+		minima[sub.Name] = *sub.MinSubGroups
+		require.EqualValues(t, 1, *sub.SubGroupSize, "historical workerless instances supply the transitional layout")
+	}
+	require.Equal(t, map[string]int32{"prefill": 1, "decode": 2}, minima, "the true target still waits for its decode dependency; projecting old templates must not turn it into a no-op rollout")
+	require.EqualValues(t, 3, actual.Spec.MinMember)
+	require.Equal(t, original, ms, "scheduling projection must not modify target replicas, worker layout or policy")
 }

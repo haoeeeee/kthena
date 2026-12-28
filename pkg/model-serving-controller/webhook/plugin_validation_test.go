@@ -29,6 +29,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
@@ -98,12 +99,25 @@ func TestModelServingValidatorPluginsImmutable(t *testing.T) {
 			old.Spec.Plugins[0].Config.Raw = []byte(`{"value":9007199254740992}`)
 			next.Spec.Plugins[0].Config.Raw = []byte(`{"value":9007199254740993}`)
 		}},
+		{name: "numeric spelling is not equivalent", mutate: func(old, next *workloadv1alpha1.ModelServing) {
+			old.Spec.Plugins[0].Config.Raw = []byte(`{"value":1}`)
+			next.Spec.Plugins[0].Config.Raw = []byte(`{"value":1.0}`)
+		}},
 		{name: "delete at zero replicas", mutate: func(old, next *workloadv1alpha1.ModelServing) {
 			old.Spec.Replicas, next.Spec.Replicas = ptr.To[int32](0), ptr.To[int32](0)
 			next.Spec.Plugins = nil
 		}},
 		{name: "delete together with scale", mutate: func(_, next *workloadv1alpha1.ModelServing) {
 			next.Spec.Replicas, next.Spec.Plugins = ptr.To[int32](2), nil
+		}},
+		{name: "delete together with image", mutate: func(_, next *workloadv1alpha1.ModelServing) {
+			next.Spec.Template.Roles[0].EntryTemplate.Spec.Containers[0].Image = "busybox:1.37"
+			next.Spec.Plugins = nil
+		}},
+		{name: "parent controller cannot add plugin", mutate: func(old, next *workloadv1alpha1.ModelServing) {
+			owner := metav1.OwnerReference{APIVersion: "leaderworkerset.x-k8s.io/v1", Kind: "LeaderWorkerSet", Name: "parent", UID: "parent-uid", Controller: ptr.To(true)}
+			old.OwnerReferences, next.OwnerReferences = []metav1.OwnerReference{owner}, []metav1.OwnerReference{owner}
+			old.Spec.Plugins = nil
 		}},
 		{name: "metadata and scale", allowed: true, mutate: func(_, next *workloadv1alpha1.ModelServing) {
 			next.Labels = map[string]string{"owner": "test"}
@@ -167,6 +181,33 @@ func TestModelServingValidatorPluginsCreate(t *testing.T) {
 	}
 }
 
+func TestModelServingUpdateEnforcesPluginAndCoordinationImmutability(t *testing.T) {
+	old := pluginImmutableFixture()
+	second := *old.Spec.Template.Roles[0].DeepCopy()
+	second.Name = "decode"
+	old.Spec.Template.Roles = append(old.Spec.Template.Roles, second)
+	old.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate, RoleCoordination: &workloadv1alpha1.RoleCoordination{MaxSkew: ptr.To(intstr.FromString("50%"))}}
+	for _, change := range []string{"none", "plugins", "coordination", "both"} {
+		t.Run(change, func(t *testing.T) {
+			next := old.DeepCopy()
+			if change == "plugins" || change == "both" {
+				next.Spec.Plugins = nil
+			}
+			if change == "coordination" || change == "both" {
+				next.Spec.RolloutStrategy.RoleCoordination.MaxSkew = ptr.To(intstr.FromString("100%"))
+			}
+			response := admitPlugins(t, admissionv1.Update, old, next)
+			require.Equal(t, change == "none", response.Allowed, "%+v", response.Result)
+			if change == "plugins" || change == "both" {
+				require.Contains(t, response.Result.Message, "spec.plugins: Forbidden")
+			}
+			if change == "coordination" || change == "both" {
+				require.Contains(t, response.Result.Message, "roleCoordination")
+			}
+		})
+	}
+}
+
 func TestValidatePluginsImmutableDoesNotMutateInput(t *testing.T) {
 	old := pluginImmutableFixture()
 	old.Spec.Plugins[0].Scope = &workloadv1alpha1.PluginScope{Roles: []string{"b", "a", "b"}}
@@ -177,7 +218,55 @@ func TestValidatePluginsImmutableDoesNotMutateInput(t *testing.T) {
 	require.Equal(t, nextBefore, next)
 }
 
+func TestModelServingValidatorPluginsRejectMalformedOldObject(t *testing.T) {
+	for _, oldRaw := range []string{"", "null", "{}", "[]", `"not an object"`, `{"metadata":{"name":"old"},"spec":{"plugins":true}}`} {
+		t.Run(oldRaw, func(t *testing.T) {
+			// Keep the surrounding AdmissionReview valid to exercise UPDATE denial,
+			// rather than the generic invalid-request HTTP response.
+			response := admitPluginsRaw(t, admissionv1.Update, []byte(oldRaw), pluginImmutableFixture())
+			require.False(t, response.Allowed)
+			require.NotNil(t, response.Result)
+			require.Contains(t, response.Result.Message, "old ModelServing")
+		})
+	}
+	t.Run("invalid JSON", func(t *testing.T) {
+		review := &admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			OldObject: runtime.RawExtension{Raw: []byte(`{"spec":`)},
+		}}
+		old, err := parseOldModelServingForUpdate(review)
+		require.ErrorContains(t, err, "failed to decode old ModelServing")
+		require.Nil(t, old)
+	})
+}
+
+func TestValidatePluginsImmutableRejectsUncomparableConfig(t *testing.T) {
+	for _, malformedOld := range []bool{false, true} {
+		old := pluginImmutableFixture()
+		next := old.DeepCopy()
+		if malformedOld {
+			old.Spec.Plugins[0].Config.Raw = []byte(`{"value":`)
+		} else {
+			next.Spec.Plugins[0].Config.Raw = []byte(`{"value":`)
+		}
+		errs := validatePluginsImmutable(old, next)
+		require.Len(t, errs, 1)
+		require.Contains(t, errs[0].Error(), "cannot compare")
+	}
+}
+
 func admitPlugins(t *testing.T, operation admissionv1.Operation, old, next *workloadv1alpha1.ModelServing) *admissionv1.AdmissionResponse {
+	t.Helper()
+	var oldRaw []byte
+	if old != nil {
+		var err error
+		oldRaw, err = json.Marshal(old)
+		require.NoError(t, err)
+	}
+	return admitPluginsRaw(t, operation, oldRaw, next)
+}
+
+func admitPluginsRaw(t *testing.T, operation admissionv1.Operation, oldRaw []byte, next *workloadv1alpha1.ModelServing) *admissionv1.AdmissionResponse {
 	t.Helper()
 	newRaw, err := json.Marshal(next)
 	require.NoError(t, err)
@@ -185,9 +274,7 @@ func admitPlugins(t *testing.T, operation admissionv1.Operation, old, next *work
 		TypeMeta: metav1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
 		Request:  &admissionv1.AdmissionRequest{UID: "plugins-immutable", Operation: operation, Object: runtime.RawExtension{Raw: newRaw}},
 	}
-	if old != nil {
-		oldRaw, err := json.Marshal(old)
-		require.NoError(t, err)
+	if len(oldRaw) > 0 {
 		review.Request.OldObject = runtime.RawExtension{Raw: oldRaw}
 	}
 	body, err := json.Marshal(review)
@@ -195,7 +282,7 @@ func admitPlugins(t *testing.T, operation admissionv1.Operation, old, next *work
 	request := httptest.NewRequest(http.MethodPost, "/validate-workload-ai-v1alpha1-modelserving", bytes.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	recorder := httptest.NewRecorder()
-	NewModelServingValidator(nil).Handle(recorder, request)
+	NewModelServingValidator().Handle(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	var result admissionv1.AdmissionReview
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &result))

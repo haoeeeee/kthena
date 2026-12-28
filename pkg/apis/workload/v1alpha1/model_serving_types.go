@@ -52,6 +52,11 @@ type ModelServingSpec struct {
 	// +optional
 	Plugins []PluginSpec `json:"plugins,omitempty"`
 
+	// BootstrapAccelerateStrategy creates ServingGroups in source-aware batches
+	// for peer-to-peer model weight loading. If unset, creation is unchanged.
+	// +optional
+	BootstrapAccelerateStrategy *BootstrapAccelerateStrategy `json:"bootstrapAccelerateStrategy,omitempty"`
+
 	// Template defines the template for ServingGroup
 	Template ServingGroup `json:"template"`
 
@@ -59,9 +64,7 @@ type ModelServingSpec struct {
 	// +optional
 	RolloutStrategy *RolloutStrategy `json:"rolloutStrategy,omitempty"`
 
-	// RecoveryPolicy defines the scope of recovery after a Pod is deleted or fails
-	// to recover within restartGracePeriodSeconds. None leaves restarted non-failed
-	// Pods to kubelet and replaces only missing Pods.
+	// RecoveryPolicy defines the recovery policy for the failed Pod to be rebuilt
 	// +kubebuilder:default=RoleRecreate
 	// +kubebuilder:validation:Enum={ServingGroupRecreate,RoleRecreate,None}
 	// +optional
@@ -69,7 +72,7 @@ type ModelServingSpec struct {
 
 	// RevisionHistoryLimit is the maximum number of non-live revisions to retain.
 	// Revisions still referenced by the ModelServing or its workloads do not count
-	// toward this limit. Must be non-negative.
+	// toward this limit.
 	// +optional
 	// +kubebuilder:default=10
 	// +kubebuilder:validation:Minimum=0
@@ -77,6 +80,63 @@ type ModelServingSpec struct {
 }
 
 type RecoveryPolicy string
+
+// BootstrapAccelerateStrategyProvider identifies the weight transfer provider.
+// +kubebuilder:validation:Enum={ModelExpress}
+type BootstrapAccelerateStrategyProvider string
+
+const (
+	BootstrapAccelerateStrategyProviderModelExpress BootstrapAccelerateStrategyProvider = "ModelExpress"
+)
+
+// BootstrapAccelerateStrategy configures source-aware creation of ServingGroups.
+type BootstrapAccelerateStrategy struct {
+	// Provider is the weight transfer system used by the inference engines.
+	// +kubebuilder:default=ModelExpress
+	// +optional
+	Provider BootstrapAccelerateStrategyProvider `json:"provider,omitempty"`
+
+	// InitialSeedReplicas is the number of seed ServingGroups that may be created
+	// while any in-scope role pool of the group has no ready source. It is a
+	// positive integer or a percentage from 1% to 100% of spec.replicas, rounded
+	// up (10% of 3 is 1). A desired count of zero creates nothing.
+	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:default=1
+	// +optional
+	InitialSeedReplicas *intstr.IntOrString `json:"initialSeedReplicas,omitempty"`
+
+	// Roles optionally restricts weight-transfer source tracking and provider
+	// environment injection to the named roles in spec.template.roles (for example,
+	// excluding a non-engine router or tokenizer role). When empty, all roles in
+	// spec.template.roles are in scope. Seed admission is always whole-ServingGroup.
+	// +kubebuilder:validation:items:MinLength=1
+	// +listType=set
+	// +optional
+	Roles []string `json:"roles,omitempty"`
+
+	// ModelExpress configures environment injection for inference engines.
+	// If unset, users configure the engine environment themselves.
+	// +optional
+	ModelExpress *ModelExpressConfig `json:"modelExpress,omitempty"`
+}
+
+// ModelExpressConfig configures the ModelExpress inference-engine containers.
+type ModelExpressConfig struct {
+	// EngineContainers names regular inference-engine containers in entry and
+	// worker Pods of in-scope roles. Sidecars and init containers are not selected.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:items:MinLength=1
+	// +listType=set
+	EngineContainers []string `json:"engineContainers"`
+
+	// ReadyURL is the engine endpoint that ModelExpress polls before a source
+	// publishes its metadata; it may differ from the Pod readiness probe.
+	// It is injected as MX_ARTIFACT_READY_URL only if that variable is not already
+	// set in the selected container. If empty, ModelExpress uses the engine default.
+	// +kubebuilder:validation:XValidation:rule="isURL(self) && url(self).getScheme() in ['http', 'https']",message="readyURL must be an absolute http or https URL"
+	// +optional
+	ReadyURL string `json:"readyURL,omitempty"`
+}
 
 // PluginType represents the implementation category of a plugin.
 type PluginType string
@@ -126,19 +186,19 @@ type PluginSpec struct {
 }
 
 const (
-	// ServingGroupRecreate recreates all Pods in the affected ServingGroup after
-	// a Pod is deleted, or remains unhealthy after a container/init-container
-	// restart or Pod failure for restartGracePeriodSeconds. A grace period of -1
-	// triggers recovery only after Pod deletion.
+	// ServingGroupRecreate will recreate all the pods in the ServingGroup if
+	// 1. Any individual pod in the group is recreated; 2. Any containers/init-containers
+	// in a pod is restarted. This is to ensure all pods/containers in the group will be
+	// started in the same time.
 	ServingGroupRecreate RecoveryPolicy = "ServingGroupRecreate"
 
-	// RoleRecreate applies the same triggers as ServingGroupRecreate, but recreates
-	// only the affected Role instance, including its entry and worker Pods.
+	// RoleRecreate will recreate all pods in one Role if
+	// 1. Any individual pod in the group is recreated; 2. Any containers/init-containers
+	// in a pod is restarted.
 	RoleRecreate RecoveryPolicy = "RoleRecreate"
 
-	// NoneRestartPolicy leaves restarted non-failed Pods to kubelet's restartPolicy.
-	// Failed Pods are deleted after restartGracePeriodSeconds unless it is -1.
-	// Missing Pods are still replaced without restarting other Pods.
+	// NoneRestartPolicy never deletes a failed or restarted Pod; the kubelet handles it
+	// according to the Pod's restartPolicy. A Pod deleted by others is recreated on its own.
 	NoneRestartPolicy RecoveryPolicy = "None"
 )
 
@@ -152,7 +212,7 @@ type RolloutStrategy struct {
 	// ServingGroupRollingUpdate uses rolloutStrategy.rollingUpdateConfiguration;
 	// rolling update settings on individual Roles do not take effect.
 	// RoleRollingUpdate uses the rolling update configuration on each Role;
-	// rolloutStrategy.rollingUpdateConfiguration does not take effect.
+	// rolloutStrategy.rollingUpdateConfiguration is allowed but ignored.
 	// Kthena performs RoleRollingUpdate across all ServingGroups at the same time.
 	// Therefore, we recommend using it only in scenarios with a single ServingGroup.
 	//
@@ -160,9 +220,27 @@ type RolloutStrategy struct {
 	// +kubebuilder:validation:Enum={ServingGroupRollingUpdate,RoleRollingUpdate}
 	Type RolloutStrategyType `json:"type"`
 
+	// UpdateMethod selects how outdated ServingGroups or Roles are moved to the desired revision.
+	// Supported values are Recreate (default) and InPlace.
+	//
+	// InPlace patches container images on existing Pods when only regular-container images change.
+	// Otherwise the ServingGroup, or the Role instance under RoleRollingUpdate, is recreated, and an InPlaceUpdateFallback event reports why.
+	//
+	// +kubebuilder:default=Recreate
+	// +kubebuilder:validation:Enum={Recreate,InPlace}
+	// +optional
+	UpdateMethod UpdateMethod `json:"updateMethod,omitempty"`
+
+	// ProgressDeadlineSeconds is the maximum time for a ServingGroup or Role instance updated in place to become ready on the target image.
+	// After it passes, unfinished Pods are handled according to RecoveryPolicy.
+	// It only applies to in-place updates, and defaults to 1800 seconds.
+	// +kubebuilder:validation:Minimum=60
+	// +optional
+	ProgressDeadlineSeconds *int32 `json:"progressDeadlineSeconds,omitempty"`
+
 	// RollingUpdateConfiguration configures ServingGroupRollingUpdate.
-	// It does not take effect when type is RoleRollingUpdate; configure maxUnavailable
-	// maxSurge, and partition on each Role instead.
+	// When type is RoleRollingUpdate, these settings are ignored; configure
+	// maxUnavailable, maxSurge, and partition on each Role instead.
 	// +optional
 	RollingUpdateConfiguration *RollingUpdateConfiguration `json:"rollingUpdateConfiguration,omitempty"`
 
@@ -229,8 +307,9 @@ type EvictionStrategySpec struct {
 }
 
 // RolloutStrategyType defines the strategy to use to update replicas.
-// RoleRollingUpdate cannot use recoveryPolicy ServingGroupRecreate because
-// deleting an outdated Role would recreate its entire ServingGroup.
+// Note that if recoveryPolicy is ServingGroupRecreate and the rollout strategy
+// is RoleRollingUpdate, deleting an outdated Role causes its entire ServingGroup
+// to be recreated.
 type RolloutStrategyType string
 
 const (
@@ -241,6 +320,17 @@ const (
 	RoleRollingUpdate RolloutStrategyType = "RoleRollingUpdate"
 )
 
+// UpdateMethod defines how outdated Pods are moved to the desired revision.
+type UpdateMethod string
+
+const (
+	// RecreateUpdateMethod deletes outdated Pods and creates new ones.
+	RecreateUpdateMethod UpdateMethod = "Recreate"
+
+	// InPlaceUpdateMethod patches container images on existing Pods when possible, and recreates them otherwise.
+	InPlaceUpdateMethod UpdateMethod = "InPlace"
+)
+
 // RollingUpdateConfiguration defines availability and partition settings for
 // the rollout granularity where it is configured.
 type RollingUpdateConfiguration struct {
@@ -249,34 +339,29 @@ type RollingUpdateConfiguration struct {
 	// 5) or a percentage (for example, 10%). A percentage is calculated from
 	// ModelServing replicas for ServingGroupRollingUpdate and from the
 	// corresponding Role's replicas for RoleRollingUpdate, then rounded down.
-	// Percentages must be within 0-100%. At the active rollout granularity,
-	// integers must not exceed replicas, except that the default 1 is valid at
-	// zero replicas. Admission rejects budgets that both resolve to zero, even
-	// at zero replicas or when partition protects all replicas. Omitted MaxSurge
-	// resolves to zero.
-	// Defaults to 1.
+	// It may resolve to 0 only when MaxSurge resolves above 0, including when all
+	// replicas are partition-protected. It cannot exceed replicas. Limits that
+	// depend on replicas are not checked when replicas is 0. Defaults to 1.
 	// +kubebuilder:validation:XIntOrString
 	// +kubebuilder:default=1
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 
 	// MaxSurge is the maximum number of resources that may be created above
 	// the desired replica count during an update. It can be an absolute number
-	// (for example, 1) or a percentage (for example, 25%). Percentages may exceed
-	// 100%, but replicas plus resolved surge must fit in a non-negative int32. A percentage is
+	// (for example, 1) or a percentage (for example, 25%). A percentage is
 	// calculated from ModelServing replicas for ServingGroupRollingUpdate and
 	// from the corresponding Role's replicas for RoleRollingUpdate, then rounded
-	// up. It defaults to 0.
+	// up. Percentages above 100% are allowed, but replicas plus the resolved
+	// MaxSurge cannot exceed 2147483647. It defaults to 0.
 	// +kubebuilder:validation:XIntOrString
 	// +optional
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 
-	// Partition protects the first N existing replicas in ascending ordinal order
-	// from updates. The remaining replicas are eligible for rolling update.
-	// For a contiguous ordinal set, this is equivalent to protecting [0, Partition).
+	// Partition protects replicas whose absolute ordinal is in [0, Partition)
+	// from template updates, including when the existing ordinal set is sparse.
+	// It does not change the selection priority of explicit replica-count decreases.
 	// Value can be an absolute number (ex: 5) or a percentage of total replicas (ex: 10%).
 	// Absolute number is calculated from percentage by rounding up.
-	// An absolute partition may exceed replicas, including at zero replicas.
-	// It preserves the ordinal boundary across scaling and does not prevent scale-down.
 	// The default value is 0.
 	// +kubebuilder:validation:XIntOrString
 	// +optional
@@ -284,7 +369,7 @@ type RollingUpdateConfiguration struct {
 }
 
 // RoleCoordination enables proportional rolling updates across selected Roles
-// in each ServingGroup.
+// in each ServingGroup. Its presence and policy are immutable after creation.
 type RoleCoordination struct {
 	// Roles selects the Roles participating in coordinated rolling update. An
 	// empty list selects every Role in spec.template.roles.
@@ -293,13 +378,16 @@ type RoleCoordination struct {
 	Roles []string `json:"roles,omitempty"`
 
 	// MaxSkew is the maximum percentage-point difference allowed between the
-	// normalized rolling progress of participating Roles. Only percentage values,
+	// target-version Ready ratios of participating Roles, using their entire formal
+	// replica count, including partition-protected capacity. Only percentage values,
 	// for example "10%", are accepted.
 	// +kubebuilder:validation:XIntOrString
 	MaxSkew *intstr.IntOrString `json:"maxSkew"`
 
-	// Dependencies defines rollout startup dependencies. If Role A depends on B,
-	// compatible target-version dependencies must be Ready before A first starts.
+	// Dependencies defines rollout startup dependencies. A graph root waits for
+	// target-version Ready capacity throughout its dependency closure before its
+	// first target start. Internal Roles may start together; old dependency
+	// capacity is retained while old callers remain.
 	// +optional
 	// +listType=map
 	// +listMapKey=role
@@ -358,6 +446,16 @@ type ModelServingStatus struct {
 
 	// AvailableReplicas track the number of ServingGroup that are in ready state (updated or not).
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
+
+	// UnschedulableReplicas is the number of ServingGroups that wait for a node: the scheduler reported
+	// at least one of their Pods as unschedulable. They are never counted in AvailableReplicas.
+	// +optional
+	UnschedulableReplicas int32 `json:"unschedulableReplicas,omitempty"`
+
+	// UnschedulableSince is the time since which the oldest ServingGroup counted in UnschedulableReplicas
+	// has been unschedulable. It is recomputed on every sync and is unset when UnschedulableReplicas is 0.
+	// +optional
+	UnschedulableSince *metav1.Time `json:"unschedulableSince,omitempty"`
 
 	// CurrentRevision, if not empty, indicates the ControllerRevision version preserved by
 	// ServingGroups that have not been updated.

@@ -39,7 +39,6 @@ type Store interface {
 	GetRolesByGroup(modelServingName types.NamespacedName, groupName string) (map[string]map[string]*Role, error)
 	GetRoleStatus(modelServingName types.NamespacedName, groupName, roleName, roleID string) RoleStatus
 	UpdateRoleStatus(modelServingName types.NamespacedName, groupName, roleName, roleID string, status RoleStatus) error
-	MarkRoleInitialized(modelServingName types.NamespacedName, groupName, roleName, roleID string) error
 	DeleteRole(modelServingName types.NamespacedName, groupName, roleName, roleID string)
 	DeleteModelServing(modelServingName types.NamespacedName)
 	DeleteServingGroup(modelServingName types.NamespacedName, groupName string)
@@ -51,6 +50,7 @@ type Store interface {
 	DeleteRunningPodFromServingGroup(modelServingName types.NamespacedName, groupName string, pod string)
 	UpdateServingGroupStatus(modelServingName types.NamespacedName, groupName string, Status ServingGroupStatus) error
 	UpdateServingGroupRevision(modelServingName types.NamespacedName, groupName string, revision string) error
+	UpdateRoleRevision(modelServingName types.NamespacedName, groupName, roleName, roleID, revision, roleTemplateHash string) error
 	// DumpCache returns a JSON dump of the current store cache representation, which is useful for debugging and monitoring purposes. The structure of the JSON will be a map of modelServing names to their ServingGroups, and each ServingGroup will include its roles and running pods.
 	DumpCache() ([]byte, error)
 }
@@ -76,8 +76,6 @@ type Role struct {
 	Revision         string // Revision of the ServingGroup
 	RoleTemplateHash string // Revision of the Role, used for RoleRollingUpdate strategy
 	Status           RoleStatus
-	// Initialized is lifecycle evidence, independent of current availability.
-	Initialized bool
 }
 
 type ServingGroupStatus string
@@ -88,18 +86,15 @@ const (
 	ServingGroupDeleting ServingGroupStatus = "Deleting"
 	ServingGroupScaling  ServingGroupStatus = "Scaling"
 	ServingGroupNotFound ServingGroupStatus = "NotFound"
-	// Observation errors must not authorize an old-unavailable deletion.
-	ServingGroupReadinessUnknown ServingGroupStatus = "ReadinessUnknown"
 )
 
 type RoleStatus string
 
 const (
-	RoleCreating         RoleStatus = "Creating"
-	RoleRunning          RoleStatus = "Running"
-	RoleDeleting         RoleStatus = "Deleting"
-	RoleNotFound         RoleStatus = "NotFound"
-	RoleReadinessUnknown RoleStatus = "ReadinessUnknown"
+	RoleCreating RoleStatus = "Creating"
+	RoleRunning  RoleStatus = "Running"
+	RoleDeleting RoleStatus = "Deleting"
+	RoleNotFound RoleStatus = "NotFound"
 )
 
 var ErrServingGroupNotFound = errors.New("serving group not found")
@@ -222,25 +217,6 @@ func (s *store) UpdateRoleStatus(modelServingName types.NamespacedName, groupNam
 	}
 
 	role.Status = status
-	if status == RoleRunning {
-		role.Initialized = true
-	}
-	return nil
-}
-
-// MarkRoleInitialized records observed creation without granting availability.
-func (s *store) MarkRoleInitialized(modelServingName types.NamespacedName, groupName, roleName, roleID string) error {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	group := s.servingGroup[modelServingName][groupName]
-	if group == nil {
-		return ErrServingGroupNotFound
-	}
-	role := group.roles[roleName][roleID]
-	if role == nil {
-		return fmt.Errorf("Role %s/%s not found in group %s", roleName, roleID, groupName)
-	}
-	role.Initialized = true
 	return nil
 }
 
@@ -512,6 +488,23 @@ func (s *store) UpdateServingGroupStatus(modelServingName types.NamespacedName, 
 	} else {
 		return fmt.Errorf("failed to find ServingGroup %s in modelServing %s", groupName, modelServingName.Namespace+"/"+modelServingName.Name)
 	}
+	return nil
+}
+
+func (s *store) UpdateRoleRevision(modelServingName types.NamespacedName, groupName, roleName, roleID, revision, roleTemplateHash string) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	group, ok := s.servingGroup[modelServingName][groupName]
+	if !ok {
+		return fmt.Errorf("failed to find ServingGroup %s in modelServing %s", groupName, modelServingName.Namespace+"/"+modelServingName.Name)
+	}
+	role, ok := group.roles[roleName][roleID]
+	if !ok {
+		return fmt.Errorf("failed to find Role %s/%s in ServingGroup %s", roleName, roleID, groupName)
+	}
+	role.Revision = revision
+	role.RoleTemplateHash = roleTemplateHash
 	return nil
 }
 

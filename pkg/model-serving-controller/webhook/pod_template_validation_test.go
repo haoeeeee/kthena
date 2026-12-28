@@ -17,7 +17,8 @@ limitations under the License.
 package webhook
 
 import (
-	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -27,9 +28,31 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
+	"github.com/volcano-sh/kthena/pkg/model-booster-controller/convert"
 )
+
+func TestModelBoosterGeneratedPodTemplates(t *testing.T) {
+	for _, fixture := range []string{"ModelBooster-vllm.yaml", "ModelBooster-vllm-disaggregated.yaml"} {
+		t.Run(fixture, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("..", "..", "..", "test", "e2e", "controller-manager", "testdata", fixture))
+			require.NoError(t, err)
+			var model workloadv1alpha1.ModelBooster
+			require.NoError(t, yaml.Unmarshal(data, &model))
+			ms, err := convert.BuildModelServing(&model)
+			require.NoError(t, err)
+			for _, role := range ms.Spec.Template.Roles {
+				if role.WorkerReplicas == 0 {
+					assert.Nil(t, role.WorkerTemplate, "role %s must omit its unused worker template", role.Name)
+				}
+			}
+			allowed, reason := NewModelServingValidator().validateModelServing(ms)
+			assert.True(t, allowed, reason)
+		})
+	}
+}
 
 func TestValidatePodTemplates(t *testing.T) {
 	tests := []struct {
@@ -118,7 +141,7 @@ func TestValidatePodTemplates(t *testing.T) {
 			wantField: "spec.containers[0].resources.requests",
 		},
 		{
-			name: "resources requests are exceeds limits",
+			name: "resources requests exceed limits",
 			mutate: func(template *workloadv1alpha1.PodTemplateSpec) {
 				template.Spec.Containers[0].Resources = corev1.ResourceRequirements{
 					Requests: corev1.ResourceList{"cpu": resource.MustParse("100m")},
@@ -213,7 +236,7 @@ func TestValidatePodTemplates(t *testing.T) {
 				before := ms.DeepCopy()
 				errs := validatePodTemplates(ms)
 				assert.Equal(t, before, ms, "validation must not mutate the submitted object")
-				allowed, reason := NewModelServingValidator(nil).validateModelServing(context.Background(), ms)
+				allowed, reason := NewModelServingValidator().validateModelServing(ms)
 				if tt.wantField == "" {
 					assert.Empty(t, errs)
 					assert.True(t, allowed, reason)
@@ -245,56 +268,6 @@ func TestValidatePodTemplatesAggregatesRoles(t *testing.T) {
 	require.Len(t, errs, 2)
 	assert.Equal(t, "spec.template.roles[0].entryTemplate.spec.hostAliases[0].ip", errs[0].Field)
 	assert.Equal(t, "spec.template.roles[1].workerTemplate.spec.hostAliases[0].ip", errs[1].Field)
-}
-
-func TestPrivilegedPodTemplateAdmission(t *testing.T) {
-	for _, target := range []string{"entryTemplate", "workerTemplate"} {
-		for _, kind := range []string{"containers", "initContainers"} {
-			for _, tc := range []struct {
-				name      string
-				security  *corev1.SecurityContext
-				wantField string
-			}{
-				{name: "omitted"},
-				{name: "false", security: &corev1.SecurityContext{Privileged: ptr.To(false)}},
-				{name: "true", security: &corev1.SecurityContext{Privileged: ptr.To(true)}},
-				{name: "true with escalation", security: &corev1.SecurityContext{Privileged: ptr.To(true), AllowPrivilegeEscalation: ptr.To(true)}},
-				{name: "conflicting escalation", security: &corev1.SecurityContext{Privileged: ptr.To(true), AllowPrivilegeEscalation: ptr.To(false)}, wantField: "securityContext"},
-				{name: "invalid user", security: &corev1.SecurityContext{Privileged: ptr.To(true), RunAsUser: ptr.To[int64](-1)}, wantField: "securityContext.runAsUser"},
-			} {
-				t.Run(target+"/"+kind+"/"+tc.name, func(t *testing.T) {
-					ms := modelServingWithValidPodTemplate()
-					role := &ms.Spec.Template.Roles[0]
-					template := &role.EntryTemplate
-					if target == "workerTemplate" {
-						role.WorkerTemplate = role.EntryTemplate.DeepCopy()
-						template = role.WorkerTemplate
-					}
-					if kind == "containers" {
-						template.Spec.Containers[0].SecurityContext = tc.security.DeepCopy()
-					} else {
-						template.Spec.InitContainers = []corev1.Container{{Name: "init", Image: "busybox:1.36", SecurityContext: tc.security.DeepCopy()}}
-					}
-					before := ms.DeepCopy()
-					errs := validatePodTemplates(ms)
-					require.Equal(t, before, ms, "validation must preserve the submitted privileged value")
-					want := ""
-					if tc.wantField == "" {
-						require.Empty(t, errs)
-					} else {
-						want = "spec.template.roles[0]." + target + ".spec." + kind + "[0]." + tc.wantField
-						require.NotEmpty(t, errs)
-						require.Contains(t, errs.ToAggregate().Error(), want)
-					}
-					admitContract(t, nil, ms, want)
-					// An existing privileged template must also permit scaling.
-					updated := ms.DeepCopy()
-					updated.Spec.Replicas = ptr.To[int32](2)
-					admitContract(t, ms, updated, want)
-				})
-			}
-		}
-	}
 }
 
 func modelServingWithValidPodTemplate() *workloadv1alpha1.ModelServing {

@@ -47,6 +47,9 @@ spec:
             {{- if .Values.controllerManager.autoscalingSyncPeriodSeconds }}
             - --autoscaling-sync-period-seconds={{ .Values.controllerManager.autoscalingSyncPeriodSeconds }}
             {{- end }}
+            {{- if .Values.controllerManager.modelExpressServerAddress }}
+            - --modelexpress-server-address={{ .Values.controllerManager.modelExpressServerAddress }}
+            {{- end }}
           imagePullPolicy: {{ .Values.controllerManager.image.pullPolicy }}
           resources:
             {{- toYaml .Values.controllerManager.resource | nindent 12 }}
@@ -83,3 +86,7 @@ spec:
             secretName: {{ .Values.controllerManager.webhook.tls.certSecretName }}
             optional: true
       serviceAccountName: kthena-controller-manager
+      {{- with .Values.controllerManager.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

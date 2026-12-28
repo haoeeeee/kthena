@@ -17,29 +17,17 @@ limitations under the License.
 package webhook
 
 import (
-	"bytes"
-	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	workloadv1alpha1 "github.com/volcano-sh/kthena/pkg/apis/workload/v1alpha1"
-	"github.com/volcano-sh/kthena/pkg/model-serving-controller/plugins/ranktable"
-
 	admissionv1 "k8s.io/api/admission/v1"
-	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
-	schedulingv1beta1 "volcano.sh/apis/pkg/apis/scheduling/v1beta1"
 )
 
 func TestValidPodNameLength(t *testing.T) {
@@ -119,7 +107,7 @@ func TestValidPodNameLength(t *testing.T) {
 }
 
 func TestValidateModelServingMissingReplicasDoesNotPanic(t *testing.T) {
-	validator := NewModelServingValidator(nil)
+	validator := NewModelServingValidator()
 	ms := &workloadv1alpha1.ModelServing{
 		ObjectMeta: v1.ObjectMeta{
 			Name: "valid-name",
@@ -138,125 +126,11 @@ func TestValidateModelServingMissingReplicasDoesNotPanic(t *testing.T) {
 	var allowed bool
 	var reason string
 	assert.NotPanics(t, func() {
-		allowed, reason = validator.validateModelServing(context.Background(), ms)
+		allowed, reason = validator.validateModelServing(ms)
 	})
 	assert.False(t, allowed)
 	assert.Contains(t, reason, "spec.replicas")
 	assert.Contains(t, reason, "spec.template.roles[0].replicas")
-}
-
-func TestModelServingValidatorNetworkTopologyIsImmutableOnUpdate(t *testing.T) {
-	newModelServing := func() *workloadv1alpha1.ModelServing {
-		return &workloadv1alpha1.ModelServing{
-			TypeMeta: v1.TypeMeta{
-				APIVersion: workloadv1alpha1.SchemeGroupVersion.String(),
-				Kind:       "ModelServing",
-			},
-			ObjectMeta: v1.ObjectMeta{Name: "immutable-topology"},
-			Spec: workloadv1alpha1.ModelServingSpec{
-				Replicas:      ptr.To[int32](1),
-				SchedulerName: "volcano",
-				Template: workloadv1alpha1.ServingGroup{
-					NetworkTopology: &workloadv1alpha1.NetworkTopology{
-						GroupPolicy: &schedulingv1beta1.NetworkTopologySpec{
-							Mode:            schedulingv1beta1.HardNetworkTopologyMode,
-							HighestTierName: "rack",
-						},
-						ServingGroupAntiAffinity: &workloadv1alpha1.ServingGroupAntiAffinity{
-							Required: []workloadv1alpha1.ServingGroupAffinityTerm{{TopologyTierName: "rack"}},
-						},
-					},
-					Roles: []workloadv1alpha1.Role{{
-						Name:     "predictor",
-						Replicas: ptr.To[int32](1),
-						EntryTemplate: workloadv1alpha1.PodTemplateSpec{Spec: corev1.PodSpec{
-							Containers: []corev1.Container{{Name: "predictor", Image: "nginx:latest"}},
-						}},
-					}},
-				},
-			},
-		}
-	}
-
-	tests := []struct {
-		name        string
-		mutate      func(oldModelServing, modelServing *workloadv1alpha1.ModelServing)
-		wantAllowed bool
-	}{
-		{
-			name: "allows ModelServing and Role scaling with unchanged topology",
-			mutate: func(_, modelServing *workloadv1alpha1.ModelServing) {
-				modelServing.Spec.Replicas = ptr.To[int32](2)
-				modelServing.Spec.Template.Roles[0].Replicas = ptr.To[int32](2)
-			},
-			wantAllowed: true,
-		},
-		{
-			name: "rejects adding network topology",
-			mutate: func(oldModelServing, _ *workloadv1alpha1.ModelServing) {
-				oldModelServing.Spec.Template.NetworkTopology = nil
-			},
-		},
-		{
-			name: "rejects removing network topology",
-			mutate: func(_, modelServing *workloadv1alpha1.ModelServing) {
-				modelServing.Spec.Template.NetworkTopology = nil
-			},
-		},
-		{
-			name: "rejects changing aggregation policy",
-			mutate: func(_, modelServing *workloadv1alpha1.ModelServing) {
-				modelServing.Spec.Template.NetworkTopology.GroupPolicy.Mode = schedulingv1beta1.SoftNetworkTopologyMode
-			},
-		},
-		{
-			name: "rejects changing affinity policy",
-			mutate: func(_, modelServing *workloadv1alpha1.ModelServing) {
-				modelServing.Spec.Template.NetworkTopology.ServingGroupAntiAffinity.Required[0].TopologyTierName = "zone"
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			oldModelServing := newModelServing()
-			modelServing := oldModelServing.DeepCopy()
-			tt.mutate(oldModelServing, modelServing)
-
-			oldRaw, err := json.Marshal(oldModelServing)
-			assert.NoError(t, err)
-			newRaw, err := json.Marshal(modelServing)
-			assert.NoError(t, err)
-
-			admissionReview := admissionv1.AdmissionReview{
-				TypeMeta: v1.TypeMeta{APIVersion: "admission.k8s.io/v1", Kind: "AdmissionReview"},
-				Request: &admissionv1.AdmissionRequest{
-					UID:       types.UID("immutable-topology-test"),
-					Operation: admissionv1.Update,
-					Object:    runtime.RawExtension{Raw: newRaw},
-					OldObject: runtime.RawExtension{Raw: oldRaw},
-				},
-			}
-			body, err := json.Marshal(admissionReview)
-			assert.NoError(t, err)
-
-			request := httptest.NewRequest(http.MethodPost, "/validate-workload-ai-v1alpha1-modelserving", bytes.NewReader(body))
-			request.Header.Set("Content-Type", "application/json")
-			response := httptest.NewRecorder()
-			NewModelServingValidator(nil).Handle(response, request)
-
-			assert.Equal(t, http.StatusOK, response.Code)
-			var responseReview admissionv1.AdmissionReview
-			assert.NoError(t, json.Unmarshal(response.Body.Bytes(), &responseReview))
-			if assert.NotNil(t, responseReview.Response) {
-				assert.Equal(t, tt.wantAllowed, responseReview.Response.Allowed)
-				if !tt.wantAllowed && assert.NotNil(t, responseReview.Response.Result) {
-					assert.Contains(t, responseReview.Response.Result.Message, "spec.template.networkTopology")
-					assert.Contains(t, responseReview.Response.Result.Message, "field is immutable")
-				}
-			}
-		})
-	}
 }
 
 func TestValidGeneratedNameLengthUsesReplicaDefaultsForMissingValues(t *testing.T) {
@@ -340,209 +214,6 @@ func TestValidGeneratedNameLengthUsesReplicaDefaultsForMissingValues(t *testing.
 	}
 }
 
-func TestValidateTopologyAffinity(t *testing.T) {
-	newModelServing := func() *workloadv1alpha1.ModelServing {
-		return &workloadv1alpha1.ModelServing{
-			Spec: workloadv1alpha1.ModelServingSpec{
-				SchedulerName: "volcano",
-				Template: workloadv1alpha1.ServingGroup{
-					Roles: []workloadv1alpha1.Role{
-						{Name: "prefill", Replicas: ptr.To[int32](2)},
-						{Name: "decode", Replicas: ptr.To[int32](2)},
-					},
-					NetworkTopology: &workloadv1alpha1.NetworkTopology{
-						ServingGroupAntiAffinity: &workloadv1alpha1.ServingGroupAntiAffinity{
-							Required: []workloadv1alpha1.ServingGroupAffinityTerm{{TopologyTierName: "communication-domain"}},
-						},
-					},
-				},
-			},
-		}
-	}
-
-	tests := []struct {
-		name         string
-		mutate       func(*workloadv1alpha1.ModelServing)
-		wantContains []string
-	}{
-		{
-			name: "valid required and preferred rules",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				weight := int32(60)
-				nodeTier := int32(0)
-				ms.Spec.Template.NetworkTopology.ServingGroupAntiAffinity.Preferred = []workloadv1alpha1.ServingGroupAffinityTerm{
-					{Weight: &weight, TopologyTier: &nodeTier},
-				}
-				ms.Spec.Template.NetworkTopology.RoleAffinity = &workloadv1alpha1.RoleAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTierName: "rack"},
-					},
-				}
-				ms.Spec.Template.NetworkTopology.RoleAntiAffinity = &workloadv1alpha1.RoleAntiAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill"}, TopologyTierName: "node"},
-						{Roles: []string{"decode"}, TopologyTierName: "node"},
-					},
-				}
-			},
-		},
-		{
-			name: "network topology without affinity rules preserves existing validation behavior",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				ms.Spec.SchedulerName = "default-scheduler"
-				ms.Spec.Template.NetworkTopology = &workloadv1alpha1.NetworkTopology{}
-			},
-		},
-		{
-			name: "requires volcano scheduler",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				ms.Spec.SchedulerName = "default-scheduler"
-			},
-			wantContains: []string{"affinity rules require schedulerName to be volcano"},
-		},
-		{
-			name: "rejects empty topology affinity",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				ms.Spec.Template.NetworkTopology = &workloadv1alpha1.NetworkTopology{
-					ServingGroupAntiAffinity: &workloadv1alpha1.ServingGroupAntiAffinity{},
-				}
-			},
-			wantContains: []string{"at least one topology affinity term"},
-		},
-		{
-			name: "rejects missing and duplicate tiers",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				tier := int32(1)
-				ms.Spec.Template.NetworkTopology.ServingGroupAntiAffinity.Required = []workloadv1alpha1.ServingGroupAffinityTerm{
-					{},
-					{TopologyTierName: "rack", TopologyTier: &tier},
-				}
-			},
-			wantContains: []string{
-				"spec.template.networkTopology.servingGroupAntiAffinity.required[0]",
-				"spec.template.networkTopology.servingGroupAntiAffinity.required[1]",
-				"exactly one of topologyTierName and topologyTier",
-			},
-		},
-		{
-			name: "validates required and preferred weights",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				requiredWeight := int32(1)
-				invalidPreferredWeight := int32(101)
-				ms.Spec.Template.NetworkTopology.ServingGroupAntiAffinity.Required[0].Weight = &requiredWeight
-				ms.Spec.Template.NetworkTopology.ServingGroupAntiAffinity.Preferred = []workloadv1alpha1.ServingGroupAffinityTerm{
-					{TopologyTierName: "rack"},
-					{Weight: &invalidPreferredWeight, TopologyTierName: "rack"},
-				}
-			},
-			wantContains: []string{
-				"weight must not be set in a required term",
-				"weight is required in a preferred term",
-				"must be between 1 and 100",
-			},
-		},
-		{
-			name: "validates Role references cardinality and uniqueness",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				ms.Spec.Template.NetworkTopology.RoleAffinity = &workloadv1alpha1.RoleAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill"}, TopologyTierName: "rack"},
-						{Roles: []string{"prefill", "missing", "prefill"}, TopologyTierName: "rack"},
-					},
-				}
-			},
-			wantContains: []string{
-				"must contain at least 2 distinct Role name(s)",
-				"Not found",
-				"Duplicate value",
-			},
-		},
-		{
-			name: "defers named-tier relationship validation to Volcano",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				ms.Spec.Template.NetworkTopology.RoleAffinity = &workloadv1alpha1.RoleAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTierName: "rack"},
-					},
-				}
-				ms.Spec.Template.NetworkTopology.RoleAntiAffinity = &workloadv1alpha1.RoleAntiAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTierName: "rack"},
-					},
-				}
-			},
-		},
-		{
-			name: "allows equal numeric Role tiers",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				rackTier := int32(1)
-				ms.Spec.Template.NetworkTopology.RoleAffinity = &workloadv1alpha1.RoleAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTier: &rackTier},
-					},
-				}
-				ms.Spec.Template.NetworkTopology.RoleAntiAffinity = &workloadv1alpha1.RoleAntiAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTier: &rackTier},
-					},
-				}
-			},
-		},
-		{
-			name: "rejects broader numeric anti-affinity tier",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				nodeTier := int32(0)
-				rackTier := int32(1)
-				ms.Spec.Template.NetworkTopology.RoleAffinity = &workloadv1alpha1.RoleAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTier: &nodeTier},
-					},
-				}
-				ms.Spec.Template.NetworkTopology.RoleAntiAffinity = &workloadv1alpha1.RoleAntiAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTier: &rackTier},
-					},
-				}
-			},
-			wantContains: []string{"broader anti-affinity tier"},
-		},
-		{
-			name: "allows affinity at rack and anti-affinity at node",
-			mutate: func(ms *workloadv1alpha1.ModelServing) {
-				nodeTier := int32(0)
-				rackTier := int32(1)
-				ms.Spec.Template.NetworkTopology.RoleAffinity = &workloadv1alpha1.RoleAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill", "decode"}, TopologyTier: &rackTier},
-					},
-				}
-				ms.Spec.Template.NetworkTopology.RoleAntiAffinity = &workloadv1alpha1.RoleAntiAffinity{
-					Required: []workloadv1alpha1.RoleAffinityTerm{
-						{Roles: []string{"prefill"}, TopologyTier: &nodeTier},
-						{Roles: []string{"decode"}, TopologyTier: &nodeTier},
-					},
-				}
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ms := newModelServing()
-			tt.mutate(ms)
-			errs := validateTopologyAffinity(ms)
-			if len(tt.wantContains) == 0 {
-				assert.Empty(t, errs)
-				return
-			}
-			combined := errs.ToAggregate().Error()
-			for _, expected := range tt.wantContains {
-				assert.Contains(t, combined, expected)
-			}
-		})
-	}
-}
-
 func TestValidateRollingUpdateConfiguration(t *testing.T) {
 	replicas := int32(3)
 	type args struct {
@@ -574,7 +245,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: field.ErrorList(nil),
 		},
 		{
-			name: "ignores configuration for role rolling update",
+			name: "allows inactive configuration for role rolling update",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -619,14 +290,6 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 					"a valid percent string must be a numeric string followed by an ending '%' (e.g. '1%',  or '93%', regex used for validation is '[0-9]+%')",
 				),
-				field.Invalid(
-					field.NewPath("spec").Child("rolloutStrategy").Child("rollingUpdateConfiguration").Child("maxUnavailable"),
-					&intstr.IntOrString{
-						Type:   intstr.String,
-						StrVal: "invalid",
-					},
-					"invalid maxUnavailable: invalid value for IntOrString: invalid type: string is not a percentage",
-				),
 			},
 		},
 		{
@@ -669,20 +332,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "rejects percentage unavailable that rounds down to zero with omitted surge",
-			args: args{ms: &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
-				Replicas: &replicas,
-				RolloutStrategy: &workloadv1alpha1.RolloutStrategy{
-					Type: workloadv1alpha1.ServingGroupRollingUpdate,
-					RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{
-						MaxUnavailable: ptr.To(intstr.FromString("20%")),
-					},
-				},
-			}}},
-			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration"), "", "maxUnavailable and maxSurge cannot both resolve to 0")},
-		},
-		{
-			name: "rejects maxUnavailable greater than replicas",
+			name: "maxUnavailable greater than replicas is rejected after scale down",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -698,7 +348,8 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 				},
 			},
-			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration", "maxUnavailable"), ptr.To(intstr.FromInt(4)), "cannot be greater than replicas (3)")},
+			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration", "maxUnavailable"),
+				ptr.To(intstr.FromInt(4)), "maxUnavailable cannot be greater than replicas (3)")},
 		},
 		{
 			name: "valid partition - within range",
@@ -779,7 +430,7 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 			want: nil,
 		},
 		{
-			name: "valid partition - greater than replicas",
+			name: "invalid partition - greater than replicas",
 			args: args{
 				ms: &workloadv1alpha1.ModelServing{
 					Spec: workloadv1alpha1.ModelServingSpec{
@@ -808,7 +459,8 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 					},
 				},
 			},
-			want: nil,
+			want: field.ErrorList{field.Invalid(field.NewPath("spec", "rolloutStrategy", "rollingUpdateConfiguration", "partition"),
+				ptr.To(intstr.FromInt(5)), "partition cannot be greater than replicas (3)")},
 		},
 		{
 			name: "valid partition - zero value",
@@ -889,6 +541,78 @@ func TestValidateRollingUpdateConfiguration(t *testing.T) {
 	}
 }
 
+func TestRolloutBudgetAdmission(t *testing.T) {
+	integer := func(value int) *intstr.IntOrString { return ptr.To(intstr.FromInt(value)) }
+	percent := func(value string) *intstr.IntOrString { return ptr.To(intstr.FromString(value)) }
+	for _, strategy := range []workloadv1alpha1.RolloutStrategyType{workloadv1alpha1.ServingGroupRollingUpdate, workloadv1alpha1.RoleRollingUpdate} {
+		for _, operation := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
+			for _, tc := range []struct {
+				name     string
+				replicas int32
+				config   workloadv1alpha1.RollingUpdateConfiguration
+				inactive bool
+				allowed  bool
+			}{
+				{name: "defaults", replicas: 3, allowed: true},
+				{name: "zero defaults", allowed: true},
+				{name: "zero replicas skip double zero", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(0)}, allowed: true},
+				{name: "zero replicas skip percentage double zero", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("100%")}, allowed: true},
+				{name: "zero replicas skip replica limits", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(2), Partition: integer(1)}, allowed: true},
+				{name: "zero replicas check syntax", config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("101%")}},
+				{name: "full partition double zero", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(0), Partition: integer(3)}},
+				{name: "floor percentage double zero after shrink", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("25%")}},
+				{name: "floor percentage positive surge", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("25%"), MaxSurge: integer(1)}, allowed: true},
+				{name: "floor percentage nonzero", replicas: 4, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("25%")}, allowed: true},
+				{name: "partition ceiling", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: percent("34%")}, allowed: true},
+				{name: "partition above replicas", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: integer(4)}},
+				{name: "unavailable above replicas", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(4)}},
+				{name: "surge over 100 percent", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("200%")}, allowed: true},
+				{name: "surge int32 boundary", replicas: 2147483646, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: integer(1)}, allowed: true},
+				{name: "surge int32 overflow", replicas: 2147483647, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: integer(1)}},
+				{name: "surge percent exact boundary", replicas: 1, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("214748364600%")}, allowed: true},
+				{name: "surge percent exceeds boundary", replicas: 1, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("214748364601%")}},
+				{name: "surge percent ceiling fits", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("71582788133%")}, allowed: true},
+				{name: "surge percent ceiling overflows", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("71582788134%")}},
+				{name: "surge percent multiplication overflow", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("9223372036854775807%")}},
+				{name: "surge percent parse overflow", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("9223372036854775808%")}},
+				{name: "negative surge", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: integer(-1)}},
+				{name: "decimal percent", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("2.5%")}},
+				{name: "numeric string", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: percent("1")}},
+				{name: "inactive counts and double zero ignored", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: integer(0), Partition: integer(4)}, inactive: true, allowed: true},
+				{name: "inactive unavailable format checked", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxUnavailable: percent("101%")}, inactive: true},
+				{name: "inactive surge over 100 allowed", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: percent("200%")}, inactive: true, allowed: true},
+				{name: "inactive partition format checked", replicas: 3, config: workloadv1alpha1.RollingUpdateConfiguration{Partition: integer(-1)}, inactive: true},
+			} {
+				t.Run(string(strategy)+"/"+string(operation)+"/"+tc.name, func(t *testing.T) {
+					old := immutableAdmissionModelServing(strategy)
+					old.Spec.Template.Roles = old.Spec.Template.Roles[:1]
+					old.Spec.Replicas = ptr.To[int32](4)
+					old.Spec.Template.Roles[0].Replicas = ptr.To[int32](4)
+					current := old.DeepCopy()
+					current.Spec.Replicas = ptr.To(tc.replicas)
+					current.Spec.Template.Roles[0].Replicas = ptr.To(tc.replicas)
+					configureGroup := strategy == workloadv1alpha1.ServingGroupRollingUpdate
+					if tc.inactive {
+						configureGroup = !configureGroup
+					}
+					if configureGroup {
+						current.Spec.RolloutStrategy.RollingUpdateConfiguration = &tc.config
+					} else {
+						current.Spec.Template.Roles[0].RollingUpdateConfiguration = tc.config
+					}
+					oldRaw, err := json.Marshal(old)
+					assert.NoError(t, err)
+					if operation == admissionv1.Create {
+						oldRaw = nil
+					}
+					response := immutableAdmissionResponse(t, oldRaw, current, operation)
+					assert.Equal(t, tc.allowed, response.Allowed, "%v", response.Result)
+				})
+			}
+		}
+	}
+}
+
 func TestValidateMaxUnavailableForRoles(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -936,7 +660,20 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 			}},
 		},
 		{
-			name: "ignores role partition during serving group rolling update",
+			name: "allows CRD default maxUnavailable when the role has zero replicas",
+			ms: &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
+				RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate},
+				Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
+					Name:     "prefill",
+					Replicas: ptr.To[int32](0),
+					RollingUpdateConfiguration: workloadv1alpha1.RollingUpdateConfiguration{
+						MaxUnavailable: ptr.To(intstr.FromInt(1)),
+					},
+				}}},
+			}},
+		},
+		{
+			name: "allows inactive role partition",
 			ms: &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
 				RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.ServingGroupRollingUpdate},
 				Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
@@ -947,7 +684,6 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 					},
 				}}},
 			}},
-			wantErr: false,
 		},
 		{
 			name: "allows role maxSurge",
@@ -978,7 +714,7 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 			}},
 		},
 		{
-			name: "ignores role maxSurge during serving group rolling update",
+			name: "allows inactive role maxSurge",
 			ms: &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
 				RolloutStrategy: &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.ServingGroupRollingUpdate},
 				Template: workloadv1alpha1.ServingGroup{Roles: []workloadv1alpha1.Role{{
@@ -989,7 +725,6 @@ func TestValidateMaxUnavailableForRoles(t *testing.T) {
 					},
 				}}},
 			}},
-			wantErr: false,
 		},
 		{
 			name: "rejects maxUnavailable greater than role replicas",
@@ -1781,7 +1516,7 @@ func TestValidateRecoveryPolicyAndRolloutStrategy(t *testing.T) {
 				field.Invalid(
 					field.NewPath("spec").Child("rolloutStrategy").Child("type"),
 					workloadv1alpha1.RoleRollingUpdate,
-					"RoleRollingUpdate does not support ServingGroupRecreate; use RoleRecreate or None",
+					"incompatible recoveryPolicy and rolloutStrategy.type after applying defaults: recoveryPolicy=ServingGroupRecreate, rolloutStrategy.type=RoleRollingUpdate; valid pairs: (ServingGroupRecreate,ServingGroupRollingUpdate) or (RoleRecreate,RoleRollingUpdate)",
 				),
 			},
 		},
@@ -1962,17 +1697,11 @@ func TestValidateEvictionStrategyBudget(t *testing.T) {
 			wantAllowed:    true,
 		},
 		{
-			name:         "allow servingGroup minAvailable above replicas",
+			name:         "reject servingGroup minAvailable above replicas",
 			protection:   workloadv1alpha1.ProtectionLevelServingGroup,
 			minAvailable: intstrPtr(intstr.FromInt(4)),
-			wantAllowed:  true,
-		},
-		{
-			name:         "allow servingGroup minAvailable when scaled to zero",
-			protection:   workloadv1alpha1.ProtectionLevelServingGroup,
-			replicas:     ptr.To(int32(0)),
-			minAvailable: intstrPtr(intstr.FromInt(1)),
-			wantAllowed:  true,
+			wantAllowed:  false,
+			wantMessage:  "minAvailable (4) cannot exceed replicas (3)",
 		},
 		{
 			name:         "reject servingGroup negative minAvailable",
@@ -2022,21 +1751,13 @@ func TestValidateEvictionStrategyBudget(t *testing.T) {
 			wantMessage: "must be a valid percent value",
 		},
 		{
-			name:       "allow role minAvailable above role replicas",
+			name:       "reject role minAvailable above role replicas",
 			protection: workloadv1alpha1.ProtectionLevelRole,
 			roleMinAvail: map[string]intstr.IntOrString{
 				"decode": intstr.FromInt(3),
 			},
-			wantAllowed: true,
-		},
-		{
-			name:         "allow role minAvailable when scaled to zero",
-			protection:   workloadv1alpha1.ProtectionLevelRole,
-			roleReplicas: ptr.To(int32(0)),
-			roleMinAvail: map[string]intstr.IntOrString{
-				"decode": intstr.FromInt(1),
-			},
-			wantAllowed: true,
+			wantAllowed: false,
+			wantMessage: "roleMinAvailable (3) for role decode cannot exceed replicas (2)",
 		},
 		{
 			name:       "valid role percent minAvailable",
@@ -2179,195 +1900,41 @@ func int32PtrNil() *int32 {
 	return nil
 }
 
-func TestValidateRanktablePlugin(t *testing.T) {
-	// Setup fake client
-	kubeClient := fake.NewSimpleClientset()
-	v := NewModelServingValidator(kubeClient)
-
-	// Create a valid template ConfigMap in default namespace
-	templateName := "valid-template"
-	_, err := kubeClient.CoreV1().ConfigMaps("default").Create(context.Background(), &corev1.ConfigMap{
-		ObjectMeta: v1.ObjectMeta{
-			Name:      templateName,
-			Namespace: "default",
-		},
-	}, v1.CreateOptions{})
-	assert.NoError(t, err)
-
-	// Helper to create JSON config
-	createConfig := func(template string) *apiextensionsv1.JSON {
-		cfg := ranktable.RanktableConfig{
-			Template: template,
+func TestValidGeneratedNameLengthCountsSurgeOrdinals(t *testing.T) {
+	name := "a234567890123456789012345678901234567890123456789"
+	newMS := func() *workloadv1alpha1.ModelServing {
+		return &workloadv1alpha1.ModelServing{
+			ObjectMeta: v1.ObjectMeta{Name: name},
+			Spec: workloadv1alpha1.ModelServingSpec{
+				Replicas: ptr.To[int32](9),
+				Template: workloadv1alpha1.ServingGroup{
+					Roles: []workloadv1alpha1.Role{{Name: "prefill", Replicas: ptr.To[int32](9)}},
+				},
+			},
 		}
-		bytes, _ := json.Marshal(cfg)
-		return &apiextensionsv1.JSON{Raw: bytes}
 	}
 
-	tests := []struct {
-		name          string
-		ms            *workloadv1alpha1.ModelServing
-		setupEnv      func()
-		teardownEnv   func()
-		expectedError bool
-		errorMsg      string
-	}{
-		{
-			name: "valid ranktable plugin config",
-			ms: &workloadv1alpha1.ModelServing{
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Plugins: []workloadv1alpha1.PluginSpec{
-						{
-							Name:   ranktable.PluginName,
-							Config: createConfig(templateName),
-						},
-					},
-				},
-			},
-			expectedError: false,
-		},
-		{
-			name: "missing template config",
-			ms: &workloadv1alpha1.ModelServing{
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Plugins: []workloadv1alpha1.PluginSpec{
-						{
-							Name:   ranktable.PluginName,
-							Config: createConfig(""),
-						},
-					},
-				},
-			},
-			expectedError: true,
-			errorMsg:      "ranktable template is required",
-		},
-		{
-			name: "non-existent template configmap",
-			ms: &workloadv1alpha1.ModelServing{
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Plugins: []workloadv1alpha1.PluginSpec{
-						{
-							Name:   ranktable.PluginName,
-							Config: createConfig("non-existent-template"),
-						},
-					},
-				},
-			},
-			expectedError: true,
-			errorMsg:      "ranktable template ConfigMap 'non-existent-template' not found",
-		},
-		{
-			name: "valid template in custom namespace",
-			ms: &workloadv1alpha1.ModelServing{
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Plugins: []workloadv1alpha1.PluginSpec{
-						{
-							Name:   ranktable.PluginName,
-							Config: createConfig("custom-template"),
-						},
-					},
-				},
-			},
-			setupEnv: func() {
-				os.Setenv("POD_NAMESPACE", "custom-ns")
-				_, _ = kubeClient.CoreV1().ConfigMaps("custom-ns").Create(context.Background(), &corev1.ConfigMap{
-					ObjectMeta: v1.ObjectMeta{
-						Name:      "custom-template",
-						Namespace: "custom-ns",
-					},
-				}, v1.CreateOptions{})
-			},
-			teardownEnv: func() {
-				os.Unsetenv("POD_NAMESPACE")
-				_ = kubeClient.CoreV1().ConfigMaps("custom-ns").Delete(context.Background(), "custom-template", v1.DeleteOptions{})
-			},
-			expectedError: false,
-		},
-		{
-			name: "missing template in custom namespace",
-			ms: &workloadv1alpha1.ModelServing{
-				Spec: workloadv1alpha1.ModelServingSpec{
-					Plugins: []workloadv1alpha1.PluginSpec{
-						{
-							Name:   ranktable.PluginName,
-							Config: createConfig("missing-custom-template"),
-						},
-					},
-				},
-			},
-			setupEnv: func() {
-				os.Setenv("POD_NAMESPACE", "custom-ns")
-			},
-			teardownEnv: func() {
-				os.Unsetenv("POD_NAMESPACE")
-			},
-			expectedError: true,
-			errorMsg:      "ranktable template ConfigMap 'missing-custom-template' not found in namespace 'custom-ns'",
-		},
+	assert.Empty(t, validGeneratedNameLength(newMS()), "%s-9-prefill-9-0 fits in 63 characters", name)
+
+	groupSurge := newMS()
+	groupSurge.Spec.Template.Roles[0].Replicas = ptr.To[int32](1)
+	groupSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{
+		RollingUpdateConfiguration: &workloadv1alpha1.RollingUpdateConfiguration{MaxSurge: ptr.To(intstr.FromInt32(2))},
 	}
+	assert.NotEmpty(t, validGeneratedNameLength(groupSurge), "the surge ServingGroup %s-10 makes a 64 character Pod name", name)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.setupEnv != nil {
-				tt.setupEnv()
-			}
-			if tt.teardownEnv != nil {
-				defer tt.teardownEnv()
-			}
+	groupSurgeFits := newMS()
+	groupSurgeFits.Spec.Replicas = ptr.To[int32](8)
+	groupSurgeFits.Spec.RolloutStrategy = groupSurge.Spec.RolloutStrategy
+	assert.Empty(t, validGeneratedNameLength(groupSurgeFits), "the last surge ServingGroup is %s-9", name)
 
-			errs := v.validateRanktablePlugin(context.Background(), tt.ms)
-			if tt.expectedError {
-				assert.NotEmpty(t, errs)
-				found := false
-				for _, err := range errs {
-					if err.Detail != "" && contains(err.Detail, tt.errorMsg) {
-						found = true
-						break
-					}
-				}
-				// If detail check failed, check string representation or fallback
-				if !found {
-					// re-check roughly
-					for _, err := range errs {
-						if contains(err.Error(), tt.errorMsg) {
-							found = true
-							break
-						}
-					}
-				}
-				assert.True(t, found, "Expected error message '%s' not found in %v", tt.errorMsg, errs)
-			} else {
-				assert.Empty(t, errs)
-			}
-		})
-	}
-}
+	roleSurge := newMS()
+	roleSurge.Spec.Replicas = ptr.To[int32](1)
+	roleSurge.Spec.RolloutStrategy = &workloadv1alpha1.RolloutStrategy{Type: workloadv1alpha1.RoleRollingUpdate}
+	roleSurge.Spec.Template.Roles[0].MaxSurge = ptr.To(intstr.FromInt32(2))
+	assert.NotEmpty(t, validGeneratedNameLength(roleSurge), "the surge Role prefill-10 makes a 64 character Pod name")
 
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && s[0:len(substr)] == substr || (len(s) > len(substr) && contains(s[1:], substr))
-}
-
-func TestValidateRestartGracePeriod(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		seconds *int64
-		valid   bool
-	}{
-		{"default", nil, true},
-		{"invalid negative", ptr.To[int64](-2), false},
-		{"forever", ptr.To[int64](-1), true},
-		{"immediate", ptr.To[int64](0), true},
-		{"finite", ptr.To[int64](30), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ms := &workloadv1alpha1.ModelServing{Spec: workloadv1alpha1.ModelServingSpec{
-				Template: workloadv1alpha1.ServingGroup{RestartGracePeriodSeconds: tc.seconds},
-			}}
-			errs := validateRestartGracePeriod(ms)
-			assert.Equal(t, tc.valid, len(errs) == 0)
-			if !tc.valid && assert.Len(t, errs, 1) {
-				assert.Equal(t, "spec.template.restartGracePeriodSeconds", errs[0].Field)
-				assert.Equal(t, field.ErrorTypeInvalid, errs[0].Type)
-			}
-		})
-	}
+	roleSurgeFits := roleSurge.DeepCopy()
+	roleSurgeFits.Spec.Template.Roles[0].Replicas = ptr.To[int32](8)
+	assert.Empty(t, validGeneratedNameLength(roleSurgeFits), "the last surge Role is prefill-9")
 }

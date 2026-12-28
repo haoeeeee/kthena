@@ -19,7 +19,6 @@ package webhook
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -63,6 +62,24 @@ func validateCoordinatedPartitions(oldMS, ms *workloadv1alpha1.ModelServing) fie
 }
 
 func validateRoleCoordinationImmutable(oldMS, newMS *workloadv1alpha1.ModelServing) field.ErrorList {
+	if oldMS == nil {
+		return nil
+	}
+	// With an empty roles selector, changing template Role names would silently
+	// change the immutable coordination set. Names are identities; reordering
+	// the existing names remains valid.
+	var allErrs field.ErrorList
+	if roleCoordination(oldMS) != nil || roleCoordination(newMS) != nil {
+		names := func(ms *workloadv1alpha1.ModelServing) []string {
+			result := make([]string, 0, len(ms.Spec.Template.Roles))
+			for _, role := range ms.Spec.Template.Roles {
+				result = append(result, role.Name)
+			}
+			slices.Sort(result)
+			return result
+		}
+		allErrs = append(allErrs, apivalidation.ValidateImmutableField(names(newMS), names(oldMS), field.NewPath("spec", "template", "roles"))...)
+	}
 	canonical := func(ms *workloadv1alpha1.ModelServing) *workloadv1alpha1.RoleCoordination {
 		if ms.Spec.RolloutStrategy == nil || ms.Spec.RolloutStrategy.RoleCoordination == nil {
 			return nil
@@ -79,8 +96,8 @@ func validateRoleCoordinationImmutable(oldMS, newMS *workloadv1alpha1.ModelServi
 		})
 		return coordination
 	}
-	return apivalidation.ValidateImmutableField(canonical(newMS), canonical(oldMS),
-		field.NewPath("spec", "rolloutStrategy", "roleCoordination"))
+	return append(allErrs, apivalidation.ValidateImmutableField(canonical(newMS), canonical(oldMS),
+		field.NewPath("spec", "rolloutStrategy", "roleCoordination"))...)
 }
 
 func validateRoleCoordination(ms *workloadv1alpha1.ModelServing) field.ErrorList {
@@ -107,8 +124,7 @@ func validateRoleCoordination(ms *workloadv1alpha1.ModelServing) field.ErrorList
 			allErrs = append(allErrs, field.Invalid(maxSkewPath, coordination.MaxSkew, msg))
 		}
 		if len(percentErrors) == 0 {
-			percent, err := strconv.Atoi(strings.TrimSuffix(coordination.MaxSkew.StrVal, "%"))
-			if err != nil || percent <= 0 || percent > 100 {
+			if _, err := utils.ParseMaxSkewPercent(coordination.MaxSkew); err != nil {
 				allErrs = append(allErrs, field.Invalid(maxSkewPath, coordination.MaxSkew, "must be greater than 0% and no greater than 100%"))
 			}
 		}
