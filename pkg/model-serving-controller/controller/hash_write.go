@@ -498,11 +498,14 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 		r.podGroupManager.AnnotatePodWithPodGroup(p, ms, g.name, id)
 		if chain != nil {
 			req.Pod, req.IsEntry = p, rank == 0
+			if !r.preparePodHashRetry(&req, ms, g, x, rank, hash) {
+				continue
+			}
 			if err := chain.OnPodCreate(r.ctx, &req); err != nil {
 				return err
 			}
 		}
-		if p.Labels[api.GroupInstanceIDLabelKey] != g.id || p.Labels[api.RoleInstanceIDLabelKey] != x.id ||
+		if !utils.ValidHashPodName(ms, g.name, id, rank, p.Name) || p.Labels[api.GroupInstanceIDLabelKey] != g.id || p.Labels[api.RoleInstanceIDLabelKey] != x.id ||
 			p.Labels[api.RankLabelKey] != strconv.Itoa(rank) || !utils.HasHashGroupIdentity(p, ms, g.id) ||
 			utils.GetRoleID(p) != id || utils.GetRoleName(p) != x.role || utils.ObjectRevision(p) != x.revision ||
 			utils.ObjectRoleTemplateHash(p) != hash || p.Annotations[api.HashDeletionAnnotationKey] != "" {

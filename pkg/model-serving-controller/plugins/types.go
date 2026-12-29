@@ -57,6 +57,8 @@ type HookRequest struct {
 	RoleInstanceID   string
 	Revision         string
 	RoleTemplateHash string
+	// RetryPodName preserves a disputed CREATE for this exact member.
+	RetryPodName string
 	// Cleanup retains auxiliary UID targets across retries of one Role deletion.
 	Cleanup *RoleCleanup
 }

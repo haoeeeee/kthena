@@ -142,13 +142,17 @@ func (c *Chain) WithManagedPlugin(plugin Plugin, scope *workloadv1alpha1.PluginS
 	return result
 }
 
-// OnPodCreate executes plugins in order. Mutations are applied to req.Pod.
+// OnPodCreate resolves the physical name before any plugin consumes it.
+// Other hooks and all other plugins retain their declared order.
 func (c *Chain) OnPodCreate(ctx context.Context, req *HookRequest) error {
 	if c == nil {
 		return nil
 	}
+	if err := c.assignPodHash(ctx, req); err != nil {
+		return err
+	}
 	for _, entry := range c.entries {
-		if !shouldRun(entry.spec, req) {
+		if entry.spec.Name == utils.PodHashPluginName || !shouldRun(entry.spec, req) {
 			continue
 		}
 		if err := entry.plugin.OnPodCreate(ctx, req); err != nil {

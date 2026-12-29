@@ -53,6 +53,7 @@ const (
 	setRepresentative
 	resumeExit
 	replaceFailedPod
+	removeDuplicateMember
 	cleanupTail
 	cleanupHistory
 	ensurePG
@@ -104,7 +105,11 @@ func (r *hashRound) collectCandidates() error {
 	// Finish all still-missing marks in a cohort before deleting any of it.
 	for _, g := range r.groups {
 		if g.guard != nil {
-			r.block("InvalidHashIdentity", g.guard.Error())
+			if g.duplicateRanks {
+				r.offerDuplicateRemovals(g)
+			} else {
+				r.block("InvalidHashIdentity", g.guard.Error())
+			}
 			continue
 		}
 		unmarked := false
@@ -602,7 +607,7 @@ func (r *hashRound) recheckPlan(plan []hashCandidate) error {
 		return errHashWaiting
 	}
 	if slices.ContainsFunc(plan, func(a hashCandidate) bool {
-		return a.op == retireUnit || a.op == startImages || a.op == continueImages || a.op == finishImages || a.op == resumeExit || a.op == replaceFailedPod
+		return a.op == retireUnit || a.op == startImages || a.op == continueImages || a.op == finishImages || a.op == resumeExit || a.op == replaceFailedPod || a.op == removeDuplicateMember
 	}) {
 		return r.verifyDisruption()
 	}
@@ -634,7 +639,7 @@ func (r *hashRound) executeBatch(class hashRootClass, plan []hashCandidate) erro
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
-		if (a.op == retireUnit || a.op == startImages || a.op == finishImages) && r.state.dirty.Load() != r.observed {
+		if (a.op == removeDuplicateMember || a.op == retireUnit || a.op == startImages || a.op == finishImages) && r.state.dirty.Load() != r.observed {
 			r.truncated = true
 			break
 		}
@@ -681,7 +686,7 @@ func (r *hashRound) execute(a hashCandidate) error {
 		}
 	case setRepresentative:
 		return r.patchMember(a.pod, "labels", api.ScaleRepresentativeLabelKey, a.value)
-	case replaceFailedPod:
+	case replaceFailedPod, removeDuplicateMember:
 		return r.deleteHashPod(a.pod)
 	case resumeExit:
 		return r.finishExit(a.pod)

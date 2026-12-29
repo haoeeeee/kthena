@@ -366,3 +366,27 @@ func TestUnannotatedMembersStillFenceLifecycleAndHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestPodHashRanktableCompleteRole(t *testing.T) {
+	f := newFixture(t, 1, 0, 1)
+	ms := f.req.ModelServing
+	ms.Spec.ReplicaIdentity = workloadv1alpha1.ReplicaIdentityHash
+	ms.Spec.Plugins = []workloadv1alpha1.PluginSpec{{Name: utils.PodHashPluginName, Type: workloadv1alpha1.PluginTypeBuiltIn}}
+	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+	f.req.ServingGroup = utils.HashGroupName(ms.Name, gid)
+	f.req.RoleID = utils.HashRoleID(f.req.RoleName, rid)
+	for i, p := range f.pods {
+		p.Labels[workloadv1alpha1.GroupNameLabelKey] = f.req.ServingGroup
+		p.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] = gid
+		p.Labels[workloadv1alpha1.RoleIDKey] = f.req.RoleID
+		p.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] = rid
+		p.Labels[workloadv1alpha1.RankLabelKey] = fmt.Sprint(i)
+		p.Name = utils.NewHashPodName(f.req.ServingGroup, f.req.RoleID, i)
+	}
+	complete, err := completeRole(t.Context(), f.req, []*corev1.Pod{f.pods[1], f.pods[0]})
+	require.NoError(t, err)
+	require.True(t, complete)
+	complete, err = completeRole(t.Context(), f.req, []*corev1.Pod{f.pods[1], f.pods[1]})
+	require.NoError(t, err)
+	require.False(t, complete)
+}

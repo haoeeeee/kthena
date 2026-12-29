@@ -1241,7 +1241,7 @@ func hashInstanceReady(ms *workloadv1alpha1.ModelServing, unit disruptionUnit, p
 		if err != nil || rank < 0 || rank >= expected || seen[rank] || strconv.Itoa(rank) != pod.Labels[workloadv1alpha1.RankLabelKey] ||
 			(rank == 0) != (pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry) ||
 			!utils.HasHashGroupIdentity(pod, ms, gid) || pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != rid ||
-			pod.Name != utils.HashPodName(unit.groupName, unit.roleID, rank) || utils.ObjectRevision(pod) != utils.ObjectRevision(first) ||
+			!utils.ValidHashPodName(ms, unit.groupName, unit.roleID, rank, pod.Name) || utils.ObjectRevision(pod) != utils.ObjectRevision(first) ||
 			pod.DeletionTimestamp != nil || pod.Annotations[workloadv1alpha1.HashDeletionAnnotationKey] != "" ||
 			inplace.InProgress(pod) || !utils.IsPodRunningAndReady(pod) {
 			return false

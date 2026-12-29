@@ -59,6 +59,7 @@ const (
 	writeSent writeState = iota
 	writeAccepted
 	writeDoubt
+	writeCollision // first CREATE was refused, verify the occupant before renaming
 )
 
 // At most one mutation per Pod name in a plan. The key survives a timeout,
@@ -153,6 +154,9 @@ func (r *hashRound) endPodWrite(p *corev1.Pod, err error) error {
 	switch {
 	case err == nil:
 		q.state = writeAccepted
+	case q.kind == writeCreate && q != r.retry && apierrors.IsAlreadyExists(err) && utils.PodHashEnabled(r.ms):
+		q.state = writeCollision
+		r.state.refreshPods = true
 	case rejectedHashWrite(err) && q != r.retry:
 		delete(r.state.inFlight, p.Name)
 		// The rejected request has no outstanding permit. A different
@@ -219,6 +223,19 @@ func (r *hashRound) observedReceipts(pods []*corev1.Pod, live bool) (bool, error
 	waiting := false
 	for name, q := range r.state.inFlight {
 		p := byName[name]
+		if q.state == writeCollision {
+			if !live {
+				waiting = true
+				continue
+			}
+			resolved, err := r.resolvePodHashCollision(name, q, p)
+			if err != nil {
+				return false, err
+			}
+			if resolved {
+				continue
+			}
+		}
 		if !live && p == nil && q.state == writeDoubt {
 			waiting = true
 			continue
@@ -283,6 +300,8 @@ func (q *hashReceipt) matches(a hashCandidate) bool {
 	case setRepresentative:
 		value, _ := a.value.(string)
 		return q.kind == writeRepresentative && a.pod.UID == q.uid && value == q.value
+	case removeDuplicateMember:
+		return q.kind == writeDelete && a.pod.UID == q.uid
 	case resumeExit:
 		return (q.kind == writeMark || q.kind == writeDelete) && a.pod.UID == q.uid
 	case retireUnit:
@@ -330,7 +349,7 @@ func (r *hashRound) reconcileDoubts() error {
 		// These proposals spend no new cross-group capacity or exit
 		// credit. In particular, never transfer an uncertain first mark.
 		switch a.op {
-		case setRepresentative, resumeExit, ensurePG, ensureReplica, continueImages, finishImages, cleanupTail:
+		case setRepresentative, resumeExit, removeDuplicateMember, ensurePG, ensureReplica, continueImages, finishImages, cleanupTail:
 			return false
 		case retireUnit:
 			return r.pool.n != 0
@@ -348,6 +367,9 @@ func (r *hashRound) reconcileDoubts() error {
 		return err
 	}
 	if r.retry != nil && r.retry.state == writeAccepted {
+		if len(plan) > 0 && plan[0].op == removeDuplicateMember {
+			return r.publish(r.ms.DeepCopy(), true)
+		}
 		return nil
 	}
 	r.blocker = "PendingWrite"

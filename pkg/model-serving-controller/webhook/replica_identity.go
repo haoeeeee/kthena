@@ -77,15 +77,15 @@ func ValidateHashReconcile(ms *workload.ModelServing) utils.HashValidation {
 
 func validateReplicaIdentity(ms *workload.ModelServing) field.ErrorList {
 	path := field.NewPath("spec", "replicaIdentity")
+	errs := validatePodHashPlugin(ms)
 	switch ms.Spec.ReplicaIdentity.Effective() {
 	case workload.ReplicaIdentityIndex:
-		return nil
+		return errs
 	case workload.ReplicaIdentityHash:
 	default:
 		return field.ErrorList{field.NotSupported(path, ms.Spec.ReplicaIdentity, []string{"Index", "Hash"})}
 	}
 
-	var errs field.ErrorList
 	if owner := metav1.GetControllerOfNoCopy(ms); owner != nil &&
 		((owner.APIVersion == lwsv1.GroupVersion.String() && owner.Kind == "LeaderWorkerSet") ||
 			(owner.APIVersion == workload.GroupVersion.String() && owner.Kind == workload.ModelKind.Kind)) {
