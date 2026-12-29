@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -147,6 +146,8 @@ type hashGroup struct {
 	current, updated, complete bool
 	dependencies               hashDependencies
 	guard                      error
+	duplicateRanks             bool
+	duplicates                 []*corev1.Pod
 	auxMissing                 bool
 	serviceMissing             map[string]bool
 }
@@ -243,12 +244,8 @@ func (r *hashRound) matches(a, b, role string) (bool, error) {
 func hashIdentity(ms *api.ModelServing, p *corev1.Pod) (hashMember, error) {
 	l := p.Labels
 	m := hashMember{gid: l[api.GroupInstanceIDLabelKey], rid: l[api.RoleInstanceIDLabelKey], role: utils.GetRoleName(p), revision: utils.ObjectRevision(p)}
-	rank, err := strconv.Atoi(l[api.RankLabelKey])
-	if err != nil || rank < 0 || strconv.Itoa(rank) != l[api.RankLabelKey] || p.UID == "" ||
-		!utils.HasHashGroupIdentity(p, ms, m.gid) || !utils.ValidInstanceID(m.rid) || m.role == "" || m.revision == "" ||
-		utils.HashRoleID(m.role, m.rid) != utils.GetRoleID(p) ||
-		(rank == 0) != (l[api.EntryLabelKey] == utils.Entry) ||
-		utils.HashPodName(l[api.GroupNameLabelKey], utils.GetRoleID(p), rank) != p.Name {
+	rank, valid := utils.HashMemberRank(ms, p)
+	if !valid || p.UID == "" || m.revision == "" {
 		return m, fmt.Errorf("unverifiable Hash identity on Pod %s", p.Name)
 	}
 	m.rank = rank
@@ -303,7 +300,8 @@ func (r *hashRound) observe() error {
 			instances[m.rid] = instance
 			g.instances = append(g.instances, instance)
 		}
-		if instance.role != m.role || instance.ranks[m.rank] != nil {
+		prior := instance.ranks[m.rank]
+		if instance.role != m.role || (prior != nil && !utils.PodHashEnabled(r.ms)) {
 			return fmt.Errorf("conflicting member %s", p.Name)
 		}
 		// If this is the last known rank and it disappears mid-update,
@@ -313,7 +311,9 @@ func (r *hashRound) observe() error {
 			m.inPlace = true
 		}
 		members[p.UID] = m
-		instance.ranks[m.rank] = p
+		if prior == nil || utils.PreferHashMember(p, prior) {
+			instance.ranks[m.rank] = p
+		}
 		instance.pods = append(instance.pods, p)
 		g.pods = append(g.pods, p)
 		if p.Annotations[api.HashDeletionAnnotationKey] != "" {
@@ -429,6 +429,9 @@ func (r *hashRound) observe() error {
 		slices.SortFunc(g.instances, func(a, b *hashReplica) int { return compareHashVictims(&a.hashUnit, &b.hashUnit) })
 		if r.pool.n > 0 {
 			g.guard = r.resolveLayout(g)
+		}
+		if g.guard == nil && utils.PodHashEnabled(r.ms) {
+			g.guard = r.checkDuplicateRanks(g)
 		}
 		r.groups = append(r.groups, g)
 	}

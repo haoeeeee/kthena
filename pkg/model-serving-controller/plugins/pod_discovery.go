@@ -143,6 +143,25 @@ func (p *PodDiscoveryPlugin) syncDiscovery(ctx context.Context, req *HookRequest
 		// Structure: { "role1": ["ip1", "ip2"], "role2": ["ip3"] }
 		roleIPs := make(map[string][]string)
 
+		// Pick the same incarnation as the Hash planner before filtering
+		// by phase, so a later Ready duplicate cannot replace a pending winner.
+		if utils.PodHashEnabled(req.ModelServing) {
+			winners := make(map[string]*corev1.Pod)
+			for i := range pods.Items {
+				p := &pods.Items[i]
+				if _, ok := utils.HashMemberRank(req.ModelServing, p); !ok || p.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != req.GroupInstanceID {
+					continue
+				}
+				key := p.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] + "/" + p.Labels[workloadv1alpha1.RankLabelKey]
+				if old := winners[key]; old == nil || utils.PreferHashMember(p, old) {
+					winners[key] = p
+				}
+			}
+			pods.Items = nil
+			for _, p := range winners {
+				pods.Items = append(pods.Items, *p)
+			}
+		}
 		for _, pod := range pods.Items {
 			if pod.DeletionTimestamp != nil || (req.ModelServing.UID != "" && !metav1.IsControlledBy(&pod, req.ModelServing)) {
 				continue

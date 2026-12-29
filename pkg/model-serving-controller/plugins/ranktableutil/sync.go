@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -182,6 +183,18 @@ func Sync(ctx context.Context, req *plugins.HookRequest, scope Scope, mode Mode,
 			return nil
 		}
 		complete := mode != Prepare && len(participants) > 0
+		if complete && utils.PodHashEnabled(req.ModelServing) {
+			seen := make(map[string]bool, len(active))
+			for _, pod := range active {
+				rank, ok := utils.HashMemberRank(req.ModelServing, pod)
+				key := pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] + "/" + strconv.Itoa(rank)
+				if !ok || seen[key] {
+					complete = false
+					break
+				}
+				seen[key] = true
+			}
+		}
 		var layoutErr error
 		if complete && scope.RoleLevel {
 			complete, err = completeRole(ctx, req, active)
@@ -290,7 +303,21 @@ func currentMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, 
 			members = append(members, pod)
 		}
 	}
-	sort.Slice(members, func(i, j int) bool { return members[i].Name < members[j].Name })
+	podHash := utils.PodHashEnabled(req.ModelServing)
+	sort.Slice(members, func(i, j int) bool {
+		a, b := members[i], members[j]
+		if podHash {
+			if utils.GetRoleID(a) != utils.GetRoleID(b) {
+				return utils.GetRoleID(a) < utils.GetRoleID(b)
+			}
+			ar, _ := strconv.Atoi(a.Labels[workloadv1alpha1.RankLabelKey])
+			br, _ := strconv.Atoi(b.Labels[workloadv1alpha1.RankLabelKey])
+			if ar != br {
+				return ar < br
+			}
+		}
+		return a.Name < b.Name
+	})
 	var anchor map[string]string
 	if req.Pod != nil {
 		if !utils.IsOwnedByModelServingWithUID(req.Pod, req.ModelServing.UID) ||
@@ -350,7 +377,7 @@ func completeRole(ctx context.Context, req *plugins.HookRequest, pods []*corev1.
 	}
 	entryName := podName(req.ServingGroup, req.RoleID, 0)
 	for _, pod := range pods {
-		if pod.Name == entryName {
+		if pod.Name == entryName || (utils.PodHashEnabled(req.ModelServing) && utils.IsEntryPod(pod)) {
 			anchor = pod
 			break
 		}
@@ -409,7 +436,15 @@ func completeRole(ctx context.Context, req *plugins.HookRequest, pods []*corev1.
 		expected[podName(req.ServingGroup, req.RoleID, i)] = i == 0
 	}
 	for _, pod := range pods {
-		entry, found := expected[pod.Name]
+		name := pod.Name
+		if utils.PodHashEnabled(req.ModelServing) {
+			rank, ok := utils.HashMemberRank(req.ModelServing, pod)
+			if !ok || pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != anchor.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] || pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != anchor.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] {
+				return false, nil
+			}
+			name = podName(req.ServingGroup, req.RoleID, rank)
+		}
+		entry, found := expected[name]
 		if !found || (pod.Labels[workloadv1alpha1.EntryLabelKey] == utils.Entry) != entry {
 			return false, nil
 		}
@@ -420,7 +455,7 @@ func completeRole(ctx context.Context, req *plugins.HookRequest, pods []*corev1.
 		if !utils.EqualRoleTemplateForRevision(role, applied) {
 			return false, fmt.Errorf("Pod %s has a conflicting applied Role template", pod.Name)
 		}
-		delete(expected, pod.Name)
+		delete(expected, name)
 	}
 	return len(expected) == 0, nil
 }

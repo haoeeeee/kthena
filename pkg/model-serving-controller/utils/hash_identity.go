@@ -79,10 +79,14 @@ func HashRoleID(roleName, rid string) string {
 	return hashInstanceName(roleName, "r", rid)
 }
 
-// HashPodName is also used for the entry Service and per-Pod hostname.
+// HashPodName is the stable Service name and the default Hash Pod name.
 func HashPodName(groupName, roleID string, rank int) string {
+	return hashPodBase(groupName, roleID, rank, validation.DNS1035LabelMaxLength)
+}
+
+func hashPodBase(groupName, roleID string, rank, limit int) string {
 	name := GeneratePodName(groupName, roleID, rank)
-	if len(name) <= validation.DNS1035LabelMaxLength {
+	if len(name) <= limit {
 		return name
 	}
 	digest := sha256.Sum256([]byte(name))

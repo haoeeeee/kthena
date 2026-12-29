@@ -192,6 +192,13 @@ func workerIndex(container *corev1.Container, req *HookRequest) (int, error) {
 			return index, nil
 		}
 	}
+	if utils.PodHashEnabled(req.ModelServing) {
+		rank, err := strconv.Atoi(req.Pod.Labels[workloadv1alpha1.RankLabelKey])
+		if err != nil || rank < 0 || (rank == 0) != req.IsEntry {
+			return 0, fmt.Errorf("invalid pod-hash worker rank on %s", req.Pod.Name)
+		}
+		return rank, nil
+	}
 	return deriveWorkerIndex(req.IsEntry, req.Pod.Name)
 }
 

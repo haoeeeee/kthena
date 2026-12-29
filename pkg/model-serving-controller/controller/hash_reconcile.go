@@ -220,7 +220,9 @@ func (r *hashRound) run() error {
 	if err != nil {
 		// A rejected repair confirms the observed deficit. A failed read
 		// cannot certify this snapshot, even after a prior write.
-		if class == rootRepair && r.lastRequestWrite && rejectedHashWrite(err) {
+		// Cleanup may time out after reaching the API server. A duplicate
+		// still cannot count as capacity until the next confirmed snapshot.
+		if r.lastRequestWrite && (class == rootRepair && rejectedHashWrite(err) || slices.ContainsFunc(plan, func(a hashCandidate) bool { return a.op == removeDuplicateMember })) {
 			return errors.Join(err, r.publish(status, true))
 		}
 		return err

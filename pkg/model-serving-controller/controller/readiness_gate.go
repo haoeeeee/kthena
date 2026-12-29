@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -61,6 +62,10 @@ func readinessMemberName(pod *corev1.Pod, rank int) string {
 // belongs to. pod can be the entry itself or one of its workers. The entry Pod
 // always has index 0, see utils.GenerateEntryPod.
 func (c *ModelServingController) enqueueEntryReadinessGate(pod *corev1.Pod) {
+	if c.needsHashRoleGate(pod) {
+		c.enqueueHashRoleGate(pod)
+		return
+	}
 	entryName := readinessMemberName(pod, 0)
 	c.readinessGateQueue.Add(pod.Namespace + "/" + entryName)
 }
@@ -94,6 +99,9 @@ func (c *ModelServingController) processNextReadinessGate(ctx context.Context) b
 // only when all required worker Pods in the same Role instance are running and
 // ready, preventing the entry Pod from becoming Ready before its workers.
 func (c *ModelServingController) syncEntryReadinessGate(ctx context.Context, key string) error {
+	if parts := strings.Split(key, "/"); len(parts) == 5 && parts[0] == "hash" {
+		return c.syncHashRoleGate(ctx, parts[1], parts[2], parts[3], parts[4])
+	}
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		return err
