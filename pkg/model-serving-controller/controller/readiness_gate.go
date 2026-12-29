@@ -47,11 +47,21 @@ type podStatusPatch struct {
 	Status podStatusConditionsPatch `json:"status"`
 }
 
+// Worker deletion events may outlive their parent. Use persisted instance
+// labels so the queue and readiness check agree even for compact Hash names.
+func readinessMemberName(pod *corev1.Pod, rank int) string {
+	group, role := pod.Labels[workloadv1alpha1.GroupNameLabelKey], utils.GetRoleID(pod)
+	if pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != "" && pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != "" {
+		return utils.HashPodName(group, role, rank)
+	}
+	return utils.GeneratePodName(group, role, rank)
+}
+
 // enqueueEntryReadinessGate queues the entry Pod of the Role instance that pod
 // belongs to. pod can be the entry itself or one of its workers. The entry Pod
 // always has index 0, see utils.GenerateEntryPod.
 func (c *ModelServingController) enqueueEntryReadinessGate(pod *corev1.Pod) {
-	entryName := utils.GeneratePodName(pod.Labels[workloadv1alpha1.GroupNameLabelKey], utils.GetRoleID(pod), 0)
+	entryName := readinessMemberName(pod, 0)
 	c.readinessGateQueue.Add(pod.Namespace + "/" + entryName)
 }
 
@@ -154,17 +164,18 @@ func evaluateRoleWorkersReady(entryPod *corev1.Pod, rolePods []*corev1.Pod, expe
 	if expectedWorkers <= 0 {
 		return true, 0
 	}
-	groupName := entryPod.Labels[workloadv1alpha1.GroupNameLabelKey]
-	roleID := utils.GetRoleID(entryPod)
 
 	podsByName := make(map[string]*corev1.Pod, len(rolePods))
 	for _, pod := range rolePods {
+		if entryPod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] != pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] || entryPod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] != pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] {
+			continue
+		}
 		podsByName[pod.Name] = pod
 	}
 
 	readyCount := 0
 	for ordinal := 1; ordinal <= expectedWorkers; ordinal++ {
-		workerName := utils.GeneratePodName(groupName, roleID, ordinal)
+		workerName := readinessMemberName(entryPod, ordinal)
 		if isWorkerPodReadyForEntry(podsByName[workerName]) {
 			readyCount++
 		}

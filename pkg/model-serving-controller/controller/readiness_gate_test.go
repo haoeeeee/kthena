@@ -464,3 +464,51 @@ func TestUpdateAndDeletePodEnqueuesForReadinessGate(t *testing.T) {
 		require.Zero(t, c.readinessGateQueue.Len())
 	})
 }
+
+func TestHashWorkerEventsReconcileEntryReadinessGate(t *testing.T) {
+	for _, name := range []string{"gate-hash", "test-hash-gang-default-scheduler"} {
+		t.Run(name, func(t *testing.T) { checkHashWorkerGate(t, name) })
+	}
+}
+func checkHashWorkerGate(t *testing.T, name string) {
+	ms := newReadinessGateTestModelServing(name, 1, 1)
+	ms.Spec.ReplicaIdentity = workloadv1alpha1.ReplicaIdentityHash
+	c := newRevisionTestController(t, ms)
+	t.Cleanup(c.readinessGateQueue.ShutDown)
+	role := ms.Spec.Template.Roles[0]
+	group := utils.HashGroupName(ms.Name, "xajfr5dkvfjby6qrsivfj3bkmu")
+	id := utils.HashRoleID(role.Name, "ynahfxxcq735ec7ms4wieyudwe")
+	revision, hash := utils.ModelServingRevision(ms), utils.CalRoleTemplateHash(role)
+	entry := utils.GenerateEntryPod(role, ms, group, id, revision, hash)
+	worker := utils.GenerateWorkerPod(role, ms, group, id, 1, revision, hash)
+	for rank, pod := range []*corev1.Pod{entry, worker} {
+		pod.Name = utils.HashPodName(group, id, rank)
+		pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] = "xajfr5dkvfjby6qrsivfj3bkmu"
+		pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] = "ynahfxxcq735ec7ms4wieyudwe"
+	}
+	require.Equal(t, name == "test-hash-gang-default-scheduler", entry.Name != utils.GeneratePodName(group, id, 0))
+	ctx := c.withRevisionHistory(t.Context(), ms)
+	entry, err := c.kubeClientSet.CoreV1().Pods(ms.Namespace).Create(ctx, entry, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, c.podsInformer.GetIndexer().Add(entry))
+	key := namespacedKey(ms.Namespace, entry.Name)
+	checkGate := func(want corev1.ConditionStatus) {
+		t.Helper()
+		assertReadinessGateQueued(t, c, key)
+		require.NoError(t, c.syncEntryReadinessGate(ctx, key))
+		got := refreshPodInCache(t, c, ms.Namespace, entry.Name)
+		require.Equal(t, want, utils.GetPodCondition(&got.Status, workloadv1alpha1.RoleReadyConditionType).Status)
+	}
+
+	ready := worker.DeepCopy()
+	setPodReady(ready, true)
+	require.NoError(t, c.podsInformer.GetIndexer().Add(ready))
+	c.updatePod(worker, ready)
+	assertQueuedKey(t, c.workqueue, namespacedKey(ms.Namespace, ms.Name))
+	checkGate(corev1.ConditionTrue)
+
+	require.NoError(t, c.podsInformer.GetIndexer().Delete(ready))
+	c.deletePod(ready)
+	assertQueuedKey(t, c.workqueue, namespacedKey(ms.Namespace, ms.Name))
+	checkGate(corev1.ConditionFalse)
+}
