@@ -16,12 +16,12 @@
 
 set -euo pipefail
 
-# Run ModelBooster, coordinated/in-place rollouts, and the remaining controller
-# tests in separate serial Go processes. Each domain gets its own 20m process
-# budget within the 50m CI job, with TestMain's existing installation and cleanup.
-# The two disjoint prefixes and their complement select every test once.
+# Run serially. Isolation tests restart the manager and change its arguments,
+# so give them their own installation and the same per-process time budget.
+isolation='^TestModelServing(Isolation|HashIsolation)'
 suite_exit_code=0
 go test -v -count=1 -timeout=20m -run '^TestModelCR' ./test/e2e/controller-manager/... || suite_exit_code=$?
 go test -v -count=1 -timeout=20m -run '^TestModelServing(Coordinated|InPlace)' ./test/e2e/controller-manager/... || suite_exit_code=$?
-go test -v -count=1 -timeout=20m -skip '^TestModelCR|^TestModelServing(Coordinated|InPlace)' ./test/e2e/controller-manager/... || suite_exit_code=$?
+go test -v -count=1 -timeout=20m -run "$isolation" ./test/e2e/controller-manager/... || suite_exit_code=$?
+go test -v -count=1 -timeout=20m -skip "^TestModelCR|^TestModelServing(Coordinated|InPlace)|$isolation" ./test/e2e/controller-manager/... || suite_exit_code=$?
 exit "$suite_exit_code"

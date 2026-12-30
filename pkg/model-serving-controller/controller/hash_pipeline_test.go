@@ -450,7 +450,13 @@ func TestHashSteadyReadBudget(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go c.revisionsInformer.RunWithContext(ctx)
-	require.Eventually(t, c.revisionsInformer.HasSynced, 5*time.Second, time.Millisecond)
+	// HasSynced can precede the initial WATCH. Finish informer startup
+	// before measuring requests made by the reconcile itself.
+	require.Eventually(t, func() bool {
+		return c.revisionsInformer.HasSynced() && slices.ContainsFunc(kube.Actions(), func(a clienttesting.Action) bool {
+			return a.Matches("watch", "controllerrevisions")
+		})
+	}, 5*time.Second, time.Millisecond)
 	c.initialSync.Store(true)
 	c.hashStates.Delete(ms.UID)
 	for range 3 {

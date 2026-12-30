@@ -369,8 +369,9 @@ func (c *ModelServingController) updateModelServing(old, cur interface{}) {
 	// The Volcano queue comes from an annotation, not the spec, but it is
 	// still copied to the PodGroups, so a queue change needs a reconcile too.
 	if !rolloutVersionChanged(oldms, curms) && reflect.DeepEqual(oldms.Spec, curms.Spec) && oldms.DeletionTimestamp.Equal(curms.DeletionTimestamp) &&
+		!isolationChanged(oldms, curms) &&
 		oldms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] == curms.Annotations[schedulingv1beta1.QueueNameAnnotationKey] {
-		klog.V(4).InfoS("Spec and queue have not changed, skipping update", "modelServing", klog.KObj(curms))
+		klog.V(4).InfoS("Spec, queue and isolation have not changed, skipping update", "modelServing", klog.KObj(curms))
 		return
 	}
 
@@ -475,7 +476,7 @@ func (c *ModelServingController) updatePod(oldObj, newObj interface{}) {
 		c.enqueueEntryReadinessGate(newPod)
 	}
 
-	if old, ok := oldObj.(*corev1.Pod); ok && old.UID != newPod.UID {
+	if old, ok := oldObj.(*corev1.Pod); ok && (old.UID != newPod.UID || metav1.GetControllerOfNoCopy(old) != nil && metav1.GetControllerOfNoCopy(newPod) == nil) {
 		c.enqueueHashChild(old)
 	}
 	oldPod, _ := oldObj.(*corev1.Pod)

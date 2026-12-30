@@ -188,6 +188,7 @@ func (r *hashRound) stillCurrent() error {
 		return err
 	}
 	if ms.UID != r.ms.UID || ms.Generation != r.ms.Generation || rolloutVersionChanged(ms, r.ms) || ms.DeletionTimestamp != nil || ms.Spec.ReplicaIdentity != api.ReplicaIdentityHash ||
+		isolationChanged(r.ms, ms) ||
 		ms.Annotations[scheduling.QueueNameAnnotationKey] != r.ms.Annotations[scheduling.QueueNameAnnotationKey] {
 		return fmt.Errorf("ModelServing %s changed during reconciliation", ms.Name)
 	}
@@ -476,7 +477,7 @@ func (r *hashRound) ensureMembers(g *hashGroup, x *hashReplica) error {
 		}
 	}
 	for rank := 0; rank <= int(role.WorkerReplicas); rank++ {
-		if x.ranks[rank] != nil {
+		if x.ranks[rank] != nil || r.isolation.ranks[x.id][rank] {
 			continue
 		}
 		if r.writes >= hashMaxWrites {

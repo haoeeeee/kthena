@@ -259,3 +259,44 @@ func TestHashPodGroupBatchChecksReferencesOnce(t *testing.T) {
 	require.NoError(t, m.EnsureHashPodGroup(WithHashMemberSnapshot(t.Context()), ms, utils.NewInstanceID()))
 	require.Len(t, kube.Actions(), 2)
 }
+
+func TestHashIsolationPodGroupReferences(t *testing.T) {
+	m, ms, v := newHashManager()
+	ctx := t.Context()
+	gid, rid := utils.NewInstanceID(), utils.NewInstanceID()
+	group := utils.HashGroupName(ms.Name, gid)
+	role := ms.Spec.Template.Roles[0]
+	id := utils.HashRoleID(role.Name, rid)
+	p := utils.GenerateEntryPod(role, ms, group, id, "rev", "template")
+	p.OwnerReferences = nil
+	p.UID = "detached"
+	p.Labels[workload.GroupInstanceIDLabelKey] = gid
+	p.Labels[workload.RoleInstanceIDLabelKey] = rid
+	p.Labels[workload.RankLabelKey] = "0"
+	p.Annotations = map[string]string{batch.TaskSpecKey: id}
+	pods := m.kubeClient.CoreV1().Pods(ms.Namespace)
+	_, err := pods.Create(ctx, p, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, m.EnsureHashPodGroup(ctx, ms, gid))
+	groups := v.SchedulingV1beta1().PodGroups(ms.Namespace)
+	pg, err := groups.Get(ctx, group, metav1.GetOptions{})
+	require.NoError(t, err)
+	pg.UID = "pg"
+	_, err = groups.Update(ctx, pg, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	// An actual scheduler reference still pins a candidate, even on an orphan.
+	p.Annotations[scheduling.KubeGroupNameAnnotationKey] = group
+	_, err = pods.Update(ctx, p, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = m.CleanupHashPodGroups(ctx, ms, nil)
+	require.NoError(t, err)
+	_, err = groups.Get(ctx, group, metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(p.Annotations, scheduling.KubeGroupNameAnnotationKey)
+	_, err = pods.Update(ctx, p, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = m.CleanupHashPodGroups(ctx, ms, nil)
+	require.NoError(t, err)
+	_, err = groups.Get(ctx, group, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err))
+}

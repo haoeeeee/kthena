@@ -99,7 +99,7 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 		return false, nil
 	}
 
-	refs, err := hashServiceReferences(ctx, client, ms.Namespace)
+	refs, err := hashServiceReferences(ctx, client, ms, candidates)
 	if err != nil {
 		return false, err
 	}
@@ -152,7 +152,12 @@ func CleanupHashServices(ctx context.Context, client kubernetes.Interface, ms *w
 
 // Check all namespace Pods, including terminating, failed and foreign members.
 // An address or subdomain can reference a Service even without selector labels.
-func hashServiceReferences(ctx context.Context, client kubernetes.Interface, namespace string) (map[string]bool, error) {
+func hashServiceReferences(ctx context.Context, client kubernetes.Interface, ms *workload.ModelServing, candidates []*corev1.Service) (map[string]bool, error) {
+	namespace := ms.Namespace
+	owners := map[string]string{}
+	for _, s := range candidates {
+		owners[s.Labels[workload.RoleInstanceIDLabelKey]] = s.Labels[workload.GroupInstanceIDLabelKey]
+	}
 	if err := utils.HashRequest(ctx, false, nil); err != nil {
 		return nil, err
 	}
@@ -163,16 +168,28 @@ func hashServiceReferences(ctx context.Context, client kubernetes.Interface, nam
 	refs := map[string]bool{}
 	for i := range list.Items {
 		pod := &list.Items[i]
-		refs[pod.Labels[workload.RoleInstanceIDLabelKey]] = true
-		refs[pod.Labels[workload.GroupNameLabelKey]+"/"+utils.GetRoleID(pod)] = true
-		refs[pod.Spec.Subdomain] = true
+		rid, group := pod.Labels[workload.RoleInstanceIDLabelKey], pod.Labels[workload.GroupNameLabelKey]
+		// A detached member retains its immutable DNS configuration. Only
+		// disregard references to its own pair of verified Services.
+		entry, discovery := "", ""
+		_, detached := utils.DetachedHashRank(ms, pod)
+		if detached && pod.Labels[workload.ModelServingNameLabelKey] == "" && owners[rid] == pod.Labels[workload.GroupInstanceIDLabelKey] {
+			entry = utils.HashPodName(group, utils.GetRoleID(pod), 0)
+			discovery = DiscoveryServiceName(entry)
+		} else {
+			refs[rid] = true
+			refs[group+"/"+utils.GetRoleID(pod)] = true
+		}
+		if sub := pod.Spec.Subdomain; sub != entry && sub != discovery {
+			refs[sub] = true
+		}
 		for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 			for _, c := range containers {
 				for _, env := range c.Env {
 					if env.Name == workload.EntryAddressEnv {
 						name, domain, _ := strings.Cut(env.Value, ".")
 						ns, _, _ := strings.Cut(domain, ".")
-						if ns == namespace || ns == "" {
+						if (ns == namespace || ns == "") && name != entry && name != discovery {
 							refs[name] = true
 						}
 					}

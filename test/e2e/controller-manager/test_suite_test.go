@@ -49,6 +49,7 @@ func TestMain(m *testing.M) {
 	// Controller manager tests need workload enabled
 	config.WorkloadEnabled = true
 	config.ModelExpressServerAddress = bootstrapE2EServerAddress
+	config.EvictionWebhookEnabled = true
 
 	if err := framework.InstallKthena(config); err != nil {
 		fmt.Printf("Failed to install kthena: %v\n", err)

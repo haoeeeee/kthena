@@ -1757,9 +1757,12 @@ func TestModelServingControllerModelServingLifecycle(t *testing.T) {
 				workloadv1alpha1.ModelServingNameLabelKey: updatedMS.Name,
 			})
 			pods, _ := controller.podsLister.Pods("default").List(selector)
-			return len(pods) == expectedPodCount
+			// deletePod queues a reconciliation. The informer can already
+			// reflect the deletion while the worker still has three groups.
+			groups, err := controller.store.GetServingGroupByModelServing(utils.GetNamespaceName(updatedMS))
+			return len(pods) == expectedPodCount && err == nil && len(groups) == int(*updatedMS.Spec.Replicas)
 		})
-		assert.True(t, found, "Pods should be created and synced to cache")
+		assert.True(t, found, "Pod cache and ServingGroup store should converge after scale-down")
 
 		// Verify ServingGroups were created in store
 		verifyServingGroups(t, controller, updatedMS, 1)

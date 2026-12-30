@@ -336,9 +336,17 @@ func currentMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, 
 					return nil, nil, false, nil
 				}
 				anchor = live.Annotations
-			} else if getErr == nil && (live.UID != req.Pod.UID || live.DeletionTimestamp == nil || !utils.IsOwnedByModelServingWithUID(live, req.ModelServing.UID)) {
-				// Only a terminating event for the same UID may withdraw a still-live Pod.
-				return nil, nil, false, nil
+			} else if getErr == nil {
+				// Losing the controller owner generates a filtered Delete even
+				// though the retained Pod is still running. Only withdraw the
+				// original UID after verifying its live Hash identity.
+				if live.UID != req.Pod.UID {
+					return nil, nil, false, nil
+				}
+				terminating := live.DeletionTimestamp != nil && utils.IsOwnedByModelServingWithUID(live, req.ModelServing.UID)
+				if !terminating && !detachedMember(req, live) {
+					return nil, nil, false, nil
+				}
 			}
 		}
 		if mode == UpdateExisting {
@@ -365,6 +373,16 @@ func currentMembers(ctx context.Context, req *plugins.HookRequest, scope Scope, 
 		}
 	}
 	return members, anchor, true, nil
+}
+
+func detachedMember(req *plugins.HookRequest, live *corev1.Pod) bool {
+	rank, ok := utils.DetachedHashRank(req.ModelServing, live)
+	if !ok {
+		return false
+	}
+	oldRank, ok := utils.HashMemberRank(req.ModelServing, req.Pod)
+	return ok && rank == oldRank && live.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] == req.Pod.Labels[workloadv1alpha1.GroupInstanceIDLabelKey] &&
+		live.Labels[workloadv1alpha1.RoleInstanceIDLabelKey] == req.Pod.Labels[workloadv1alpha1.RoleInstanceIDLabelKey]
 }
 
 func completeRole(ctx context.Context, req *plugins.HookRequest, pods []*corev1.Pod) (bool, error) {

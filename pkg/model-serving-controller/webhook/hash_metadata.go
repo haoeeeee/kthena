@@ -96,6 +96,10 @@ func (v *HashMetadataValidator) validate(ctx context.Context, req *admissionv1.A
 		return nil
 	}
 
+	if isHashDetachRequest(req, old, obj) {
+		return v.validateDetach(ctx, req.Namespace, old, obj)
+	}
+
 	// Check both sides to cover removal of labels or the controller owner.
 	// An unowned Pod must not be able to forge a /scale representative.
 	for _, candidate := range []*managedObject{old, obj} {
