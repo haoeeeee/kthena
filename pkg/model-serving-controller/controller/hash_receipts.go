@@ -236,6 +236,20 @@ func (r *hashRound) observedReceipts(pods []*corev1.Pod, live bool) (bool, error
 				continue
 			}
 		}
+		if r.checkDetachedCreate(q, p) {
+			if !live {
+				waiting = true
+				continue
+			}
+			observed, resolved, err := r.resolveDetachedCreate(name, q, p)
+			if err != nil {
+				return false, err
+			}
+			if resolved {
+				continue
+			}
+			p = observed
+		}
 		if !live && p == nil && q.state == writeDoubt {
 			waiting = true
 			continue
@@ -428,6 +442,11 @@ func (r *hashRound) observePods() ([]*corev1.Pod, error) {
 	var cached []*corev1.Pod
 	if r.initialSync.Load() {
 		items, err := r.podsLister.Pods(r.ms.Namespace).List(labels.SelectorFromSet(labels.Set{api.ModelServingNameLabelKey: r.ms.Name}))
+		// A partial informer snapshot after a fast detach could repair a rank
+		// under an identity whose last sibling has already left.
+		if err == nil && (r.isolation.request != nil || r.missingMember(items)) {
+			r.state.refreshPods = true
+		}
 		if err != nil || !r.state.refreshPods && len(r.state.inFlight) == 0 && len(r.state.stalePods) == 0 {
 			return items, err
 		}

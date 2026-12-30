@@ -367,7 +367,8 @@ func TestUnannotatedMembersStillFenceLifecycleAndHistory(t *testing.T) {
 	}
 }
 
-func TestPodHashRanktableCompleteRole(t *testing.T) {
+func newPodHashFixture(t *testing.T) *fixture {
+	t.Helper()
 	f := newFixture(t, 1, 0, 1)
 	ms := f.req.ModelServing
 	ms.Spec.ReplicaIdentity = workloadv1alpha1.ReplicaIdentityHash
@@ -383,6 +384,43 @@ func TestPodHashRanktableCompleteRole(t *testing.T) {
 		p.Labels[workloadv1alpha1.RankLabelKey] = fmt.Sprint(i)
 		p.Name = utils.NewHashPodName(f.req.ServingGroup, f.req.RoleID, i)
 	}
+	f.scope = NewScope(f.req, true, "ranktable.json")
+	return f
+}
+
+func TestHashIsolationRanktableDelete(t *testing.T) {
+	for _, tc := range []string{"detached", "still-owned", "other-uid", "invalid-rank"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newPodHashFixture(t)
+			pods := f.client.CoreV1().Pods(f.req.ModelServing.Namespace)
+			for _, p := range f.pods {
+				_, err := pods.Create(t.Context(), p, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			f.seed(t)
+			require.True(t, completeCM(t, f.cm(t)))
+			live := f.pods[0].DeepCopy()
+			if tc != "still-owned" {
+				live.OwnerReferences = nil
+				delete(live.Labels, workloadv1alpha1.ScaleRepresentativeLabelKey)
+				delete(live.Labels, workloadv1alpha1.ModelServingNameLabelKey)
+			}
+			switch tc {
+			case "other-uid":
+				live.UID = "replacement"
+			case "invalid-rank":
+				live.Labels[workloadv1alpha1.RankLabelKey] = "9"
+			}
+			_, err := pods.Update(t.Context(), live, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			f.sync(t, UpdateExisting)
+			require.Equal(t, tc != "detached", completeCM(t, f.cm(t)))
+		})
+	}
+}
+
+func TestPodHashRanktableCompleteRole(t *testing.T) {
+	f := newPodHashFixture(t)
 	complete, err := completeRole(t.Context(), f.req, []*corev1.Pod{f.pods[1], f.pods[0]})
 	require.NoError(t, err)
 	require.True(t, complete)

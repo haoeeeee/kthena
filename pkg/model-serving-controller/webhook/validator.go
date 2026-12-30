@@ -119,6 +119,9 @@ func parseOldModelServingForUpdate(admissionReview *admissionv1.AdmissionReview)
 // validateModelServing validates the ModelServing resource
 func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alpha1.ModelServing) (bool, string) {
 	allErrs := modelServingValidationErrors(modelServing)
+	if _, requested := modelServing.Annotations[utils.FaultIsolationAnnotation]; requested {
+		return false, "fault isolation requires an existing ModelServing"
+	}
 	if v.PauseHashCreation && modelServing.Spec.ReplicaIdentity == workloadv1alpha1.ReplicaIdentityHash {
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "replicaIdentity"), "creation of Hash ModelServings is paused"))
 	}
@@ -130,6 +133,9 @@ func (v *ModelServingValidator) validateModelServing(modelServing *workloadv1alp
 func (v *ModelServingValidator) validateModelServingUpdate(
 	oldModelServing, modelServing *workloadv1alpha1.ModelServing,
 ) (bool, string) {
+	if err := validateIsolationUpdate(oldModelServing, modelServing); err != nil {
+		return false, err.Error()
+	}
 	allErrs := modelServingValidationErrors(validationViewForScale(oldModelServing, modelServing))
 	allErrs = append(allErrs, apivalidation.ValidateImmutableField(modelServing.Spec.ReplicaIdentity.Effective(),
 		oldModelServing.Spec.ReplicaIdentity.Effective(), field.NewPath("spec", "replicaIdentity"))...)

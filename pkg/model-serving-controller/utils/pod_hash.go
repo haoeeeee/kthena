@@ -70,10 +70,18 @@ func ValidHashPodName(ms *workload.ModelServing, group, role string, rank int, n
 // HashMemberRank validates membership independently of the physical Pod name.
 func HashMemberRank(ms *workload.ModelServing, p *corev1.Pod) (int, bool) {
 	l := p.Labels
-	gid, rid := l[workload.GroupInstanceIDLabelKey], l[workload.RoleInstanceIDLabelKey]
+	if !HasHashGroupIdentity(p, ms, l[workload.GroupInstanceIDLabelKey]) {
+		return 0, false
+	}
+	return hashRankAndName(ms, p)
+}
+
+func hashRankAndName(ms *workload.ModelServing, p *corev1.Pod) (int, bool) {
+	l := p.Labels
+	rid := l[workload.RoleInstanceIDLabelKey]
 	rank, err := strconv.Atoi(l[workload.RankLabelKey])
 	return rank, err == nil && rank >= 0 && strconv.Itoa(rank) == l[workload.RankLabelKey] &&
-		HasHashGroupIdentity(p, ms, gid) && ValidInstanceID(rid) && GetRoleName(p) != "" && HashRoleID(GetRoleName(p), rid) == GetRoleID(p) &&
+		ValidInstanceID(rid) && GetRoleName(p) != "" && HashRoleID(GetRoleName(p), rid) == GetRoleID(p) &&
 		(rank == 0) == (l[workload.EntryLabelKey] == Entry) &&
 		ValidHashPodName(ms, l[workload.GroupNameLabelKey], GetRoleID(p), rank, p.Name)
 }

@@ -123,9 +123,11 @@ type hashState struct {
 	fallbackGeneration  int64
 }
 type hashMember struct {
+	name                     string
 	gid, rid, role, revision string
 	rank                     int
 	inPlace                  bool
+	isolating                bool // prior whole-instance request with a verified detached sibling
 }
 
 // hashBirth stores a deterministic identity until the first Pod is observed.
@@ -158,6 +160,8 @@ type hashReplica struct {
 	complete       bool
 }
 type hashRound struct {
+	isolation    hashIsolation
+	coldSnapshot bool
 	*ModelServingController
 	ctx                    context.Context
 	ms                     *api.ModelServing
@@ -243,7 +247,7 @@ func (r *hashRound) matches(a, b, role string) (bool, error) {
 
 func hashIdentity(ms *api.ModelServing, p *corev1.Pod) (hashMember, error) {
 	l := p.Labels
-	m := hashMember{gid: l[api.GroupInstanceIDLabelKey], rid: l[api.RoleInstanceIDLabelKey], role: utils.GetRoleName(p), revision: utils.ObjectRevision(p)}
+	m := hashMember{name: p.Name, gid: l[api.GroupInstanceIDLabelKey], rid: l[api.RoleInstanceIDLabelKey], role: utils.GetRoleName(p), revision: utils.ObjectRevision(p)}
 	rank, valid := utils.HashMemberRank(ms, p)
 	if !valid || p.UID == "" || m.revision == "" {
 		return m, fmt.Errorf("unverifiable Hash identity on Pod %s", p.Name)
@@ -262,6 +266,9 @@ func (r *hashRound) listPods() (*corev1.PodList, error) {
 }
 
 func (r *hashRound) observe() error {
+	if err := r.initIsolation(); err != nil {
+		return err
+	}
 	list, err := r.observePods()
 	if err != nil {
 		return err
@@ -320,6 +327,10 @@ func (r *hashRound) observe() error {
 			r.state.sealed[p.UID] = p.Annotations[api.HashDeletionAnnotationKey]
 		}
 	}
+	detached, err := r.isolationExits(members, groups, instances)
+	if err != nil {
+		return err
+	}
 	// Only a loss observed across successful lists can widen the repair scope.
 	lost := map[string]hashMember{}
 	for uid, m := range r.state.members {
@@ -327,6 +338,9 @@ func (r *hashRound) observe() error {
 			continue
 		}
 		delete(r.state.failures, uid)
+		if detached[uid] {
+			continue
+		}
 		if _, planned := r.state.sealed[uid]; !planned {
 			if instance := instances[m.rid]; instance == nil || instance.ranks[m.rank] == nil {
 				// The committed destination wins if all ranks of a Role
@@ -397,8 +411,8 @@ func (r *hashRound) observe() error {
 				delete(r.state.losses, rid)
 				continue
 			}
-			g.instances = append(g.instances, &hashReplica{hashUnit: hashUnit{id: rid},
-				role: m.role, revision: m.revision, ranks: map[int]*corev1.Pod{}})
+			instances[rid] = &hashReplica{hashUnit: hashUnit{id: rid}, role: m.role, revision: m.revision, ranks: map[int]*corev1.Pod{}}
+			g.instances = append(g.instances, instances[rid])
 		default:
 			if instances[rid] == nil {
 				// A whole Role can disappear between two observations of a
@@ -413,6 +427,7 @@ func (r *hashRound) observe() error {
 			}
 		}
 	}
+	r.isolation.reserve(groups, instances)
 	for _, gid := range slices.Sorted(maps.Keys(groups)) {
 		g := groups[gid]
 		sortHashPods(g.pods)

@@ -41,6 +41,7 @@ type KthenaConfig struct {
 	GatewayAPIEnabled         bool
 	InferenceExtensionEnabled bool
 	ModelExpressServerAddress string
+	EvictionWebhookEnabled    bool
 	ImageTag                  string
 	ChartPath                 string
 }
@@ -84,6 +85,9 @@ func InstallKthena(cfg *KthenaConfig) error {
 		"--set", fmt.Sprintf("workload.controllerManager.image.tag=%s", cfg.ImageTag),
 		"--set", fmt.Sprintf("workload.controllerManager.downloaderImage.tag=%s", cfg.ImageTag),
 		"--set", fmt.Sprintf("workload.controllerManager.runtimeImage.tag=%s", cfg.ImageTag),
+	}
+	if cfg.EvictionWebhookEnabled {
+		args = append(args, "--set", "workload.controllerManager.evictionWebhook.enabled=true")
 	}
 	if cfg.ModelExpressServerAddress != "" {
 		args = append(args, "--set", fmt.Sprintf("workload.controllerManager.modelExpressServerAddress=%s", cfg.ModelExpressServerAddress))

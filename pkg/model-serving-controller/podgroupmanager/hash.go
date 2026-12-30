@@ -163,6 +163,9 @@ func (m *Manager) checkHashGroupMembers(ctx context.Context, ms *workload.ModelS
 	}
 	for _, ref := range []string{name, gid} {
 		for _, p := range index.byRef[ref] {
+			if _, ok := utils.DetachedHashRank(ms, p); ok && p.Labels[workload.GroupInstanceIDLabelKey] == gid {
+				continue
+			}
 			rid := p.Labels[workload.RoleInstanceIDLabelKey]
 			if p.Annotations[scheduling.KubeGroupNameAnnotationKey] != name || !utils.HasHashGroupIdentity(p, ms, gid) || !utils.ValidInstanceID(rid) ||
 				utils.GetRoleName(p) == "" || utils.HashRoleID(utils.GetRoleName(p), rid) != utils.GetRoleID(p) ||
@@ -215,7 +218,7 @@ func (m *Manager) CleanupHashPodGroups(ctx context.Context, ms *workload.ModelSe
 	if len(candidates) == 0 {
 		return false, nil
 	}
-	references, err := m.hashGroupReferences(ctx, ms.Namespace)
+	references, err := m.hashGroupReferences(ctx, ms, candidates)
 	if err != nil {
 		return false, err
 	}
@@ -241,7 +244,12 @@ func (m *Manager) CleanupHashPodGroups(ctx context.Context, ms *workload.ModelSe
 
 // References include terminating members and objects with unknown ownership.
 // In particular an annotation-only Pod need not carry any ModelServing labels.
-func (m *Manager) hashGroupReferences(ctx context.Context, namespace string) (map[string]bool, error) {
+func (m *Manager) hashGroupReferences(ctx context.Context, ms *workload.ModelServing, candidates []*scheduling.PodGroup) (map[string]bool, error) {
+	namespace := ms.Namespace
+	owned := map[string]string{}
+	for _, pg := range candidates {
+		owned[pg.Name] = pg.Labels[workload.GroupInstanceIDLabelKey]
+	}
 	refs := make(map[string]bool)
 	if err := utils.HashRequest(ctx, false, nil); err != nil {
 		return nil, err
@@ -267,6 +275,11 @@ func (m *Manager) hashGroupReferences(ctx context.Context, namespace string) (ma
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		refs[p.Annotations[scheduling.KubeGroupNameAnnotationKey]] = true
+		// The full ID must match this owner's candidate. A real scheduler
+		// annotation, including one on a foreign Pod, always pins the group.
+		if _, ok := utils.DetachedHashRank(ms, p); ok && owned[p.Labels[workload.GroupNameLabelKey]] == p.Labels[workload.GroupInstanceIDLabelKey] {
+			continue
+		}
 		refs[p.Labels[workload.GroupNameLabelKey]] = true
 		refs[p.Labels[workload.GroupInstanceIDLabelKey]] = true
 	}

@@ -153,6 +153,9 @@ func (r *hashRound) collectCandidates() error {
 		if r.fates[g.id] != fateRetained || g.state == unitMarked {
 			continue
 		}
+		if r.isolation.wholeGroup(g) {
+			continue
+		}
 		if g.auxMissing {
 			r.offer(hashCandidate{class: rootRepair, op: ensurePG, parent: g})
 		}
@@ -177,7 +180,7 @@ func (r *hashRound) collectCandidates() error {
 			}
 		}
 		for _, x := range g.instances {
-			if x.leaving || x.state == unitMarked || x.state == unitGuard || g.pools[x.role].n == 0 {
+			if r.isolation.wholeRole(g, x) || x.leaving || x.state == unitMarked || x.state == unitGuard || g.pools[x.role].n == 0 {
 				continue
 			}
 			if x.patch != nil {
@@ -192,14 +195,14 @@ func (r *hashRound) collectCandidates() error {
 			// None delegates restarts to kubelet, but terminal Pods cannot restart.
 			if r.ms.Spec.RecoveryPolicy == api.NoneRestartPolicy && !x.reserved && !x.protected {
 				for _, p := range x.pods {
-					if utils.IsPodFailed(p) && r.failed(p) {
+					if !r.isolation.request.Matches(p) && utils.IsPodFailed(p) && r.failed(p) {
 						r.offer(hashCandidate{class: rootRepair, op: replaceFailedPod, parent: g, x: x, pod: p})
 					}
 				}
 			}
 			if x.fault && !recoveryDisabled(r.ms) && !x.reserved && !x.protected {
 				r.offer(hashCandidate{class: rootRepair, op: retireUnit, parent: g, unit: &x.hashUnit, role: x.role})
-			} else if len(x.ranks) < r.requiredRanks(x) || g.serviceMissing[x.id] {
+			} else if r.needsRepair(g, x) {
 				r.offer(hashCandidate{class: rootRepair, op: ensureReplica, parent: g, x: x, unit: &x.hashUnit})
 			}
 		}
@@ -345,6 +348,9 @@ func (r *hashRound) collectPool(g *hashGroup, role string, p *hashPool) error {
 	var batchOp hashOperation
 	for slot := 0; slot < hashMaxActions; slot++ {
 		action := s.next(inPlace)
+		if r.isolation.holdsCreation(key, action, &s) {
+			break
+		}
 		fallback := !inPlace || p.unavailable == 0
 		if action.create != "" && action.retire != nil {
 			patches, err := r.imagePatches(action.retire.pods, action.create, role)
@@ -607,6 +613,11 @@ func (r *hashRound) recheckPlan(plan []hashCandidate) error {
 		return errHashWaiting
 	}
 	if slices.ContainsFunc(plan, func(a hashCandidate) bool {
+		// On restart an incomplete first cache snapshot can still show an
+		// already detached sibling. Verify before filling a hole under its ID.
+		if r.coldSnapshot && (a.op == ensureReplica || a.op == createReplica) {
+			return true
+		}
 		return a.op == retireUnit || a.op == startImages || a.op == continueImages || a.op == finishImages || a.op == resumeExit || a.op == replaceFailedPod || a.op == removeDuplicateMember
 	}) {
 		return r.verifyDisruption()

@@ -214,6 +214,7 @@ func (r *hashRound) observeAuxiliary() error {
 	a := &r.aux
 	a.allowed = map[types.UID]string{}
 	a.groups, a.roles = map[string]bool{}, map[string]bool{}
+	r.isolation.retainAuxiliary(a)
 	used := map[string]bool{r.target: true, r.ms.Status.CurrentRevision: true, r.ms.Status.UpdateRevision: true}
 	a.references = used
 	for _, grant := range r.state.grants {
